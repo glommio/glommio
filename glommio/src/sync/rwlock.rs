@@ -84,9 +84,10 @@ struct WaiterNode {
     /// Woken by a release and unlinked, but not yet polled.
     woken: Cell<bool>,
 
-    // waiter node can not be `Unpin` so its pointer could be used inside intrusive
-    // collection, it also can not outlive the container which is guaranteed by the
-    // Waiter lifetime bound to the RwLock which is container of all Waiters.
+    /// The waiter node can not be `Unpin` so its pointer could be used
+    /// inside intrusive collection; it also can not outlive the container,
+    /// which is guaranteed by the `Waiter` lifetime bound to the `RwLock`
+    /// which is container of all `Waiter`s.
     _p: PhantomPinned,
 }
 
@@ -141,7 +142,6 @@ unsafe impl Adapter for WaiterAdapter {
         }
 
         let ptr = (value as *const u8).add(offset_of!(WaiterNode, link));
-        //null check is performed above
         core::ptr::NonNull::new_unchecked(ptr as *mut _)
     }
 
@@ -208,21 +208,20 @@ unsafe impl Adapter for WaiterAdapter {
 #[derive(Debug)]
 pub struct RwLock<T> {
     state: RefCell<State>,
-    // Option is needed only to implement into_inner method so that is absolutely safe
-    // to unwrap it by ref. during the execution
+    /// The `Option` is needed only to implement `into_inner`, so it is
+    /// absolutely safe to unwrap it by ref. during the execution.
     value: RefCell<Option<T>>,
 }
 
 #[derive(Debug)]
 struct State {
-    // Number of granted write access
-    // There can be only single writer, but we use u32 type to support reentrancy fot the lock
-    // in future
+    /// Number of granted write access. There can be only single writer, but
+    /// we use a `u32` type to support reentrancy for the lock in the future.
     writers: u32,
-    // Number of granted read accesses
+    /// Number of granted read accesses.
     readers: u32,
 
-    // Number of queued requests to get write access
+    /// Number of queued requests to get write access.
     queued_writers: u32,
 
     waiters_queue: LinkedList<WaiterAdapter>,
@@ -261,6 +260,8 @@ impl<'a, T> Waiter<'a, T> {
         }
     }
 
+    /// It is safe to skip the null check below because we use an object
+    /// reference.
     fn register_in_waiting_queue(
         node: Pin<&mut WaiterNode>,
         rw: &mut State,
@@ -277,7 +278,6 @@ impl<'a, T> Waiter<'a, T> {
             rw.queued_writers += 1;
         }
 
-        // It is safe to skip null check here because we use object reference
         rw.waiters_queue
             .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
     }
@@ -877,8 +877,6 @@ impl<T> RwLock<T> {
 
     fn wake_up_readers_and_first_writer(rw: &mut State, wakers: &mut Wakers) {
         let mut cursor = rw.waiters_queue.front_mut();
-        // We need to remove writer from the list too,
-        // so we use flag instead of execution of break
         let mut only_readers = true;
 
         while !cursor.is_null() && only_readers {
@@ -920,9 +918,9 @@ impl<T: Default> Default for RwLock<T> {
 }
 
 impl<T> Drop for RwLock<T> {
+    /// The lifetime annotation prohibits guards from outliving the `RwLock`,
+    /// so such unwrap is safe.
     fn drop(&mut self) {
-        //Lifetime annotation prohibits guards to outlive RwLock so such unwrap is
-        // safe.
         self.close().unwrap();
         assert!(self.state.borrow().waiters_queue.is_empty());
     }
@@ -1378,7 +1376,6 @@ mod test {
             let pinger = crate::spawn_local(async move {
                 let mut prev = -1;
                 loop {
-                    //give a room for other fibers to participate
                     crate::executor().yield_task_queue_now().await;
 
                     let mut lock = ball2.write().await.unwrap();
@@ -1401,7 +1398,6 @@ mod test {
             let ponger = crate::spawn_local(async move {
                 let mut prev = -1;
                 loop {
-                    //give a room for other fibers to participate
                     crate::executor().yield_task_queue_now().await;
 
                     let mut lock = ball3.write().await.unwrap();
@@ -1429,7 +1425,6 @@ mod test {
                 let reader = crate::spawn_local(async move {
                     let mut prev = -1;
                     loop {
-                        //give a room for other fibers to participate
                         crate::executor().yield_task_queue_now().await;
                         let lock = ball.read().await.unwrap();
 

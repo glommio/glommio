@@ -147,7 +147,6 @@ fn register_into_waiting_queue<T>(node: Pin<&mut WaiterNode>, state: &mut State<
                 .send_waiters
                 .as_mut()
                 .expect("There should be active sender instance for the channel")
-                //it is safe to use unchecked call here because we convert from reference
                 .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
         }
         WaiterKind::Receiver => {
@@ -155,7 +154,6 @@ fn register_into_waiting_queue<T>(node: Pin<&mut WaiterNode>, state: &mut State<
                 .recv_waiters
                 .as_mut()
                 .expect("There should be active receiver instance for the channel")
-                //it is safe to use unchecked call here because we convert from reference
                 .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
         }
     }
@@ -584,9 +582,9 @@ impl<T> LocalSender<T> {
         self.channel.state.borrow().channel.len()
     }
 
+    /// NOTE: it is important that the borrow is dropped if
+    /// [`Poll::Pending`] is returned.
     fn wait_for_room(&self) -> PollResult<()> {
-        // NOTE: it is important that the borrow is dropped
-        // if Poll::Pending is returned
         self.channel.state.borrow_mut().wait_for_room()
     }
 }
@@ -633,6 +631,8 @@ fn wake_up_all<T>(
 }
 
 impl<T> Drop for LocalSender<T> {
+    /// Will not wake up senders, but we are dropping the sender so nobody
+    /// wants to wake up anyway.
     fn drop(&mut self) {
         self.channel.state.borrow_mut().send_waiters.take();
         wake_up_all(&self.channel.state, |state| &mut state.recv_waiters);
@@ -648,10 +648,11 @@ impl<T> Drop for LocalReceiver<T> {
 
 struct ChannelStream<'a, T> {
     channel: &'a LocalChannel<T>,
-    //if do not use Box stream becomes !Unpin which will force users to pin it
-    //while using StreamExt which is not user friendly. Creation of stream is relatively
-    //rare operation and happens once during the routine so we can afford to perform
-    //memory allocation here
+    /// If we do not use `Box`, the stream becomes `!Unpin`, which will force
+    /// users to pin it while using `StreamExt`, which is not user friendly.
+    /// Creation of a stream is a relatively rare operation and happens once
+    /// during the routine, so we can afford to perform a memory allocation
+    /// here.
     node: Pin<Box<WaiterNode>>,
 }
 

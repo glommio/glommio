@@ -1289,7 +1289,6 @@ mod test {
             let pinger = crate::spawn_local(async move {
                 let mut prev = -1;
                 loop {
-                    //give a room for other fibers to participate
                     crate::executor().yield_task_queue_now().await;
 
                     let mut lock = ball2.write().await.unwrap();
@@ -1312,7 +1311,6 @@ mod test {
             let ponger = crate::spawn_local(async move {
                 let mut prev = -1;
                 loop {
-                    //give a room for other fibers to participate
                     crate::executor().yield_task_queue_now().await;
 
                     let mut lock = ball3.write().await.unwrap();
@@ -1340,7 +1338,6 @@ mod test {
                 let reader = crate::spawn_local(async move {
                     let mut prev = -1;
                     loop {
-                        //give a room for other fibers to participate
                         crate::executor().yield_task_queue_now().await;
                         let lock = ball.read().await.unwrap();
 

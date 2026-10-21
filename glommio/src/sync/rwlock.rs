@@ -133,6 +133,8 @@ unsafe impl Adapter for WaiterAdapter {
         container_of!(link.as_ptr(), WaiterNode, link)
     }
 
+    /// The null check is performed above, so the unchecked `NonNull`
+    /// construction is sound.
     unsafe fn get_link(
         &self,
         value: *const <Self::PointerOps as PointerOps>::Value,
@@ -822,14 +824,17 @@ impl<T> RwLock<T> {
     /// Unlinks the waiters to wake and returns their wakers, to be woken once
     /// the state is no longer borrowed: a waker can then neither leave its
     /// waiter linked nor find the lock borrowed.
+    /// Created with the assumption in mind that the waker will trigger
+    /// delayed execution of fibers; such behaviour supports the users'
+    /// intuition about tasks.
+    ///
+    /// All tasks are woken up in the fair order (in the order of acquiring
+    /// of the lock) if that matters. That allows to avoid lock starvation
+    /// as much as possible. When both readers and a writer are queued, all
+    /// readers plus the first writer are woken: they will likely execute in
+    /// order, so all get a chance to proceed.
     fn wake_up_fibers(rw: &mut State) -> Wakers {
         let mut wakers = Wakers::new();
-        // Created with assumption in mind that waker will trigger delayed execution of
-        // fibers such behaviour supports users intuition about tasks.
-
-        // All tasks waked up in the fair order (in the order of acquiring of the lock)
-        // if that matters. That allows to avoid lock starvation as much as
-        // possible.
         if rw.readers == 0 && rw.writers == 0 {
             if rw.queued_writers == 0 {
                 // Only readers are waiting in the queue and no one holding a lock

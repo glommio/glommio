@@ -556,18 +556,14 @@ impl<T: 'static> DeadlineQueue<T> {
     ///     DeadlineQueue::<usize>::new("example", Duration::from_millis(250));
     /// });
     /// ```
-    ///
-    /// We could always dispatch into the latency queue, but since that
-    /// effectively means putting requests in a different io_uring we'll
-    /// avoid doing that unless the process is very sensitive. Because of
-    /// dead time it wouldn't be a bad idea to even have a minimum here. But
-    /// we'll just document it and leave it to the user.
-    ///
-    /// Internally, a spawned task executes each queued action and then pops
-    /// it from the queue, regardless of whether it succeeded.
     #[allow(no_comments_allowed)]
     pub fn new(name: &'static str, adjustment_period: Duration) -> DeadlineQueue<T> {
         let queue = Rc::new(InnerQueue::new(adjustment_period));
+        // We could always dispatch into the latency queue, but since that effectively
+        // means putting requests in a different io_uring we'll avoid doing that
+        // unless the process is very sensitive. Because of dead time it
+        // wouldn't be a bad idea to even have a minimum here. But we'll just
+        // document it and leave it to the user.
         let lat = {
             if adjustment_period < Duration::from_millis(100) {
                 Latency::Matters(adjustment_period)

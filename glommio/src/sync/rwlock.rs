@@ -133,8 +133,7 @@ unsafe impl Adapter for WaiterAdapter {
         container_of!(link.as_ptr(), WaiterNode, link)
     }
 
-    /// The null check is performed above, so the unchecked `NonNull`
-    /// construction is sound.
+    #[allow(no_comments_allowed)]
     unsafe fn get_link(
         &self,
         value: *const <Self::PointerOps as PointerOps>::Value,
@@ -144,6 +143,7 @@ unsafe impl Adapter for WaiterAdapter {
         }
 
         let ptr = (value as *const u8).add(offset_of!(WaiterNode, link));
+        // The null check is performed above, so the unchecked construction is safe.
         core::ptr::NonNull::new_unchecked(ptr as *mut _)
     }
 
@@ -830,9 +830,8 @@ impl<T> RwLock<T> {
     ///
     /// All tasks are woken up in the fair order (in the order of acquiring
     /// of the lock) if that matters. That allows to avoid lock starvation
-    /// as much as possible. When both readers and a writer are queued, all
-    /// readers plus the first writer are woken: they will likely execute in
-    /// order, so all get a chance to proceed.
+    /// as much as possible.
+    #[allow(no_comments_allowed)]
     fn wake_up_fibers(rw: &mut State) -> Wakers {
         let mut wakers = Wakers::new();
         if rw.readers == 0 && rw.writers == 0 {

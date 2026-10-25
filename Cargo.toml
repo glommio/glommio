@@ -1,5 +1,12 @@
 [workspace]
-members  = ["examples", "glommio", "glommio-core", "glommio-dense-registry", "glommio-macros"]
+members  = [
+  "examples",
+  "glommio",
+  "glommio-core",
+  "glommio-dense-registry",
+  "glommio-idle",
+  "glommio-macros",
+]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +16,8 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 glommio-core = { path = "glommio-core", version = "0.13.0" }
+glommio-dense-registry = { path = "glommio-dense-registry", version = "0.13.0" }
+glommio-idle = { path = "glommio-idle", version = "0.13.0" }
 glommio-macros = { path = "glommio-macros", version = "0.13.0" }
 
 [workspace.metadata.dylint]

@@ -91,6 +91,17 @@ pub(crate) mod internal {
         context.get_queue(handle)
     }
 
+    /// Runs `f` in `context`'s cleanup scope: the running queue, or the
+    /// default one outside a slice, as destructors that can reach the executor
+    /// expect.
+    #[inline]
+    pub fn context_with_cleanup<B: ExecutorBackend, T>(
+        context: &CoreContext<B>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        context.with_cleanup(None, f)
+    }
+
     /// Closes any open preempted window and requeues held runnables.
     #[inline]
     pub fn context_end_preempted_window<B: ExecutorBackend>(context: &CoreContext<B>) {
@@ -469,6 +480,27 @@ pub trait ExecutorBackend: Sized + 'static {
     ) -> Option<Self::SliceGuard> {
         None
     }
+
+    /// Returns whether [`Self::on_idle`] has work, so that the executor can
+    /// skip entering the cleanup scope and accounting for it when it has
+    /// none. [`Self::on_idle`] runs only when this returns `true`.
+    #[inline(always)]
+    fn wants_idle(&self) -> bool {
+        false
+    }
+
+    /// Invoked each time a round leaves no task queue runnable while the root
+    /// future is still pending and [`Self::wants_idle`] returns `true`, before
+    /// any [`Self::spin_poll`] or park.
+    ///
+    /// It runs in the default queue, inside the cleanup scope destructors
+    /// get, and its runtime is charged to that queue and to the executor as
+    /// a slice's would be, under the guard [`Self::enter_slice`] returns,
+    /// even when it unwinds. Unlike [`Self::before_park`], it may wake,
+    /// spawn, or cancel tasks: if a queue is runnable once it returns, the
+    /// executor neither spins nor parks but starts another round.
+    #[inline(always)]
+    fn on_idle(&self) {}
 
     /// Invoked after closing any open preempted window and immediately before
     /// the idle-park emptiness check and blocking [`Self::react`].
@@ -889,6 +921,49 @@ impl<B: ExecutorBackend> CoreExecutor<B> {
         }
     }
 
+    /// Runs the backend's [`ExecutorBackend::on_idle`] in the default queue,
+    /// charging its runtime, cleanup included, to that queue and to the
+    /// executor, under a slice guard, on unwind as well. The guard is dropped
+    /// before the runtime is charged, as a slice's is.
+    ///
+    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    fn run_idle(&self) {
+        self.context.with_cleanup(None, || {
+            let queue = self
+                .context
+                .queues
+                .borrow()
+                .active_executing
+                .clone()
+                .expect("the cleanup scope runs in a task queue");
+            let time = self.context.backend.clock().now();
+            scopeguard::defer! {
+                let runtime = self
+                    .context
+                    .backend
+                    .clock()
+                    .now()
+                    .saturating_duration_since(time);
+                queue.borrow_mut().stats.runtime += runtime;
+                let mut queues = self.context.queues.borrow_mut();
+                queues.stats.executor_runtime += runtime;
+                queues.stats.total_runtime += runtime;
+            }
+            let _slice_guard = if self.context.backend.wants_slice_guard() {
+                let (index, name) = {
+                    let queue = queue.borrow();
+                    (queue.stats.index, queue.name.clone())
+                };
+                self.context
+                    .backend
+                    .enter_slice(index, name, time, self.preempt_timer_duration())
+            } else {
+                None
+            };
+            self.context.backend.on_idle();
+        });
+    }
+
     /// Runs the executor until `future` completes, returning its output.
     ///
     /// # Safety
@@ -955,7 +1030,11 @@ impl<B: ExecutorBackend> CoreExecutor<B> {
                 if queues == TaskQueueRun::Idle {
                     if let Poll::Ready(t) = Pin::new(&mut *future).poll(cx) {
                         break t.unwrap();
-                    } else {
+                    }
+                    if this.context.backend.wants_idle() {
+                        this.run_idle();
+                    }
+                    if this.context.queues.borrow().active_executors.is_empty() {
                         while !this.context.backend.spin_poll().unwrap() {
                             if spin_before_park.is_zero()
                                 || this
@@ -980,8 +1059,8 @@ impl<B: ExecutorBackend> CoreExecutor<B> {
                                 break;
                             }
                         }
-                        pre_time = this.context.backend.clock().now();
                     }
+                    pre_time = this.context.backend.clock().now();
                 }
             }
         };

@@ -3,7 +3,7 @@
 //! # What it is
 //!
 //! A pure state machine, compiled only for tests, that restates step by
-//! step what the executor does around preemption: `run`, `run_task_queues`,
+//! step what the executor does around preemption: `run`, `run_idle`, `run_task_queues`,
 //! `run_one_task_queue`, `finish_task_queue_run` with the charge
 //! `account_vruntime` makes, the window in `Preempted`
 //! (`preempted_inline`, `preempted_last`, `hold`, `close_window`,
@@ -155,7 +155,8 @@
 //!   Forgetting a remembered task that another executor's context destroys
 //!   needs one too, and is not modelled beyond the code path.
 //! - With one executor, cleanup never runs inside a slice or while one is set
-//!   up: it runs between runs and at drop. So `slice_owner`, which only
+//!   up: it runs between runs, at drop, and in `run_idle`, which runs
+//!   between slices. So `slice_owner`, which only
 //!   cleanup during another executor's slice sets, stays empty, and a window
 //!   that such cleanup opens before a slice's first poll, which the slice's
 //!   end keeps with no last task, steps and names, cannot arise; neither is
@@ -163,6 +164,23 @@
 //!   `need_preempt` ends before its first poll is modelled, and opens no
 //!   window. The tripwire covers `with_cleanup`, `preempted_inline` and
 //!   `preempted_last`.
+//! - `run_idle` runs the backend's idle work, which is user code, after the
+//!   main future is polled in a round that left nothing runnable and before
+//!   the spin pass, when the backend `wants_idle`; skipping it is a batch that
+//!   does nothing, which the spin pass covers. It skips the spin pass and the
+//!   park when a queue is runnable once it returns. It is folded into the spin
+//!   pass: it can do what a waker in that pass can, wake, spawn, cancel,
+//!   remove an idle queue or panic, and a spin pass that wakes, spawns or
+//!   cancels returns to the loop top, as `run_idle` does when it leaves a
+//!   queue runnable, which a wake, a cancel or a hold always does. A spawn
+//!   whose inline poll finishes it leaves nothing runnable, so the code goes
+//!   on to spin where the model returns to the loop top; its next `react` pass
+//!   offers the same wakes, with the window still open, before it ends the
+//!   window. Glommio's idle callbacks `spawn_into` the default queue rather
+//!   than polling inline, which reaches the state of an inline spawn there
+//!   that yields. `run_idle` runs in `with_cleanup(None, ...)` with no slice
+//!   under way, so in the default queue with `slice_owner` left empty, and it
+//!   charges the default queue's runtime, not its vruntime.
 //! - When a poll panics, `PollGuard` drops its future as the slice unwinds,
 //!   and that destructor can wake and spawn; the futures of the polls beneath
 //!   it, dropped as the unwind goes on, run nothing in the model.
@@ -662,7 +680,7 @@ impl Default for Frame {
 enum PassKind {
     /// `react`, at the loop top: clears `need_preempt` as it rearms.
     React,
-    /// `spin_poll_io` on the idle path, before parking.
+    /// `run_idle` and then `spin_poll_io` on the idle path, before parking.
     Spin,
 }
 
@@ -2939,7 +2957,8 @@ const MIRRORED: &[(&str, &str, u64)] = &[
         "pub(crate) fn finish_task_queue_run(",
         0xbe156652944ace2d,
     ),
-    ("mod.rs", "pub fn run<T>(", 0x7586b8114d70e648),
+    ("mod.rs", "fn run_idle(", 0x344066b5469d4e29),
+    ("mod.rs", "pub fn run<T>(", 0x6d76ea0a6678dd2e),
     (
         "context.rs",
         "pub(crate) fn with_cleanup<T>(",

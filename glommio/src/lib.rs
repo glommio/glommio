@@ -323,6 +323,8 @@ macro_rules! wake {
 
 mod free_list;
 
+mod idle;
+
 mod reactor;
 mod sys;
 pub mod task;
@@ -486,6 +488,7 @@ pub use crate::{
         PoolThreadHandles, RecvBuffers, RecvBuffersShape, ScopedTask, Task, TaskQueueHandle,
         TaskQueueStats, UnobservedPanic,
     },
+    idle::BeforeParkHandle,
     shares::{Shares, SharesManager},
     sys::hardware_topology::CpuLocation,
 };

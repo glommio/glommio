@@ -1,5 +1,5 @@
 [workspace]
-members  = ["examples", "glommio", "glommio-core", "glommio-macros"]
+members  = ["examples", "glommio", "glommio-core", "glommio-dense-registry", "glommio-macros"]
 resolver = "2"
 
 [workspace.package]

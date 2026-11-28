@@ -1928,8 +1928,10 @@ mod test {
                     .with_buffer_size(4096)
                     .with_read_ahead(4)
                     .build();
-                reader.state.borrow_mut().error =
-                    Some(io::Error::other("a read that failed elsewhere"));
+                set_reader_error(
+                    &mut reader,
+                    io::Error::other("a read that failed elsewhere"),
+                );
                 crate::timer::sleep(Duration::from_millis(10)).await;
                 let mut buf = [0u8; 16];
                 assert!(reader.read(&mut buf).await.is_err());
@@ -1943,6 +1945,150 @@ mod test {
                 reader.close().await.unwrap();
             });
         }
+    }
+
+    /// An error the stream recorded is returned by the next read even when
+    /// the buffer that read asks for is already in memory, and only once.
+    #[test]
+    fn a_recorded_error_comes_before_a_buffer_already_read() {
+        for dir in make_test_directories("error-before-ready-buffer") {
+            test_executor!(async move {
+                let path = dir.path.join("testfile");
+                std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+                let file = DmaFile::open(&path).await.unwrap();
+                let mut reader = DmaStreamReaderBuilder::new(file)
+                    .with_buffer_size(4096)
+                    .with_read_ahead(4)
+                    .build();
+                let mut buf = [0u8; 16];
+                assert_eq!(reader.read(&mut buf).await.unwrap(), 16);
+                set_reader_error(
+                    &mut reader,
+                    io::Error::other("a read that failed elsewhere"),
+                );
+                let err = reader.read(&mut buf).await.unwrap_err();
+                assert!(
+                    err.to_string().contains("a read that failed elsewhere"),
+                    "{err}"
+                );
+                assert_eq!(reader.read(&mut buf).await.unwrap(), 16);
+                assert_eq!(reader.current_pos(), 32);
+                reader.close().await.unwrap();
+            });
+        }
+    }
+
+    /// A failed stream read names the operation and the file.
+    #[test]
+    fn a_failed_stream_read_names_the_operation_and_the_file() {
+        for dir in make_test_directories("failed-read-names-file") {
+            test_executor!(async move {
+                let path = dir.path.join("write_only");
+                std::fs::write(&path, vec![7u8; 16 << 10]).unwrap();
+                let file = crate::io::OpenOptions::new()
+                    .write(true)
+                    .dma_open(&path)
+                    .await
+                    .unwrap();
+                let mut reader = DmaStreamReaderBuilder::new(file)
+                    .with_buffer_size(4096)
+                    .build();
+                let err = reader.get_buffer_aligned(16).await.unwrap_err().to_string();
+                assert!(err.contains("op: Reading"), "{err}");
+                assert!(err.contains("write_only"), "{err}");
+                let _ = reader.close().await;
+            });
+        }
+    }
+
+    /// Reads of every size, from every offset, over buffers whose size is not
+    /// a power of two and a file that ends inside a buffer, return the bytes
+    /// at their place in the file, and nothing past its end.
+    #[test]
+    fn buffers_sliced_at_any_offset_hold_the_bytes_at_their_place() {
+        let dir = make_test_directories("sliced-npot-buffers").remove(0);
+        test_executor!(async move {
+            let filename = dir.path.join("testfile");
+            let pattern = |v: u64| (v / 4096) as u8 ^ v as u8;
+            let size = 16 * 4096 + 100;
+            std::fs::write(&filename, (0..size).map(pattern).collect::<Vec<u8>>()).unwrap();
+
+            for (start, step, read_ahead) in [
+                (0, 5000, 2),
+                (13000, 12288, 0),
+                (7, 1, 3),
+                (12287, 12289, 1),
+            ] {
+                let file = DmaFile::open(&filename).await.unwrap();
+                let mut reader = DmaStreamReaderBuilder::new(file)
+                    .with_buffer_size(3 * 4096)
+                    .with_read_ahead(read_ahead)
+                    .with_start_pos(start)
+                    .build();
+                let mut pos = start;
+                loop {
+                    let read = reader.get_buffer_aligned(step).await.unwrap();
+                    if read.is_empty() {
+                        break;
+                    }
+                    assert!(read.len() as u64 <= step);
+                    for (i, &b) in read.iter().enumerate() {
+                        assert_eq!(
+                            b,
+                            pattern(pos + i as u64),
+                            "byte {} from {start}",
+                            pos + i as u64
+                        );
+                    }
+                    pos += read.len() as u64;
+                    assert_eq!(reader.current_pos(), pos);
+                    if step == 1 && pos > start + 30000 {
+                        reader.skip(size);
+                    }
+                }
+                assert!(pos == size || step == 1, "stopped at {pos} from {start}");
+                reader.close().await.unwrap();
+            }
+        });
+    }
+
+    /// The reads a reader makes are counted to the task queue it runs in, and
+    /// a direct I/O read never goes to the latency ring, even from a queue
+    /// whose latency matters.
+    #[test]
+    fn a_readers_reads_are_counted_to_its_task_queue() {
+        let dir = make_test_directories("reader-queue-stats").remove(0);
+        test_executor!(async move {
+            let filename = dir.path.join("testfile");
+            std::fs::write(&filename, vec![7u8; 64 << 10]).unwrap();
+            let queue = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::Matters(Duration::from_millis(1)),
+                "reader",
+            );
+            let before = crate::executor().io_stats().all_rings().file_reads().0;
+            crate::spawn_local_into(
+                async move {
+                    let file = DmaFile::open(&filename).await.unwrap();
+                    let mut reader = DmaStreamReaderBuilder::new(file)
+                        .with_buffer_size(4096)
+                        .with_read_ahead(4)
+                        .build();
+                    let mut out = Vec::new();
+                    reader.read_to_end(&mut out).await.unwrap();
+                    assert_eq!(out.len(), 64 << 10);
+                    reader.close().await.unwrap();
+                },
+                queue,
+            )
+            .unwrap()
+            .await;
+            let all = crate::executor().io_stats().all_rings().file_reads().0 - before;
+            let stats = crate::executor().task_queue_io_stats(queue).unwrap();
+            assert!(all >= 16, "{all} reads");
+            assert_eq!(stats.all_rings().file_reads().0, all);
+            assert_eq!(stats.latency_ring.file_reads().0, 0);
+        });
     }
 
     file_stream_write_test!(write_more_than_write_behind, path, _k, filename, file, {
@@ -2312,6 +2458,10 @@ mod test {
 
         reader.close().await.unwrap();
     });
+
+    fn set_reader_error(reader: &mut DmaStreamReader, err: io::Error) {
+        reader.state.borrow_mut().error = Some(err);
+    }
 
     #[track_caller]
     fn expect_specific_error<T>(

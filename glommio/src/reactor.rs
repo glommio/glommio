@@ -658,8 +658,7 @@ impl Reactor {
         let source = self.new_source(raw, SourceType::Read(pollable, None), Some(stats));
 
         if let Some(scheduler) = scheduler {
-            if let Some(source) =
-                scheduler.consume_scheduled(pos..pos.saturating_add(size as u64), Some(&self.sys))
+            if let Some(source) = scheduler.consume_scheduled(pos..pos.saturating_add(size as u64))
             {
                 source
             } else {
@@ -687,8 +686,7 @@ impl Reactor {
         );
 
         if let Some(scheduler) = scheduler {
-            if let Some(source) =
-                scheduler.consume_scheduled(pos..pos.saturating_add(size as u64), Some(&self.sys))
+            if let Some(source) = scheduler.consume_scheduled(pos..pos.saturating_add(size as u64))
             {
                 source
             } else {

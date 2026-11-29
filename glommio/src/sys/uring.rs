@@ -764,16 +764,6 @@ fn record_stats<Ring: UringCommon>(
             fulfilled(res, ring.io_stats_for_task_queue_mut(handle), 1);
         }
     }
-
-    let reuses = src.reused_in_flight as u64;
-    if reuses > 0 {
-        if let Some(reused) = src.stats_collection.and_then(|x| x.reused) {
-            reused(res, ring.io_stats_mut(), reuses);
-            if let Some(handle) = src.task_queue {
-                reused(res, ring.io_stats_for_task_queue_mut(handle), reuses);
-            }
-        }
-    }
 }
 
 /// Find the next complete chain of events from the queue.

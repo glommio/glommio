@@ -2137,36 +2137,49 @@ pub(crate) struct Reactor {
     /// Multishot receives that ended because the buffers ran out, since the
     /// stats were last taken.
     recv_buffers_exhausted: Cell<u64>,
-    /// Reads served by sharing another consumer's read, since the stats were
-    /// last taken, for the main ring and the poll ring. They are kept apart
-    /// from the rings so that one can be counted while a ring is borrowed.
-    main_reused: RefCell<ReusedReads>,
-    poll_reused: RefCell<ReusedReads>,
+    /// What is recorded as a consumer takes a result, since the stats were
+    /// last taken, for the main ring and the poll ring: the reads served by
+    /// sharing another consumer's read, and the latencies. They are kept
+    /// apart from the rings so that a result can be taken while a ring is
+    /// borrowed.
+    main_results: RefCell<ResultStats>,
+    poll_results: RefCell<ResultStats>,
 }
 
 #[derive(Default)]
-struct ReusedReads {
+struct ResultStats {
     all: RingIoStats,
     task_queues: AHashMap<usize, RingIoStats>,
 }
 
-impl ReusedReads {
-    /// Moves the counts for every queue into `ring`.
+impl ResultStats {
+    /// Moves what was recorded for every queue into `ring`.
     fn take_all_into(&mut self, ring: &mut RingIoStats) {
         Self::take_into(&mut self.all, ring);
     }
 
-    /// Moves the counts for the task queue of index `queue` into `ring`,
-    /// which is made if the queue has counts and no other stats.
+    /// Moves what was recorded for the task queue of index `queue` into
+    /// `ring`, which is made if the queue has no other stats.
     fn take_queue_into(&mut self, queue: usize, ring: &mut Option<RingIoStats>) {
         if let Some(reused) = self.task_queues.get_mut(&queue) {
             Self::take_into(reused, ring.get_or_insert_with(Default::default));
         }
     }
 
-    fn take_into(reused: &mut RingIoStats, ring: &mut RingIoStats) {
-        ring.file_deduped_reads += std::mem::take(&mut reused.file_deduped_reads);
-        ring.file_deduped_bytes_read += std::mem::take(&mut reused.file_deduped_bytes_read);
+    /// A ring records no latency itself, so its empty sketches change places
+    /// with the recorded ones.
+    fn take_into(results: &mut RingIoStats, ring: &mut RingIoStats) {
+        ring.file_deduped_reads += std::mem::take(&mut results.file_deduped_reads);
+        ring.file_deduped_bytes_read += std::mem::take(&mut results.file_deduped_bytes_read);
+        std::mem::swap(
+            &mut ring.pre_reactor_io_scheduler_latency_us,
+            &mut results.pre_reactor_io_scheduler_latency_us,
+        );
+        std::mem::swap(&mut ring.io_latency_us, &mut results.io_latency_us);
+        std::mem::swap(
+            &mut ring.post_reactor_io_scheduler_latency_us,
+            &mut results.post_reactor_io_scheduler_latency_us,
+        );
     }
 }
 
@@ -2419,8 +2432,8 @@ impl Reactor {
             recv_multi_refused: Cell::new(false),
             bundle_refused: Cell::new(false),
             recv_buffers_exhausted: Cell::new(0),
-            main_reused: RefCell::default(),
-            poll_reused: RefCell::default(),
+            main_results: RefCell::default(),
+            poll_results: RefCell::default(),
         })
     }
 
@@ -3683,13 +3696,37 @@ impl Reactor {
         let Some(reused) = source.stats_collection().and_then(|x| x.reused) else {
             return;
         };
-        let stats = match &*source.source_type() {
-            SourceType::Read(PollableStatus::Pollable, _) => &self.poll_reused,
-            _ => &self.main_reused,
-        };
-        let mut stats = stats.borrow_mut();
+        let mut stats = self.result_stats_for(source).borrow_mut();
         reused(result, &mut stats.all, 1);
         reused(result, stats.task_queues.entry(sharer).or_default(), 1);
+    }
+
+    /// Records the latencies of `source`, whose result is being taken, under
+    /// the ring it ran on and the task queue that asked for it. It borrows no
+    /// ring either.
+    pub(crate) fn record_latency(
+        &self,
+        source: &Source,
+        latency: crate::sys::source::LatencyCollectionFn,
+        pre_lat: Duration,
+        io_lat: Duration,
+        post_lat: Duration,
+    ) {
+        let queue = source.task_queue();
+        let mut stats = self.result_stats_for(source).borrow_mut();
+        latency(pre_lat, io_lat, post_lat, &mut stats.all);
+        if let Some(queue) = queue {
+            let stats = stats.task_queues.entry(queue.index()).or_default();
+            latency(pre_lat, io_lat, post_lat, stats);
+        }
+    }
+
+    fn result_stats_for(&self, source: &Source) -> &RefCell<ResultStats> {
+        match &*source.source_type() {
+            SourceType::Read(PollableStatus::Pollable, _)
+            | SourceType::Write(PollableStatus::Pollable, _) => &self.poll_results,
+            _ => &self.main_results,
+        }
     }
 
     /// The socket ring reports under the latency ring, whose work it took
@@ -3702,9 +3739,9 @@ impl Reactor {
         }
         lat.recv_buffers_exhausted = self.recv_buffers_exhausted.take();
         let mut main = std::mem::take(&mut self.main_ring.borrow_mut().stats);
-        self.main_reused.borrow_mut().take_all_into(&mut main);
+        self.main_results.borrow_mut().take_all_into(&mut main);
         let mut poll = std::mem::take(&mut self.poll_ring.borrow_mut().stats);
-        self.poll_reused.borrow_mut().take_all_into(&mut poll);
+        self.poll_results.borrow_mut().take_all_into(&mut poll);
         IoStats::new(main, lat, poll)
     }
 
@@ -3734,10 +3771,10 @@ impl Reactor {
                 .map(std::mem::take)
         });
         let (mut main, mut poll) = (main, poll);
-        self.main_reused
+        self.main_results
             .borrow_mut()
             .take_queue_into(h.index(), &mut main);
-        self.poll_reused
+        self.poll_results
             .borrow_mut()
             .take_queue_into(h.index(), &mut poll);
 

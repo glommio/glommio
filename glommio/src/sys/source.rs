@@ -422,21 +422,10 @@ impl Source {
                 let io_lat = lat.fulfilled_at - lat.submitted_at;
                 let post_lat = lat.fulfilled_at.elapsed();
 
-                let reactor = &crate::executor().reactor().sys;
-                (stat_fn)(
-                    pre_lat,
-                    io_lat,
-                    post_lat,
-                    reactor.ring_for_source(self).io_stats_mut(),
-                );
-                (stat_fn)(
-                    pre_lat,
-                    io_lat,
-                    post_lat,
-                    reactor
-                        .ring_for_source(self)
-                        .io_stats_for_task_queue_mut(crate::executor().current_task_queue()),
-                );
+                crate::executor()
+                    .reactor()
+                    .sys
+                    .record_latency(self, stat_fn, pre_lat, io_lat, post_lat);
             }
         }
 

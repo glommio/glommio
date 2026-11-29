@@ -1,9 +1,10 @@
-use crate::{io::glommio_file::Identity, sys::Source, IoRequirements};
+use crate::{io::glommio_file::Identity, sys::Source, IoRequirements, TaskQueueHandle};
 use intrusive_collections::{intrusive_adapter, Bound, KeyAdapter, RBTree, RBTreeLink};
 use std::{
     borrow::Borrow,
     cell::{Cell, RefCell},
     io,
+    num::NonZeroU32,
     ops::{Deref, Range},
     rc::{Rc, Weak},
     task::{Context, Poll},
@@ -114,7 +115,14 @@ impl Drop for FileScheduler {
 impl FileScheduler {
     /// Finds a scheduled read covering `data_range` to share. A read that has
     /// already failed is passed over, so the caller issues its own and retries.
-    pub(crate) fn consume_scheduled(&self, data_range: Range<u64>) -> Option<ScheduledSource> {
+    ///
+    /// The share is counted as a reuse to the `sharer` task queue, if one is
+    /// given, once the consumer sees its result.
+    pub(crate) fn consume_scheduled(
+        &self,
+        data_range: Range<u64>,
+        sharer: Option<TaskQueueHandle>,
+    ) -> Option<ScheduledSource> {
         let sources = self.inner.sources.borrow();
         let earliest = data_range.end.saturating_sub(self.inner.longest.get());
         let mut cursor = sources.upper_bound(Bound::Included(&data_range.start));
@@ -136,7 +144,9 @@ impl FileScheduler {
             inner: sched_source,
             file: Rc::downgrade(&self.inner),
             offseted_range: offset_start..offset_start + (data_range.end - data_range.start),
-            reuse_uncounted: Cell::new(true),
+            uncounted_sharer: Cell::new(sharer.and_then(|queue| {
+                NonZeroU32::new(u32::try_from(queue.index()).ok()?.checked_add(1)?)
+            })),
         })
     }
 
@@ -157,7 +167,7 @@ impl FileScheduler {
             inner: scheduled,
             file: Rc::downgrade(&self.inner),
             offseted_range: 0..data_range.end - data_range.start,
-            reuse_uncounted: Cell::new(false),
+            uncounted_sharer: Cell::new(None),
         }
     }
 }
@@ -182,9 +192,10 @@ pub struct ScheduledSource {
     inner: Rc<ScheduledSourceInner>,
     file: Weak<FileSchedulerInner>,
     offseted_range: Range<u64>,
-    /// Whether this shares a read another consumer started and is yet to be
-    /// counted as a reuse.
-    reuse_uncounted: Cell<bool>,
+    /// The task queue that shares a read another consumer started, until the
+    /// share is counted as a reuse. It is kept as the queue's index plus one,
+    /// in four bytes, so that the handle is no larger than a flag makes it.
+    uncounted_sharer: Cell<Option<NonZeroU32>>,
 }
 
 impl Clone for ScheduledSource {
@@ -194,7 +205,7 @@ impl Clone for ScheduledSource {
             inner: self.inner.clone(),
             file: self.file.clone(),
             offseted_range: self.offseted_range.clone(),
-            reuse_uncounted: Cell::new(false),
+            uncounted_sharer: Cell::new(None),
         }
     }
 }
@@ -209,19 +220,24 @@ impl ScheduledSource {
             }),
             file: Default::default(),
             offseted_range: 0..data_range.end - data_range.start,
-            reuse_uncounted: Cell::new(false),
+            uncounted_sharer: Cell::new(None),
         }
     }
 
     /// Returns the result of the read, if it has completed.
     ///
     /// The first result a consumer sharing another's read sees is counted as
-    /// a reuse: to its own task queue, and for the bytes in its own range,
-    /// which is the aligned range it would otherwise have read itself.
+    /// a reuse: to the task queue that asked for the read, and for the bytes
+    /// in its own range, which is the aligned range it would otherwise have
+    /// read itself.
     pub(crate) fn result(&self) -> Option<io::Result<usize>> {
         let result = self.inner.source.result()?;
-        if self.reuse_uncounted.replace(false) {
-            self.count_reuse(&result);
+        if let (Some(sharer), Ok(read)) = (self.uncounted_sharer.take(), &result) {
+            crate::executor().reactor().sys.count_reused_read(
+                &self.inner.source,
+                sharer.get() as usize - 1,
+                &Ok(self.bytes_in_range(*read)),
+            );
         }
         Some(result)
     }
@@ -238,23 +254,6 @@ impl ScheduledSource {
 
     pub(crate) async fn collect_rw(&self) -> io::Result<usize> {
         std::future::poll_fn(|cx| self.poll_collect_rw(cx)).await
-    }
-
-    fn count_reuse(&self, result: &io::Result<usize>) {
-        let source = &self.inner.source;
-        let (Ok(read), Some(reused)) = (result, source.stats_collection().and_then(|x| x.reused))
-        else {
-            return;
-        };
-        let in_range = Ok(self.bytes_in_range(*read));
-        let reactor = crate::executor().reactor();
-        let mut ring = reactor.sys.ring_for_source(source);
-        reused(&in_range, ring.io_stats_mut(), 1);
-        reused(
-            &in_range,
-            ring.io_stats_for_task_queue_mut(crate::executor().current_task_queue()),
-            1,
-        );
     }
 
     /// How many of the `read` bytes the underlying read returned lie in this
@@ -373,12 +372,12 @@ pub(crate) mod test {
 
         let file = sched.get_file_scheduler((0, 1));
 
-        assert!(file.consume_scheduled(0..512).is_none());
+        assert!(file.consume_scheduled(0..512, None).is_none());
         let sched_source1 = file.schedule(
             Source::new(Default::default(), 0, SourceType::Invalid, None, None),
             0..512,
         );
-        let sched_source2 = file.consume_scheduled(0..512).unwrap();
+        let sched_source2 = file.consume_scheduled(0..512, None).unwrap();
 
         assert!(Rc::ptr_eq(&sched_source1.inner, &sched_source2.inner));
 
@@ -398,7 +397,7 @@ pub(crate) mod test {
             Source::new(Default::default(), 0, SourceType::Invalid, None, None),
             4096..8192,
         );
-        let reused = file.consume_scheduled(4096..8192).unwrap();
+        let reused = file.consume_scheduled(4096..8192, None).unwrap();
         assert_eq!(reused.offseted_range, 0..4096);
     }
 
@@ -411,7 +410,7 @@ pub(crate) mod test {
             Source::new(Default::default(), 0, SourceType::Invalid, None, None),
             0..16384,
         );
-        let reused = file.consume_scheduled(4096..8192).unwrap();
+        let reused = file.consume_scheduled(4096..8192, None).unwrap();
         assert!(Rc::ptr_eq(&reused.inner, &in_flight.inner));
         assert_eq!(reused.offseted_range, 4096..8192);
     }
@@ -425,7 +424,7 @@ pub(crate) mod test {
             Source::new(Default::default(), 0, SourceType::Invalid, None, None),
             0..4096,
         );
-        assert!(file.consume_scheduled(2048..6144).is_none());
+        assert!(file.consume_scheduled(2048..6144, None).is_none());
     }
 
     /// The covering read is found behind a shorter one that starts later.
@@ -441,7 +440,7 @@ pub(crate) mod test {
             Source::new(Default::default(), 0, SourceType::Invalid, None, None),
             4096..6144,
         );
-        let reused = file.consume_scheduled(5120..12288).unwrap();
+        let reused = file.consume_scheduled(5120..12288, None).unwrap();
         assert!(Rc::ptr_eq(&reused.inner, &wide.inner));
         assert_eq!(reused.offseted_range, 5120..12288);
     }
@@ -459,13 +458,13 @@ pub(crate) mod test {
         );
         failed.inner.source.inner.borrow_mut().wakers.result =
             Some(Err(std::io::Error::from_raw_os_error(libc::EIO)));
-        assert!(file.consume_scheduled(0..4096).is_none());
+        assert!(file.consume_scheduled(0..4096, None).is_none());
 
         let retried = file.schedule(
             Source::new(Default::default(), 0, SourceType::Invalid, None, None),
             0..4096,
         );
-        let reused = file.consume_scheduled(1024..2048).unwrap();
+        let reused = file.consume_scheduled(1024..2048, None).unwrap();
         assert!(Rc::ptr_eq(&reused.inner, &retried.inner));
     }
 
@@ -761,6 +760,68 @@ pub(crate) mod test {
             file.close_rc().await.expect("failed to close file");
         }
     );
+
+    dma_file_test!(
+        a_shared_read_is_counted_to_the_queue_that_asked_for_it,
+        path,
+        _k,
+        {
+            let file = a_scheduled_file_of(&path, 4096).await;
+            let taker = crate::executor().current_task_queue();
+            let asker = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::NotImportant,
+                "asker",
+            );
+            let deduped = |queue| {
+                crate::executor()
+                    .task_queue_io_stats(queue)
+                    .unwrap()
+                    .all_rings()
+                    .file_deduped_reads()
+            };
+
+            let started = file.start_read_aligned(0, 4096);
+            let shared = crate::spawn_local_into(
+                crate::enclose! { (file) async move { file.start_read_aligned(0, 4096) } },
+                asker,
+            )
+            .unwrap()
+            .await;
+            assert_eq!(shared.collect_rw().await.unwrap(), 4096);
+            assert_eq!(deduped(asker), (1, 4096));
+            assert_eq!(deduped(taker), (0, 0));
+            drop((started, shared));
+            file.close_rc().await.expect("failed to close file");
+        }
+    );
+
+    /// Latencies are left unrecorded: taking the result of any read inside
+    /// its wake fails while they are.
+    #[test]
+    fn a_shared_read_polled_inside_its_wake_is_counted() {
+        for dir in make_test_directories("dma-a_shared_read_polled_inside_its_wake") {
+            let path = dir.path.clone();
+            let executor = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+                .make()
+                .unwrap();
+            executor.run(async move {
+                let file = a_scheduled_file_of(&path, 4096).await;
+                let started = file.start_read_aligned(0, 4096);
+                let read = Rc::new(Cell::new(None));
+                crate::test_utils::poll_on_wake(crate::enclose! { (file, read) async move {
+                    let shared = file.start_read_aligned(0, 4096);
+                    read.set(Some(shared.collect_rw().await.unwrap()));
+                }});
+                assert_eq!(read.get(), None, "the read completed before it was shared");
+                assert_eq!(started.collect_rw().await.unwrap(), 4096);
+                assert_eq!(read.get(), Some(4096), "the read polled inside its wake");
+                assert_eq!(deduped_reads(), (1, 4096));
+                drop(started);
+                file.close_rc().await.expect("failed to close file");
+            });
+        }
+    }
 
     dma_file_test!(file_offset_dedup, path, _k, {
         let mut new_file = Rc::new(

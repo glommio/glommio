@@ -490,6 +490,10 @@ impl Source {
         self.inner.borrow().raw
     }
 
+    pub(crate) fn task_queue(&self) -> Option<TaskQueueHandle> {
+        self.inner.borrow().task_queue
+    }
+
     pub(crate) fn stats_collection(&self) -> Option<&'static StatsCollection> {
         self.inner.borrow().stats_collection
     }

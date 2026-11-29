@@ -2137,6 +2137,24 @@ pub(crate) struct Reactor {
     /// Multishot receives that ended because the buffers ran out, since the
     /// stats were last taken.
     recv_buffers_exhausted: Cell<u64>,
+    /// Reads served by sharing another consumer's read, since the stats were
+    /// last taken, for the main ring and the poll ring. They are kept apart
+    /// from the rings so that one can be counted while a ring is borrowed.
+    main_reused: RefCell<ReusedReads>,
+    poll_reused: RefCell<ReusedReads>,
+}
+
+#[derive(Default)]
+struct ReusedReads {
+    all: RingIoStats,
+    task_queues: AHashMap<usize, RingIoStats>,
+}
+
+fn stats_sum(ring: Option<RingIoStats>, reused: Option<RingIoStats>) -> Option<RingIoStats> {
+    match (ring, reused) {
+        (Some(ring), Some(reused)) => Some([&ring, &reused].into_iter().sum()),
+        (ring, reused) => ring.or(reused),
+    }
 }
 
 pub(crate) fn common_flags() -> PollFlags {
@@ -2388,6 +2406,8 @@ impl Reactor {
             recv_multi_refused: Cell::new(false),
             bundle_refused: Cell::new(false),
             recv_buffers_exhausted: Cell::new(0),
+            main_reused: RefCell::default(),
+            poll_reused: RefCell::default(),
         })
     }
 
@@ -3638,6 +3658,27 @@ impl Reactor {
         }
     }
 
+    /// Counts one read that the task queue of index `sharer` was served by
+    /// sharing `source`, under the ring `source` was read on. It borrows no
+    /// ring, so it can be called from a waker run as that read completes.
+    pub(crate) fn count_reused_read(
+        &self,
+        source: &Source,
+        sharer: usize,
+        result: &io::Result<usize>,
+    ) {
+        let Some(reused) = source.stats_collection().and_then(|x| x.reused) else {
+            return;
+        };
+        let stats = match &*source.source_type() {
+            SourceType::Read(PollableStatus::Pollable, _) => &self.poll_reused,
+            _ => &self.main_reused,
+        };
+        let mut stats = stats.borrow_mut();
+        reused(result, &mut stats.all, 1);
+        reused(result, stats.task_queues.entry(sharer).or_default(), 1);
+    }
+
     /// The socket ring reports under the latency ring, whose work it took
     /// over, so [`IoStats`] keeps its three fields.
     pub fn io_stats(&self) -> IoStats {
@@ -3647,10 +3688,14 @@ impl Reactor {
             lat = [&lat, &sock].into_iter().sum();
         }
         lat.recv_buffers_exhausted = self.recv_buffers_exhausted.take();
+        let main = std::mem::take(&mut self.main_ring.borrow_mut().stats);
+        let main_reused = std::mem::take(&mut self.main_reused.borrow_mut().all);
+        let poll = std::mem::take(&mut self.poll_ring.borrow_mut().stats);
+        let poll_reused = std::mem::take(&mut self.poll_reused.borrow_mut().all);
         IoStats::new(
-            std::mem::take(&mut self.main_ring.borrow_mut().stats),
+            [&main, &main_reused].into_iter().sum(),
             lat,
-            std::mem::take(&mut self.poll_ring.borrow_mut().stats),
+            [&poll, &poll_reused].into_iter().sum(),
         )
     }
 
@@ -3679,6 +3724,10 @@ impl Reactor {
                 .get_mut(h)
                 .map(std::mem::take)
         });
+        let main_reused = self.main_reused.borrow_mut().task_queues.remove(&h.index());
+        let poll_reused = self.poll_reused.borrow_mut().task_queues.remove(&h.index());
+        let main = stats_sum(main, main_reused);
+        let poll = stats_sum(poll, poll_reused);
 
         if let (None, None, None, None) = (&main, &lat, &poll, &sock) {
             None

@@ -296,6 +296,11 @@ pub(crate) struct InnerSource {
     /// Whether blocking I/O completion should wake a latency-sensitive executor.
     pub(crate) latency_sensitive: bool,
 
+    /// How many consumers took this source while its operation was in
+    /// flight. They are counted as reuses when it completes, to the task
+    /// queue that started the operation.
+    pub(crate) reused_in_flight: u32,
+
     pub(crate) timeout: Option<TimeSpec64>,
 
     pub(crate) enqueued: Option<EnqueuedSource>,
@@ -342,6 +347,7 @@ impl Source {
                 wakers: Wakers::new(),
                 source_type,
                 latency_sensitive: matches!(ioreq.latency_req, crate::Latency::Matters(_)),
+                reused_in_flight: 0,
                 enqueued: None,
                 timeout: None,
                 stats_collection,
@@ -393,6 +399,13 @@ impl Source {
             SourceType::Write(_, buffer) => buffer,
             x => panic!("Could not extract buffer. Source: {:?}", x),
         })
+    }
+
+    /// Records that one more consumer shares this source's operation, which
+    /// has not completed.
+    pub(crate) fn count_reuse_in_flight(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.reused_in_flight = inner.reused_in_flight.saturating_add(1);
     }
 
     /// Whether this I/O source has completed with an error. Unlike

@@ -136,13 +136,15 @@ impl FileScheduler {
             }
         };
 
-        if let Some(sched_source) = covering {
-            if let (Some(sys), Some(result)) = (sys, sched_source.source.result()) {
-                if let Some(reused) = sched_source
+        let sched_source = covering?;
+        match sched_source.source.result() {
+            None => sched_source.source.count_reuse_in_flight(),
+            Some(result) => {
+                let reused = sched_source
                     .source
                     .stats_collection()
-                    .and_then(|x| x.reused)
-                {
+                    .and_then(|x| x.reused);
+                if let (Some(sys), Some(reused)) = (sys, reused) {
                     let mut ring = sys.ring_for_source(&sched_source.source);
                     reused(&result, ring.io_stats_mut(), 1);
                     reused(
@@ -152,16 +154,14 @@ impl FileScheduler {
                     );
                 }
             }
-
-            let offset_start = data_range.start - sched_source.data_range.start;
-            Some(ScheduledSource {
-                inner: sched_source,
-                file: Rc::downgrade(&self.inner),
-                offseted_range: offset_start..offset_start + (data_range.end - data_range.start),
-            })
-        } else {
-            None
         }
+
+        let offset_start = data_range.start - sched_source.data_range.start;
+        Some(ScheduledSource {
+            inner: sched_source,
+            file: Rc::downgrade(&self.inner),
+            offseted_range: offset_start..offset_start + (data_range.end - data_range.start),
+        })
     }
 
     pub(crate) fn schedule(&self, source: Source, data_range: Range<u64>) -> ScheduledSource {
@@ -591,6 +591,101 @@ pub(crate) mod test {
         assert_eq!(io_stats.file_deduped_reads().0, 1);
         new_file.close_rc().await.expect("failed to close file");
     });
+
+    async fn a_scheduled_file_of_one_block(path: &std::path::Path) -> Rc<DmaFile> {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .dma_open(path.join("testfile"))
+            .await
+            .expect("failed to create file");
+        let mut buf = file.alloc_dma_buffer(4096);
+        buf.as_bytes_mut().fill(7);
+        file.write_at(buf, 0).await.expect("failed to write");
+        file.close().await.expect("failed to close file");
+        let file = Rc::new(
+            OpenOptions::new()
+                .read(true)
+                .dma_open(path.join("testfile"))
+                .await
+                .expect("failed to open file"),
+        );
+        file.attach_scheduler();
+        file
+    }
+
+    dma_file_test!(
+        a_read_shared_in_flight_is_deduped_though_its_sharer_never_waited,
+        path,
+        _k,
+        {
+            let file = a_scheduled_file_of_one_block(&path).await;
+            let first = file.start_read_aligned(0, 4096);
+            let second = file.start_read_aligned(0, 4096);
+            first.collect_rw().await.unwrap();
+
+            let io_stats = crate::executor().io_stats().all_rings();
+            assert_eq!(io_stats.file_reads().0, 1);
+            assert_eq!(io_stats.file_deduped_reads(), (1, 4096));
+            drop((first, second));
+            file.close_rc().await.expect("failed to close file");
+        }
+    );
+
+    dma_file_test!(
+        a_read_shared_in_flight_is_counted_to_the_queue_that_started_it,
+        path,
+        _k,
+        {
+            let file = a_scheduled_file_of_one_block(&path).await;
+            let queue = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::NotImportant,
+                "reader",
+            );
+            let reader = file.clone();
+            crate::spawn_local_into(
+                async move {
+                    let first = reader.start_read_aligned(0, 4096);
+                    let second = reader.start_read_aligned(0, 4096);
+                    first.collect_rw().await.unwrap();
+                    drop((first, second));
+                },
+                queue,
+            )
+            .unwrap()
+            .await;
+
+            let io_stats = crate::executor()
+                .task_queue_io_stats(queue)
+                .unwrap()
+                .all_rings();
+            assert_eq!(io_stats.file_deduped_reads(), (1, 4096));
+            file.close_rc().await.expect("failed to close file");
+        }
+    );
+
+    dma_file_test!(
+        a_read_shared_in_flight_is_deduped_once_however_often_its_sharer_polls,
+        path,
+        _k,
+        {
+            let file = a_scheduled_file_of_one_block(&path).await;
+            let first = file.start_read_aligned(0, 4096);
+            let second = file.start_read_aligned(0, 4096);
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            for _ in 0..3 {
+                assert!(second.poll_collect_rw(&mut cx).is_pending());
+            }
+            first.collect_rw().await.unwrap();
+
+            let io_stats = crate::executor().io_stats().all_rings();
+            assert_eq!(io_stats.file_reads().0, 1);
+            assert_eq!(io_stats.file_deduped_reads(), (1, 4096));
+            drop((first, second));
+            file.close_rc().await.expect("failed to close file");
+        }
+    );
 
     dma_file_test!(file_offset_dedup, path, _k, {
         let mut new_file = Rc::new(

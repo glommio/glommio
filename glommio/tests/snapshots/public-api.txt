@@ -1246,7 +1246,7 @@ impl core::convert::From<glommio::io::ReadResult> for glommio::io::DmaBuffer
 pub fn glommio::io::DmaBuffer::from(value: glommio::io::ReadResult) -> Self
 impl core::fmt::Debug for glommio::io::DmaBuffer
 pub fn glommio::io::DmaBuffer::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Freeze for glommio::io::DmaBuffer
+impl !core::marker::Freeze for glommio::io::DmaBuffer
 impl !core::marker::Send for glommio::io::DmaBuffer
 impl !core::marker::Sync for glommio::io::DmaBuffer
 impl core::marker::Unpin for glommio::io::DmaBuffer
@@ -1865,7 +1865,7 @@ impl<V: glommio::io::IoVec + core::marker::Unpin, S: futures_core::stream::Strea
 pub type glommio::io::ReadManyResult<V, S>::Item = core::result::Result<(V, glommio::io::ReadResult), glommio::GlommioError>
 pub fn glommio::io::ReadManyResult<V, S>::poll_next(self: core::pin::Pin<&mut Self>, cx: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::option::Option<Self::Item>>
 pub fn glommio::io::ReadManyResult<V, S>::size_hint(&self) -> (usize, core::option::Option<usize>)
-impl<V, S> core::marker::Freeze for glommio::io::ReadManyResult<V, S> where S: core::marker::Freeze
+impl<V, S> !core::marker::Freeze for glommio::io::ReadManyResult<V, S>
 impl<V, S> !core::marker::Send for glommio::io::ReadManyResult<V, S>
 impl<V, S> !core::marker::Sync for glommio::io::ReadManyResult<V, S>
 impl<V, S> core::marker::Unpin for glommio::io::ReadManyResult<V, S>
@@ -1925,7 +1925,7 @@ pub fn glommio::io::ReadResult::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> 
 impl core::ops::deref::Deref for glommio::io::ReadResult
 pub type glommio::io::ReadResult::Target = [u8]
 pub fn glommio::io::ReadResult::deref(&self) -> &[u8]
-impl core::marker::Freeze for glommio::io::ReadResult
+impl !core::marker::Freeze for glommio::io::ReadResult
 impl !core::marker::Send for glommio::io::ReadResult
 impl !core::marker::Sync for glommio::io::ReadResult
 impl core::marker::Unpin for glommio::io::ReadResult

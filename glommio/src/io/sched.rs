@@ -1,13 +1,16 @@
-use crate::{io::glommio_file::Identity, sys::Source, IoRequirements, TaskQueueHandle};
+use crate::{
+    io::glommio_file::Identity,
+    sys::{IoBuffer, Source},
+    IoRequirements, TaskQueueHandle,
+};
 use intrusive_collections::{intrusive_adapter, Bound, KeyAdapter, RBTree, RBTreeLink};
 use std::{
-    borrow::Borrow,
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     io,
     num::NonZeroU32,
-    ops::{Deref, Range},
+    ops::Range,
     rc::{Rc, Weak},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 #[derive(Debug)]
@@ -256,6 +259,26 @@ impl ScheduledSource {
         std::future::poll_fn(|cx| self.poll_collect_rw(cx)).await
     }
 
+    pub(crate) fn has_failed(&self) -> bool {
+        self.inner.source.has_failed()
+    }
+
+    pub(crate) fn add_waiter_single(&self, waker: &Waker) {
+        self.inner.source.add_waiter_single(waker)
+    }
+
+    pub(crate) fn add_waiter_unique(&self, waker: &Waker) {
+        self.inner.source.add_waiter_unique(waker)
+    }
+
+    pub(crate) fn add_waiter_many(&self, waker: Waker) {
+        self.inner.source.add_waiter_many(waker)
+    }
+
+    pub(crate) fn buffer(&self) -> Ref<'_, IoBuffer> {
+        self.inner.source.buffer()
+    }
+
     /// How many of the `read` bytes the underlying read returned lie in this
     /// source's range, which a reused source starts partway into.
     pub(crate) fn bytes_in_range(&self, read: usize) -> usize {
@@ -273,20 +296,6 @@ impl ScheduledSource {
                 .add(self.offseted_range.start as usize),
             (self.offseted_range.end - self.offseted_range.start) as usize,
         )
-    }
-}
-
-impl Deref for ScheduledSource {
-    type Target = Source;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner.source
-    }
-}
-
-impl Borrow<Source> for ScheduledSource {
-    fn borrow(&self) -> &Source {
-        &self.inner.source
     }
 }
 

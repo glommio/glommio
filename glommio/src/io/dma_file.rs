@@ -479,14 +479,32 @@ impl DmaFile {
     /// The position must be aligned to for Direct I/O. In most platforms
     /// that means 512 bytes.
     pub async fn read_at_aligned(&self, pos: u64, size: usize) -> Result<ReadResult> {
-        let source = self.file.reactor.upgrade().unwrap().read_dma(
+        let source = self.start_read_aligned(pos, size);
+        let read = source.collect_rw().await;
+        self.finish_read_aligned(source, read)
+    }
+
+    /// Queues the read [`read_at_aligned`](Self::read_at_aligned) makes and
+    /// returns its source, for a caller that polls it itself.
+    pub(crate) fn start_read_aligned(&self, pos: u64, size: usize) -> ScheduledSource {
+        self.file.reactor.upgrade().unwrap().read_dma(
             self.as_raw_fd(),
             pos,
             size,
             self.pollable,
             self.file.scheduler.borrow().as_ref(),
-        );
-        let read_size = enhanced_try!(source.collect_rw().await, "Reading", self.file)?;
+        )
+    }
+
+    /// Turns what a read from [`start_read_aligned`](Self::start_read_aligned)
+    /// returned into the result [`read_at_aligned`](Self::read_at_aligned)
+    /// gives.
+    pub(crate) fn finish_read_aligned(
+        &self,
+        source: ScheduledSource,
+        read: io::Result<usize>,
+    ) -> Result<ReadResult> {
+        let read_size = enhanced_try!(read, "Reading", self.file)?;
         let len = source.bytes_in_range(read_size);
         Ok(ReadResult::from_sliced_buffer(source, 0, len))
     }

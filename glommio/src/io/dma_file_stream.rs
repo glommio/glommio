@@ -4,17 +4,15 @@
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
 use crate::{
-    io::{read_result::ReadResult, DmaFile},
+    io::{read_result::ReadResult, DmaFile, ScheduledSource},
     sys::DmaBuffer,
     task, ByteSliceMutExt,
 };
-use ahash::AHashMap;
 use core::task::Waker;
 use futures_lite::{
     future::poll_fn,
     io::{AsyncRead, AsyncWrite},
     ready,
-    stream::{self, StreamExt},
 };
 use scopeguard::ScopeGuard;
 use std::{
@@ -29,12 +27,6 @@ use std::{
 };
 
 use crate::Result;
-
-macro_rules! current_error {
-    ( $state:expr ) => {
-        $state.error.take().map(|err| Err(err.into()))
-    };
-}
 
 #[derive(Debug, Clone)]
 /// Builds a DmaStreamReader, allowing linear access to a Direct I/O [`DmaFile`]
@@ -179,109 +171,28 @@ impl DmaStreamReaderBuilder {
     }
 }
 
+/// One buffer of a [`DmaStreamReader`]'s window.
 #[derive(Debug)]
-struct DmaStreamReaderState {
-    buffer_read_ahead_current_pos: u64,
-    max_pos: u64,
-    buffer_size: u64,
-    read_ahead: usize,
-    wakermap: AHashMap<u64, Waker>,
-    pending: AHashMap<u64, task::JoinHandle<()>>,
-    error: Option<io::Error>,
-    buffermap: AHashMap<u64, ReadResult>,
-    cached_buffer: Option<(u64, ReadResult)>,
+enum Block {
+    Reading(ScheduledSource),
+    Ready(ReadResult),
 }
 
-impl DmaStreamReaderState {
-    /// Drops the buffers before `id`, cached or still being read. Only the
-    /// read-ahead window is held, so this looks at what is there rather than
-    /// at every id a long skip passed over.
-    fn discard_buffers_before(&mut self, id: u64) {
-        self.buffermap.retain(|&held, _| held >= id);
-        self.pending.retain(|&held, handle| {
-            if held < id {
-                handle.cancel();
-            }
-            held >= id
-        });
-    }
+/// The buffers a [`DmaStreamReader`] holds, from the one at its position
+/// on. The reader polls their reads itself, so dropping it drops them, and a
+/// read still in flight is cancelled with its source. A read that fails is
+/// reported when the reader reaches its buffer, or when it closes.
+#[derive(Debug)]
+struct ReadWindow {
+    /// `blocks[i]` holds buffer `head + i`.
+    blocks: VecDeque<Block>,
+    head: u64,
+    read_ahead: usize,
+    max_pos: u64,
+    buffer_size: u64,
+}
 
-    fn replenish_read_ahead(&mut self, state: Rc<RefCell<Self>>, file: Rc<DmaFile>) {
-        for _ in self.buffermap.len() + self.pending.len()..self.read_ahead {
-            self.fill_buffer(state.clone(), file.clone());
-        }
-    }
-
-    fn fill_buffer(&mut self, read_state: Rc<RefCell<Self>>, file: Rc<DmaFile>) {
-        let pos = self.buffer_read_ahead_current_pos;
-        if self.fetch_buffer_at(pos, read_state, file) {
-            self.buffer_read_ahead_current_pos = pos.saturating_add(self.buffer_size);
-        }
-    }
-
-    /// Starts reading the buffer at `pos` unless it is past the end, cached
-    /// or being read already, and returns whether it did. A read skipped
-    /// because another failed still releases and wakes its waiter, which
-    /// then asks for the buffer again. The read holds the state weakly, so
-    /// dropping the reader drops the state, which cancels the read.
-    fn fetch_buffer_at(
-        &mut self,
-        pos: u64,
-        read_state: Rc<RefCell<Self>>,
-        file: Rc<DmaFile>,
-    ) -> bool {
-        let buffer_id = self.buffer_id(pos);
-
-        if pos > self.max_pos {
-            return false;
-        }
-        let len = self.buffer_size;
-
-        if self.pending.get(&buffer_id).is_some() || self.buffermap.get(&buffer_id).is_some() {
-            return false;
-        }
-
-        let read_state = Rc::downgrade(&read_state);
-        let pending = crate::spawn_local(async move {
-            futures_lite::future::yield_now().await;
-
-            let failed = match read_state.upgrade() {
-                Some(state) => state.borrow().error.is_some(),
-                None => return,
-            };
-            let buffer = if failed {
-                None
-            } else {
-                Some(file.read_at_aligned(pos, len as _).await)
-            };
-
-            let Some(read_state) = read_state.upgrade() else {
-                return;
-            };
-            let mut state = read_state.borrow_mut();
-            match buffer {
-                Some(Ok(buf)) => {
-                    state.buffermap.insert(buffer_id, buf);
-                }
-                Some(Err(x)) => {
-                    state.error = Some(x.into());
-                }
-                None => {}
-            }
-            state.pending.remove(&buffer_id);
-            let mut wakers = state.wakermap.remove(&buffer_id);
-            drop(state);
-            drop(read_state);
-            if let Some(w) = wakers.take() {
-                w.wake();
-            }
-        })
-        .detach();
-
-        self.pending.insert(buffer_id, pending);
-        true
-    }
-
+impl ReadWindow {
     fn offset_of(&self, pos: u64) -> usize {
         (pos % self.buffer_size) as usize
     }
@@ -290,54 +201,86 @@ impl DmaStreamReaderState {
         pos / self.buffer_size
     }
 
-    /// Returns true if heir was no waker for this `buffer_id`, otherwise, it
-    /// replaces the existing one and returns false.
-    fn add_waker(&mut self, buffer_id: u64, waker: Waker) -> bool {
-        self.wakermap.insert(buffer_id, waker).is_none()
+    /// Where buffer `id` starts, if a read may start there.
+    fn readable_pos(&self, id: u64) -> Option<u64> {
+        id.checked_mul(self.buffer_size)
+            .filter(|&pos| pos < self.max_pos)
     }
 
-    fn cancel_all_in_flight(&mut self) -> Vec<task::JoinHandle<()>> {
-        let mut handles = Vec::new();
-        for (_k, v) in self.pending.drain() {
-            v.cancel();
-            handles.push(v);
-        }
-        handles
-    }
-
-    fn update_cached_buffer(&mut self, buffer_id: &u64) -> Option<&ReadResult> {
-        if let Some(buffer) = self.buffermap.get(buffer_id) {
-            self.cached_buffer = Some((*buffer_id, buffer.clone()));
-            Some(buffer)
-        } else {
-            None
+    /// Starts reads after the last buffer held, until the window holds
+    /// `read_ahead` buffers or reaches the end.
+    fn replenish(&mut self, file: &DmaFile) {
+        while self.blocks.len() < self.read_ahead {
+            let Some(pos) = self.readable_pos(self.head + self.blocks.len() as u64) else {
+                break;
+            };
+            let source = file.start_read_aligned(pos, self.buffer_size as usize);
+            self.blocks.push_back(Block::Reading(source));
         }
     }
 
-    fn get_cached_buffer(&mut self, buffer_id: &u64) -> Option<&ReadResult> {
-        match &self.cached_buffer {
-            None => return self.update_cached_buffer(buffer_id),
-            Some((id, _)) => {
-                if id != buffer_id {
-                    self.update_cached_buffer(buffer_id);
-                }
+    /// Moves the window to start at buffer `id`, dropping the buffers before
+    /// it, so only those the window holds are looked at.
+    fn advance_to(&mut self, id: u64) {
+        let passed = id.saturating_sub(self.head);
+        let held = self.blocks.len() as u64;
+        self.blocks.drain(..passed.min(held) as usize);
+        self.head = self.head.max(id);
+    }
+
+    /// Takes the result of the first buffer's read if it has one, and
+    /// returns its failure. The buffer is left as it was on a failure.
+    fn collect_head(&mut self, file: &DmaFile) -> Option<io::Error> {
+        let Some(Block::Reading(source)) = self.blocks.front() else {
+            return None;
+        };
+        let read = source.result()?;
+        match file.finish_read_aligned(source.clone(), read) {
+            Ok(buffer) => {
+                self.blocks[0] = Block::Ready(buffer);
+                None
+            }
+            Err(err) => Some(err.into()),
+        }
+    }
+
+    /// Polls for the buffer the window starts at, reading it if the window
+    /// is empty. A failed read is returned once and empties the window, so
+    /// the next poll reads the buffer again.
+    fn poll_head(&mut self, cx: &Context<'_>, file: &DmaFile) -> Poll<Result<ReadResult>> {
+        if self.blocks.is_empty() {
+            let Some(pos) = self.readable_pos(self.head) else {
+                return Poll::Ready(Ok(ReadResult::empty_buffer()));
+            };
+            let source = file.start_read_aligned(pos, self.buffer_size as usize);
+            self.blocks.push_back(Block::Reading(source));
+        }
+        if let Some(err) = self.collect_head(file) {
+            self.blocks.clear();
+            return Poll::Ready(Err(err.into()));
+        }
+        match &self.blocks[0] {
+            Block::Ready(buffer) => Poll::Ready(Ok(buffer.clone())),
+            Block::Reading(source) => {
+                source.add_waiter_unique(cx.waker());
+                self.replenish(file);
+                Poll::Pending
             }
         }
-
-        if let Some((id, buffer)) = &self.cached_buffer {
-            if id == buffer_id {
-                return Some(buffer);
-            }
-        }
-        None
     }
-}
 
-impl Drop for DmaStreamReaderState {
-    fn drop(&mut self) {
-        for (_k, v) in self.pending.drain() {
-            v.cancel();
-        }
+    /// The failure to report as the reader closes: that of the first read
+    /// in the window that failed without the reader reaching it.
+    fn take_failure(&mut self, file: &DmaFile) -> Option<io::Error> {
+        self.blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Reading(source) if source.has_failed() => source
+                    .result()
+                    .and_then(|read| file.finish_read_aligned(source.clone(), read).err()),
+                _ => None,
+            })
+            .map(Into::into)
     }
 }
 
@@ -366,12 +309,9 @@ impl Drop for DmaStreamReaderState {
 /// struct.DmaStreamReader.html#method.get_buffer_aligned
 /// [`AsyncRead`]: https://docs.rs/futures/0.3.5/futures/io/trait.AsyncRead.html
 pub struct DmaStreamReader {
-    _start: u64,
-    end: u64,
     current_pos: u64,
-    buffer_size: u64,
     file: Rc<DmaFile>,
-    state: Rc<RefCell<DmaStreamReaderState>>,
+    window: ReadWindow,
 }
 
 macro_rules! collect_error {
@@ -410,53 +350,31 @@ impl DmaStreamReader {
     ///     reader.close().await.unwrap();
     /// });
     /// ```
-    pub async fn close(self) -> Result<()> {
-        let handles = {
-            let mut state = self.state.borrow_mut();
-            state.cancel_all_in_flight()
-        };
-
-        let to_cancel = handles.len();
-        let cancelled = stream::iter(handles).then(|f| f).count().await;
-        assert_eq!(to_cancel, cancelled);
+    pub async fn close(mut self) -> Result<()> {
+        let failed = self.window.take_failure(&self.file);
+        self.window.blocks.clear();
         let closed = self.file.close_rc().await;
-
-        let mut state = self.state.borrow_mut();
-        match state.error.take() {
+        match failed {
             Some(err) => Err(err.into()),
             None => closed.map(drop),
         }
     }
 
     fn new(builder: DmaStreamReaderBuilder) -> DmaStreamReader {
-        let state = DmaStreamReaderState {
-            buffer_read_ahead_current_pos: builder.start
-                - builder.start % builder.buffer_size as u64,
+        let buffer_size = builder.buffer_size as u64;
+        let mut window = ReadWindow {
+            blocks: VecDeque::with_capacity(builder.read_ahead.max(1)),
+            head: builder.start / buffer_size,
             read_ahead: builder.read_ahead,
             max_pos: builder.end,
-            buffer_size: builder.buffer_size as u64,
-            wakermap: AHashMap::with_capacity(builder.read_ahead),
-            buffermap: AHashMap::with_capacity(builder.read_ahead),
-            pending: AHashMap::with_capacity(builder.read_ahead),
-            error: None,
-            cached_buffer: None,
+            buffer_size,
         };
-
-        let state = Rc::new(RefCell::new(state));
-
-        {
-            let state_rc = state.clone();
-            let mut state = state.borrow_mut();
-            state.replenish_read_ahead(state_rc, builder.file.clone());
-        }
+        window.replenish(&builder.file);
 
         DmaStreamReader {
             file: builder.file,
-            _start: builder.start,
-            end: builder.end,
             current_pos: builder.start,
-            buffer_size: builder.buffer_size as _,
-            state,
+            window,
         }
     }
 
@@ -490,21 +408,15 @@ impl DmaStreamReader {
     /// Note that the end range is exclusive, so if we didn't cross a buffer
     /// boundary we don't discard anything.
     pub fn skip(&mut self, bytes: u64) {
-        let mut state = self.state.borrow_mut();
-        let buffer_id = state.buffer_id(self.current_pos);
-        if self.current_pos < self.end {
-            self.current_pos = std::cmp::min(self.current_pos.saturating_add(bytes), self.end);
+        let buffer_id = self.window.buffer_id(self.current_pos);
+        let end = self.window.max_pos;
+        if self.current_pos < end {
+            self.current_pos = std::cmp::min(self.current_pos.saturating_add(bytes), end);
         }
-        let new_buffer_id = state.buffer_id(self.current_pos);
+        let new_buffer_id = self.window.buffer_id(self.current_pos);
         if buffer_id != new_buffer_id {
-            let candidate_read_ahead_pos = self.current_pos - self.current_pos % self.buffer_size;
-            state.buffer_read_ahead_current_pos = std::cmp::max(
-                state.buffer_read_ahead_current_pos,
-                candidate_read_ahead_pos,
-            );
-
-            state.discard_buffers_before(new_buffer_id);
-            state.replenish_read_ahead(self.state.clone(), self.file.clone());
+            self.window.advance_to(new_buffer_id);
+            self.window.replenish(&self.file);
         }
     }
 
@@ -582,21 +494,14 @@ impl DmaStreamReader {
         cx: &Context<'_>,
         mut len: u64,
     ) -> Poll<Result<ReadResult>> {
-        let (start_id, buffer_len) = {
-            let state = self.state.borrow();
-            let start_id = state.buffer_id(self.current_pos);
-            let offset = state.offset_of(self.current_pos);
-
-            len = len.min(state.max_pos.saturating_sub(self.current_pos));
-
-            (start_id, (self.buffer_size - offset as u64).min(len))
-        };
-
+        let offset = self.window.offset_of(self.current_pos);
+        len = len.min(self.window.max_pos.saturating_sub(self.current_pos));
         if len == 0 {
             return Poll::Ready(Ok(ReadResult::empty_buffer()));
         }
+        let buffer_len = (self.window.buffer_size - offset as u64).min(len);
 
-        let x = ready!(self.poll_get_buffer(cx, buffer_len, start_id))?;
+        let x = ready!(self.poll_get_buffer(cx, buffer_len, offset))?;
         self.skip(x.len() as u64);
         Poll::Ready(Ok(x))
     }
@@ -605,34 +510,16 @@ impl DmaStreamReader {
         &mut self,
         cx: &Context<'_>,
         len: u64,
-        buffer_id: u64,
+        offset: usize,
     ) -> Poll<Result<ReadResult>> {
-        let mut state = self.state.borrow_mut();
-        if let Some(err) = current_error!(state) {
-            return Poll::Ready(err);
-        }
-
-        match state.get_cached_buffer(&buffer_id).cloned() {
-            None => {
-                if state.add_waker(buffer_id, cx.waker().clone()) {
-                    let pos = buffer_id * state.buffer_size;
-                    state.fetch_buffer_at(pos, self.state.clone(), self.file.clone());
-                    state.fill_buffer(self.state.clone(), self.file.clone());
-                }
-                Poll::Pending
-            }
-            Some(buffer) => {
-                let offset = state.offset_of(self.current_pos);
-                if buffer.len() <= offset {
-                    Poll::Ready(Ok(ReadResult::empty_buffer()))
-                } else {
-                    let len = std::cmp::min(len as usize, buffer.len() - offset);
-                    Poll::Ready(ReadResult::slice(&buffer, offset, len).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "buffer offset out of range")
-                            .into()
-                    }))
-                }
-            }
+        let buffer = ready!(self.window.poll_head(cx, &self.file))?;
+        if buffer.len() <= offset {
+            Poll::Ready(Ok(ReadResult::empty_buffer()))
+        } else {
+            let len = std::cmp::min(len as usize, buffer.len() - offset);
+            Poll::Ready(ReadResult::slice(&buffer, offset, len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "buffer offset out of range").into()
+            }))
         }
     }
 }
@@ -1760,12 +1647,9 @@ mod test {
             .with_buffer_size(4096)
             .with_read_ahead(64)
             .build();
-        let state = Rc::downgrade(&reader.state);
         let file = Rc::downgrade(&reader.file);
         drop(reader);
-        assert!(state.upgrade().is_none(), "the read-ahead outlived the reader");
-        futures_lite::future::yield_now().await;
-        assert!(file.upgrade().is_none(), "a cancelled read still holds the file");
+        assert!(file.upgrade().is_none(), "the read-ahead outlived the reader");
     });
 
     file_stream_read_test!(dropping_a_reader_cancels_the_reads_it_has_in_flight, path, _k, file, _file_size: 262144, {
@@ -1776,14 +1660,87 @@ mod test {
         let file = Rc::downgrade(&reader.file);
         futures_lite::future::yield_now().await;
         futures_lite::future::yield_now().await;
+        assert_eq!(reader.window.blocks.len(), 64);
         assert!(
-            reader.state.borrow().buffermap.is_empty(),
+            reader.window.blocks.iter().all(|b| matches!(b, Block::Reading(s) if s.result().is_none())),
             "a read completed before the reader was dropped"
         );
         drop(reader);
         futures_lite::future::yield_now().await;
         assert!(file.upgrade().is_none(), "a cancelled read still holds the file");
     });
+
+    file_stream_read_test!(a_reader_dropped_before_its_reads_are_submitted_submits_none, path, _k, file, _file_size: 262144, {
+        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let reader = DmaStreamReaderBuilder::new(file)
+            .with_buffer_size(4096)
+            .with_read_ahead(64)
+            .build();
+        drop(reader);
+        Timer::new(Duration::from_millis(20)).await;
+        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
+        assert_eq!(reads, 0, "a dropped reader's reads were submitted");
+    });
+
+    file_stream_read_test!(a_reader_keeps_read_ahead_buffers_ahead_of_its_position, path, _k, file, _file_size: 262144, {
+        let mut reader = DmaStreamReaderBuilder::new(file)
+            .with_buffer_size(4096)
+            .with_read_ahead(4)
+            .build();
+        assert_eq!((reader.window.head, reader.window.blocks.len()), (0, 4));
+        for id in 1..=8 {
+            reader.get_buffer_aligned(4096).await.unwrap();
+            assert_eq!((reader.window.head, reader.window.blocks.len()), (id, 4));
+        }
+        reader.skip(3 * 4096 + 1);
+        assert_eq!((reader.window.head, reader.window.blocks.len()), (11, 4));
+        reader.skip(100 * 4096);
+        assert_eq!((reader.window.head, reader.window.blocks.len()), (111, 4));
+        reader.close().await.unwrap();
+    });
+
+    file_stream_read_test!(a_bounded_reader_reads_each_buffer_once, path, _k, file, file_size: 262144, {
+        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let mut reader = DmaStreamReaderBuilder::new(file)
+            .with_buffer_size(4096)
+            .with_read_ahead(8)
+            .with_end_pos(file_size as u64)
+            .build();
+        let mut buf = Vec::new();
+        (&mut reader)
+            .take(2 * file_size as u64)
+            .read_to_end(&mut buf)
+            .await
+            .unwrap();
+        assert_eq!(buf.len(), file_size);
+        Timer::new(Duration::from_millis(20)).await;
+        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
+        assert_eq!(reads, 64, "one read for each buffer up to the end");
+        reader.close().await.unwrap();
+    });
+
+    /// Guards against close() succeeding when a read-ahead failed and no
+    /// read came to report it.
+    #[test]
+    fn close_reports_a_failed_read_ahead_that_was_never_read() {
+        for dir in make_test_directories("close-after-failed-read-ahead") {
+            test_executor!(async move {
+                let path = dir.path.join("testfile");
+                std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+                let file = crate::io::OpenOptions::new()
+                    .write(true)
+                    .dma_open(&path)
+                    .await
+                    .unwrap();
+                let reader = DmaStreamReaderBuilder::new(file)
+                    .with_buffer_size(4096)
+                    .with_read_ahead(4)
+                    .build();
+                Timer::new(Duration::from_millis(20)).await;
+                assert!(reader.close().await.is_err());
+            });
+        }
+    }
 
     file_stream_read_test!(a_file_reads_after_a_reader_on_it_was_dropped_mid_read_ahead, path, _k, file, file_size: 262144, {
         let reader = DmaStreamReaderBuilder::new(file)
@@ -1914,11 +1871,10 @@ mod test {
         }
     }
 
-    /// Guards against a read-ahead that skipped its read because another had
-    /// failed leaving its buffer marked as being read, so that asking for it
-    /// waited forever.
+    /// Guards against a buffer whose read failed never being read again, so
+    /// that asking for it after the failure waited forever.
     #[test]
-    fn a_read_ahead_skipped_after_a_failure_is_read_again() {
+    fn a_buffer_whose_read_failed_is_read_again() {
         for dir in make_test_directories("read-ahead-skipped") {
             test_executor!(async move {
                 let path = dir.path.join("testfile");
@@ -1928,11 +1884,7 @@ mod test {
                     .with_buffer_size(4096)
                     .with_read_ahead(4)
                     .build();
-                set_reader_error(
-                    &mut reader,
-                    io::Error::other("a read that failed elsewhere"),
-                );
-                crate::timer::sleep(Duration::from_millis(10)).await;
+                fail_block(&mut reader, &path, 0).await;
                 let mut buf = [0u8; 16];
                 assert!(reader.read(&mut buf).await.is_err());
                 let read = crate::timer::timeout(Duration::from_secs(1), async {
@@ -1947,10 +1899,9 @@ mod test {
         }
     }
 
-    /// An error the stream recorded is returned by the next read even when
-    /// the buffer that read asks for is already in memory, and only once.
+    /// A failed read is returned once, and the position does not move.
     #[test]
-    fn a_recorded_error_comes_before_a_buffer_already_read() {
+    fn a_failed_read_is_returned_once_and_keeps_the_position() {
         for dir in make_test_directories("error-before-ready-buffer") {
             test_executor!(async move {
                 let path = dir.path.join("testfile");
@@ -1962,17 +1913,36 @@ mod test {
                     .build();
                 let mut buf = [0u8; 16];
                 assert_eq!(reader.read(&mut buf).await.unwrap(), 16);
-                set_reader_error(
-                    &mut reader,
-                    io::Error::other("a read that failed elsewhere"),
-                );
+                fail_block(&mut reader, &path, 0).await;
                 let err = reader.read(&mut buf).await.unwrap_err();
-                assert!(
-                    err.to_string().contains("a read that failed elsewhere"),
-                    "{err}"
-                );
+                assert!(err.to_string().contains("op: Reading"), "{err}");
                 assert_eq!(reader.read(&mut buf).await.unwrap(), 16);
                 assert_eq!(reader.current_pos(), 32);
+                reader.close().await.unwrap();
+            });
+        }
+    }
+
+    /// A read-ahead that failed is reported when the reader reaches its
+    /// buffer, after the bytes before it, and the buffer is then read again.
+    #[test]
+    fn a_failed_read_ahead_is_reported_at_its_buffer() {
+        for dir in make_test_directories("failed-read-ahead-in-order") {
+            test_executor!(async move {
+                let path = dir.path.join("testfile");
+                std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+                let file = DmaFile::open(&path).await.unwrap();
+                let mut reader = DmaStreamReaderBuilder::new(file)
+                    .with_buffer_size(4096)
+                    .with_read_ahead(4)
+                    .build();
+                fail_block(&mut reader, &path, 2).await;
+                assert_eq!(reader.get_buffer_aligned(4096).await.unwrap().len(), 4096);
+                assert_eq!(reader.get_buffer_aligned(4096).await.unwrap().len(), 4096);
+                assert!(reader.get_buffer_aligned(4096).await.is_err());
+                assert_eq!(reader.current_pos(), 8192);
+                assert_eq!(reader.get_buffer_aligned(4096).await.unwrap().len(), 4096);
+                assert_eq!(reader.current_pos(), 12288);
                 reader.close().await.unwrap();
             });
         }
@@ -2459,8 +2429,17 @@ mod test {
         reader.close().await.unwrap();
     });
 
-    fn set_reader_error(reader: &mut DmaStreamReader, err: io::Error) {
-        reader.state.borrow_mut().error = Some(err);
+    async fn fail_block(reader: &mut DmaStreamReader, path: &std::path::Path, i: usize) {
+        let wo = crate::io::OpenOptions::new()
+            .write(true)
+            .dma_open(path)
+            .await
+            .unwrap();
+        let source = wo.start_read_aligned(0, 4096);
+        crate::timer::sleep(Duration::from_millis(10)).await;
+        assert!(source.has_failed());
+        reader.window.blocks[i] = Block::Reading(source);
+        wo.close().await.unwrap();
     }
 
     #[track_caller]

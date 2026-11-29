@@ -765,16 +765,12 @@ fn record_stats<Ring: UringCommon>(
         }
     }
 
-    let waiters = usize::saturating_sub(src.wakers.waiters.len(), 1);
-    if waiters > 0 {
+    let reuses = src.reused_in_flight as u64;
+    if reuses > 0 {
         if let Some(reused) = src.stats_collection.and_then(|x| x.reused) {
-            reused(res, ring.io_stats_mut(), waiters as u64);
+            reused(res, ring.io_stats_mut(), reuses);
             if let Some(handle) = src.task_queue {
-                reused(
-                    res,
-                    ring.io_stats_for_task_queue_mut(handle),
-                    waiters as u64,
-                );
+                reused(res, ring.io_stats_for_task_queue_mut(handle), reuses);
             }
         }
     }

@@ -1545,6 +1545,22 @@ mod test {
 
     const NUM_CONCURRENT_WRITERS: usize = 10;
 
+    /// Reads to the end, which must come within `at_most` bytes. A reader
+    /// that never reports its end fails here instead of growing `buf`
+    /// until memory runs out.
+    async fn read_to_end_within(
+        reader: &mut DmaStreamReader,
+        buf: &mut Vec<u8>,
+        at_most: u64,
+    ) -> usize {
+        let read = reader.take(at_most + 1).read_to_end(buf).await.unwrap();
+        assert!(
+            read as u64 <= at_most,
+            "the reader gave more than {at_most} bytes without reporting its end"
+        );
+        read
+    }
+
     macro_rules! file_stream_read_test {
         ( $name:ident, $dir:ident, $kind:ident, $file:ident, $file_size:ident: $size:tt, $code:block) => {
             #[test]
@@ -1749,11 +1765,7 @@ mod test {
         }
         assert_eq!(reader.window.blocks.len(), 4, "a read was started at or past the end");
         let mut buf = Vec::new();
-        (&mut reader)
-            .take(2 * file_size as u64)
-            .read_to_end(&mut buf)
-            .await
-            .unwrap();
+        read_to_end_within(&mut reader, &mut buf, (file_size - 60 * 4096) as u64).await;
         assert_eq!(buf.len(), file_size - 60 * 4096);
         Timer::new(Duration::from_millis(20)).await;
         let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
@@ -1796,7 +1808,7 @@ mod test {
         let file = DmaFile::open(path.join("testfile")).await.unwrap();
         let mut reader = DmaStreamReaderBuilder::new(file).with_buffer_size(4096).build();
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await.unwrap();
+        read_to_end_within(&mut reader, &mut buf, file_size as u64).await;
         assert_eq!(buf.len(), file_size);
         assert!(buf.iter().enumerate().all(|(i, &b)| b == i as u8));
         reader.close().await.unwrap();
@@ -2087,7 +2099,7 @@ mod test {
                         .with_read_ahead(4)
                         .build();
                     let mut out = Vec::new();
-                    reader.read_to_end(&mut out).await.unwrap();
+                    read_to_end_within(&mut reader, &mut out, 64 << 10).await;
                     assert_eq!(out.len(), 64 << 10);
                     reader.close().await.unwrap();
                 },
@@ -2167,7 +2179,7 @@ mod test {
                     .with_start_pos(start as u64)
                     .build();
                 let mut out = Vec::new();
-                reader.read_to_end(&mut out).await.unwrap();
+                read_to_end_within(&mut reader, &mut out, (size - start) as u64).await;
                 reader.close().await.unwrap();
                 let expected: Vec<u8> = (start..size).map(pattern).collect();
                 assert!(out == expected, "wrong bytes reading from {start}");
@@ -2274,7 +2286,7 @@ mod test {
             .build();
 
         let mut buf = Vec::new();
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, file_size as u64).await;
         assert_eq!(x, file_size);
         check_contents!(buf, 0);
         reader.close().await.unwrap();
@@ -2285,7 +2297,7 @@ mod test {
             .build();
 
         let mut buf = Vec::new();
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, 0).await;
         assert_eq!(x, 0);
         reader.close().await.unwrap();
     });
@@ -2296,7 +2308,7 @@ mod test {
             .build();
 
         let mut buf = Vec::new();
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, file_size as u64).await;
         assert_eq!(x, file_size);
         check_contents!(buf, 0);
         reader.close().await.unwrap();
@@ -2308,7 +2320,7 @@ mod test {
             .build();
 
         let mut buf = Vec::new();
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, file_size).await;
         assert_eq!(x as u64, file_size);
         check_contents!(buf, 0);
         reader.close().await.unwrap();
@@ -2321,7 +2333,7 @@ mod test {
             .build();
 
         let mut buf = Vec::new();
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, file_size).await;
         assert_eq!(x as u64, file_size);
         check_contents!(buf, 0);
         reader.close().await.unwrap();
@@ -2335,7 +2347,7 @@ mod test {
 
         let mut buf = Vec::new();
         reader.skip(file_size - 128);
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, 128).await;
         assert_eq!(x as u64, 128);
         check_contents!(buf, file_size - 128);
         reader.close().await.unwrap();
@@ -2571,7 +2583,7 @@ mod test {
             .build();
 
         let mut buf = Vec::new();
-        let x = reader.read_to_end(&mut buf).await.unwrap();
+        let x = read_to_end_within(&mut reader, &mut buf, 5).await;
         assert_eq!(x, 5);
         check_contents!(buf, 0);
         reader.close().await.unwrap();

@@ -796,6 +796,46 @@ pub(crate) mod test {
         }
     );
 
+    /// Latencies are left unrecorded: recording one would give the queue
+    /// stats of its own.
+    #[test]
+    fn a_queue_that_only_shared_reads_is_still_known_once_its_stats_are_read() {
+        for dir in make_test_directories("dma-a_queue_that_only_shared_reads") {
+            let path = dir.path.clone();
+            let executor = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+                .make()
+                .unwrap();
+            executor.run(async move {
+                let file = a_scheduled_file_of(&path, 4096).await;
+                let sharer = crate::executor().create_task_queue(
+                    crate::Shares::default(),
+                    crate::Latency::NotImportant,
+                    "sharer",
+                );
+                let deduped = || {
+                    crate::executor()
+                        .task_queue_io_stats(sharer)
+                        .map(|stats| stats.all_rings().file_deduped_reads())
+                        .ok()
+                };
+
+                let started = file.start_read_aligned(0, 4096);
+                crate::spawn_local_into(
+                    crate::enclose! { (file) async move {
+                        assert_eq!(file.read_at(0, 4096).await.unwrap().len(), 4096);
+                    }},
+                    sharer,
+                )
+                .unwrap()
+                .await;
+                assert_eq!(deduped(), Some((1, 4096)));
+                assert_eq!(deduped(), Some((0, 0)));
+                drop(started);
+                file.close_rc().await.expect("failed to close file");
+            });
+        }
+    }
+
     /// Latencies are left unrecorded: taking the result of any read inside
     /// its wake fails while they are.
     #[test]

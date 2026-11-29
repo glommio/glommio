@@ -3724,8 +3724,18 @@ impl Reactor {
                 .get_mut(h)
                 .map(std::mem::take)
         });
-        let main_reused = self.main_reused.borrow_mut().task_queues.remove(&h.index());
-        let poll_reused = self.poll_reused.borrow_mut().task_queues.remove(&h.index());
+        let main_reused = self
+            .main_reused
+            .borrow_mut()
+            .task_queues
+            .get_mut(&h.index())
+            .map(std::mem::take);
+        let poll_reused = self
+            .poll_reused
+            .borrow_mut()
+            .task_queues
+            .get_mut(&h.index())
+            .map(std::mem::take);
         let main = stats_sum(main, main_reused);
         let poll = stats_sum(poll, poll_reused);
 

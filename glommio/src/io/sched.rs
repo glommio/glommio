@@ -231,8 +231,11 @@ impl ScheduledSource {
     /// in its own range, which is the aligned range it would otherwise have
     /// read itself.
     pub(crate) fn result(&self) -> Option<io::Result<usize>> {
-        let result = self.inner.source.result()?;
-        if let (Some(sharer), Ok(read)) = (self.uncounted_sharer.take(), &result) {
+        let sharer = self.uncounted_sharer.get();
+        let taken_by = sharer.map(|sharer| sharer.get() as usize - 1);
+        let result = self.inner.source.result_taken_by(taken_by)?;
+        self.uncounted_sharer.set(None);
+        if let (Some(sharer), Ok(read)) = (sharer, &result) {
             crate::executor().reactor().sys.count_reused_read(
                 &self.inner.source,
                 sharer.get() as usize - 1,
@@ -833,6 +836,46 @@ pub(crate) mod test {
             });
         }
     }
+
+    dma_file_test!(
+        a_shared_read_records_its_latency_to_the_queue_that_took_it,
+        path,
+        _k,
+        {
+            let file = a_scheduled_file_of(&path, 4096).await;
+            let starter = crate::executor().current_task_queue();
+            let sharer = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::NotImportant,
+                "sharer",
+            );
+            let latencies = |queue| {
+                let stats = crate::executor().task_queue_io_stats(queue).unwrap();
+                let stats = stats.all_rings();
+                (
+                    stats.pre_reactor_io_scheduler_latency_us().count(),
+                    stats.io_latency_us().count(),
+                    stats.post_reactor_io_scheduler_latency_us().count(),
+                )
+            };
+            latencies(starter);
+
+            let started = file.start_read_aligned(0, 4096);
+            crate::spawn_local_into(
+                crate::enclose! { (file) async move {
+                    assert_eq!(file.read_at(0, 4096).await.unwrap().len(), 4096);
+                }},
+                sharer,
+            )
+            .unwrap()
+            .await;
+            assert_eq!(started.result().unwrap().unwrap(), 4096);
+            assert_eq!(latencies(sharer), (1, 1, 1));
+            assert_eq!(latencies(starter), (0, 0, 0));
+            drop(started);
+            file.close_rc().await.expect("failed to close file");
+        }
+    );
 
     #[test]
     fn a_read_polled_inside_its_wake_records_its_latency() {

@@ -405,6 +405,13 @@ impl Source {
     ///
     /// If a scheduler latency collection function is present, invoke it once.
     pub(crate) fn result(&self) -> Option<io::Result<usize>> {
+        self.result_taken_by(None)
+    }
+
+    /// As [`result`](Self::result), for a consumer that shares this source
+    /// from the task queue of index `sharer`. The latency goes to that queue,
+    /// and to the one that issued the source if there is none.
+    pub(crate) fn result_taken_by(&self, sharer: Option<usize>) -> Option<io::Result<usize>> {
         let mut inner = self.inner.borrow_mut();
         let ret = inner
             .wakers
@@ -425,7 +432,7 @@ impl Source {
                 crate::executor()
                     .reactor()
                     .sys
-                    .record_latency(self, stat_fn, pre_lat, io_lat, post_lat);
+                    .record_latency(self, sharer, stat_fn, pre_lat, io_lat, post_lat);
             }
         }
 

@@ -3702,21 +3702,23 @@ impl Reactor {
     }
 
     /// Records the latencies of `source`, whose result is being taken, under
-    /// the ring it ran on and the task queue that asked for it. It borrows no
-    /// ring either.
+    /// the ring it ran on and the task queue that asked for it: the one of
+    /// index `sharer`, or else the one that issued it. It borrows no ring
+    /// either.
     pub(crate) fn record_latency(
         &self,
         source: &Source,
+        sharer: Option<usize>,
         latency: crate::sys::source::LatencyCollectionFn,
         pre_lat: Duration,
         io_lat: Duration,
         post_lat: Duration,
     ) {
-        let queue = source.task_queue();
+        let queue = sharer.or_else(|| source.task_queue().map(|queue| queue.index()));
         let mut stats = self.result_stats_for(source).borrow_mut();
         latency(pre_lat, io_lat, post_lat, &mut stats.all);
         if let Some(queue) = queue {
-            let stats = stats.task_queues.entry(queue.index()).or_default();
+            let stats = stats.task_queues.entry(queue).or_default();
             latency(pre_lat, io_lat, post_lat, stats);
         }
     }

@@ -2150,10 +2150,23 @@ struct ReusedReads {
     task_queues: AHashMap<usize, RingIoStats>,
 }
 
-fn stats_sum(ring: Option<RingIoStats>, reused: Option<RingIoStats>) -> Option<RingIoStats> {
-    match (ring, reused) {
-        (Some(ring), Some(reused)) => Some([&ring, &reused].into_iter().sum()),
-        (ring, reused) => ring.or(reused),
+impl ReusedReads {
+    /// Moves the counts for every queue into `ring`.
+    fn take_all_into(&mut self, ring: &mut RingIoStats) {
+        Self::take_into(&mut self.all, ring);
+    }
+
+    /// Moves the counts for the task queue of index `queue` into `ring`,
+    /// which is made if the queue has counts and no other stats.
+    fn take_queue_into(&mut self, queue: usize, ring: &mut Option<RingIoStats>) {
+        if let Some(reused) = self.task_queues.get_mut(&queue) {
+            Self::take_into(reused, ring.get_or_insert_with(Default::default));
+        }
+    }
+
+    fn take_into(reused: &mut RingIoStats, ring: &mut RingIoStats) {
+        ring.file_deduped_reads += std::mem::take(&mut reused.file_deduped_reads);
+        ring.file_deduped_bytes_read += std::mem::take(&mut reused.file_deduped_bytes_read);
     }
 }
 
@@ -3688,15 +3701,11 @@ impl Reactor {
             lat = [&lat, &sock].into_iter().sum();
         }
         lat.recv_buffers_exhausted = self.recv_buffers_exhausted.take();
-        let main = std::mem::take(&mut self.main_ring.borrow_mut().stats);
-        let main_reused = std::mem::take(&mut self.main_reused.borrow_mut().all);
-        let poll = std::mem::take(&mut self.poll_ring.borrow_mut().stats);
-        let poll_reused = std::mem::take(&mut self.poll_reused.borrow_mut().all);
-        IoStats::new(
-            [&main, &main_reused].into_iter().sum(),
-            lat,
-            [&poll, &poll_reused].into_iter().sum(),
-        )
+        let mut main = std::mem::take(&mut self.main_ring.borrow_mut().stats);
+        self.main_reused.borrow_mut().take_all_into(&mut main);
+        let mut poll = std::mem::take(&mut self.poll_ring.borrow_mut().stats);
+        self.poll_reused.borrow_mut().take_all_into(&mut poll);
+        IoStats::new(main, lat, poll)
     }
 
     pub(crate) fn task_queue_io_stats(&self, h: &TaskQueueHandle) -> Option<IoStats> {
@@ -3724,20 +3733,13 @@ impl Reactor {
                 .get_mut(h)
                 .map(std::mem::take)
         });
-        let main_reused = self
-            .main_reused
+        let (mut main, mut poll) = (main, poll);
+        self.main_reused
             .borrow_mut()
-            .task_queues
-            .get_mut(&h.index())
-            .map(std::mem::take);
-        let poll_reused = self
-            .poll_reused
+            .take_queue_into(h.index(), &mut main);
+        self.poll_reused
             .borrow_mut()
-            .task_queues
-            .get_mut(&h.index())
-            .map(std::mem::take);
-        let main = stats_sum(main, main_reused);
-        let poll = stats_sum(poll, poll_reused);
+            .take_queue_into(h.index(), &mut poll);
 
         if let (None, None, None, None) = (&main, &lat, &poll, &sock) {
             None

@@ -181,7 +181,8 @@ enum Block {
 /// The buffers a [`DmaStreamReader`] holds, from the one at its position
 /// on. The reader polls their reads itself, so dropping it drops them, and a
 /// read still in flight is cancelled with its source. A read that fails is
-/// reported when the reader reaches its buffer, or when it closes.
+/// reported when the reader reaches its buffer, or when it closes. A reader
+/// at its end position holds none.
 #[derive(Debug)]
 struct ReadWindow {
     /// `blocks[i]` holds buffer `head + i`.
@@ -369,7 +370,9 @@ impl DmaStreamReader {
             max_pos: builder.end,
             buffer_size,
         };
-        window.replenish(&builder.file);
+        if builder.start < builder.end {
+            window.replenish(&builder.file);
+        }
 
         DmaStreamReader {
             file: builder.file,
@@ -414,7 +417,10 @@ impl DmaStreamReader {
             self.current_pos = std::cmp::min(self.current_pos.saturating_add(bytes), end);
         }
         let new_buffer_id = self.window.buffer_id(self.current_pos);
-        if buffer_id != new_buffer_id {
+        if self.current_pos >= end {
+            self.window.advance_to(new_buffer_id);
+            self.window.blocks.clear();
+        } else if buffer_id != new_buffer_id {
             self.window.advance_to(new_buffer_id);
             self.window.replenish(&self.file);
         }
@@ -1678,8 +1684,40 @@ mod test {
             .build();
         drop(reader);
         Timer::new(Duration::from_millis(20)).await;
-        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
-        assert_eq!(reads, 0, "a dropped reader's reads were submitted");
+        let reads = || crate::executor().io_stats().all_rings().file_reads().0 - before;
+        assert_eq!(reads(), 0, "a dropped reader's reads were submitted");
+        let file = DmaFile::open(path.join("testfile")).await.unwrap();
+        let reader = DmaStreamReaderBuilder::new(file)
+            .with_buffer_size(4096)
+            .with_read_ahead(64)
+            .build();
+        until(|| reads() == 64).await;
+        reader.close().await.unwrap();
+    });
+
+    file_stream_read_test!(a_reader_at_its_end_holds_no_reads, path, _k, file, _file_size: 16384, {
+        let mut reader = DmaStreamReaderBuilder::new(file)
+            .with_buffer_size(4096)
+            .with_read_ahead(1)
+            .with_end_pos(8193)
+            .build();
+        reader.skip(8192);
+        assert_eq!(reader.window.blocks.len(), 1);
+        assert_eq!(reader.get_buffer_aligned(4096).await.unwrap().len(), 1);
+        assert!(reader.window.blocks.is_empty());
+        assert!(reader.get_buffer_aligned(4096).await.unwrap().is_empty());
+        assert!(reader.window.blocks.is_empty());
+        reader.close().await.unwrap();
+
+        let file = DmaFile::open(path.join("testfile")).await.unwrap();
+        let reader = DmaStreamReaderBuilder::new(file)
+            .with_buffer_size(4096)
+            .with_read_ahead(1)
+            .with_start_pos(8193)
+            .with_end_pos(8193)
+            .build();
+        assert!(reader.window.blocks.is_empty());
+        reader.close().await.unwrap();
     });
 
     file_stream_read_test!(a_reader_keeps_read_ahead_buffers_ahead_of_its_position, path, _k, file, _file_size: 262144, {
@@ -1706,13 +1744,17 @@ mod test {
             .with_read_ahead(8)
             .with_end_pos(file_size as u64)
             .build();
+        for _ in 0..60 {
+            reader.get_buffer_aligned(4096).await.unwrap();
+        }
+        assert_eq!(reader.window.blocks.len(), 4, "a read was started at or past the end");
         let mut buf = Vec::new();
         (&mut reader)
             .take(2 * file_size as u64)
             .read_to_end(&mut buf)
             .await
             .unwrap();
-        assert_eq!(buf.len(), file_size);
+        assert_eq!(buf.len(), file_size - 60 * 4096);
         Timer::new(Duration::from_millis(20)).await;
         let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
         assert_eq!(reads, 64, "one read for each buffer up to the end");
@@ -1736,7 +1778,7 @@ mod test {
                     .with_buffer_size(4096)
                     .with_read_ahead(4)
                     .build();
-                Timer::new(Duration::from_millis(20)).await;
+                until(|| reader.window.blocks.iter().any(has_failed)).await;
                 assert!(reader.close().await.is_err());
             });
         }
@@ -2429,6 +2471,19 @@ mod test {
         reader.close().await.unwrap();
     });
 
+    fn has_failed(block: &Block) -> bool {
+        matches!(block, Block::Reading(source) if source.has_failed())
+    }
+
+    /// Waits for `done`, and panics if it takes more than five seconds.
+    async fn until(mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "waited too long");
+            Timer::new(Duration::from_millis(1)).await;
+        }
+    }
+
     async fn fail_block(reader: &mut DmaStreamReader, path: &std::path::Path, i: usize) {
         let wo = crate::io::OpenOptions::new()
             .write(true)
@@ -2436,8 +2491,7 @@ mod test {
             .await
             .unwrap();
         let source = wo.start_read_aligned(0, 4096);
-        crate::timer::sleep(Duration::from_millis(10)).await;
-        assert!(source.has_failed());
+        until(|| source.has_failed()).await;
         reader.window.blocks[i] = Block::Reading(source);
         wo.close().await.unwrap();
     }

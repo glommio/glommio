@@ -297,7 +297,8 @@ pub(crate) struct InnerSource {
     pub(crate) latency_sensitive: bool,
 
     /// How many consumers took this source while its operation was in
-    /// flight. They are counted as reuses when it completes.
+    /// flight. They are counted as reuses when it completes, to the task
+    /// queue that started the operation.
     pub(crate) reused_in_flight: u32,
 
     pub(crate) timeout: Option<TimeSpec64>,

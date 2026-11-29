@@ -633,6 +633,39 @@ pub(crate) mod test {
     );
 
     dma_file_test!(
+        a_read_shared_in_flight_is_counted_to_the_queue_that_started_it,
+        path,
+        _k,
+        {
+            let file = a_scheduled_file_of_one_block(&path).await;
+            let queue = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::NotImportant,
+                "reader",
+            );
+            let reader = file.clone();
+            crate::spawn_local_into(
+                async move {
+                    let first = reader.start_read_aligned(0, 4096);
+                    let second = reader.start_read_aligned(0, 4096);
+                    first.collect_rw().await.unwrap();
+                    drop((first, second));
+                },
+                queue,
+            )
+            .unwrap()
+            .await;
+
+            let io_stats = crate::executor()
+                .task_queue_io_stats(queue)
+                .unwrap()
+                .all_rings();
+            assert_eq!(io_stats.file_deduped_reads(), (1, 4096));
+            file.close_rc().await.expect("failed to close file");
+        }
+    );
+
+    dma_file_test!(
         a_read_shared_in_flight_is_deduped_once_however_often_its_sharer_polls,
         path,
         _k,

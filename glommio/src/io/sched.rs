@@ -216,7 +216,8 @@ impl ScheduledSource {
     /// Returns the result of the read, if it has completed.
     ///
     /// The first result a consumer sharing another's read sees is counted as
-    /// a reuse: to its own task queue, and for the bytes in its own range.
+    /// a reuse: to its own task queue, and for the bytes in its own range,
+    /// which is the aligned range it would otherwise have read itself.
     pub(crate) fn result(&self) -> Option<io::Result<usize>> {
         let result = self.inner.source.result()?;
         if self.reuse_uncounted.replace(false) {
@@ -628,14 +629,14 @@ pub(crate) mod test {
         new_file.close_rc().await.expect("failed to close file");
     });
 
-    async fn a_scheduled_file_of_one_block(path: &std::path::Path) -> Rc<DmaFile> {
+    async fn a_scheduled_file_of(path: &std::path::Path, size: usize) -> Rc<DmaFile> {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .dma_open(path.join("testfile"))
             .await
             .expect("failed to create file");
-        let mut buf = file.alloc_dma_buffer(4096);
+        let mut buf = file.alloc_dma_buffer(size);
         buf.as_bytes_mut().fill(7);
         file.write_at(buf, 0).await.expect("failed to write");
         file.close().await.expect("failed to close file");
@@ -662,7 +663,7 @@ pub(crate) mod test {
         path,
         _k,
         {
-            let file = a_scheduled_file_of_one_block(&path).await;
+            let file = a_scheduled_file_of(&path, 4096).await;
             let first = file.start_read_aligned(0, 4096);
             let second = file.start_read_aligned(0, 4096);
             first.collect_rw().await.unwrap();
@@ -680,7 +681,7 @@ pub(crate) mod test {
         path,
         _k,
         {
-            let file = a_scheduled_file_of_one_block(&path).await;
+            let file = a_scheduled_file_of(&path, 4096).await;
             let first = file.start_read_aligned(0, 4096);
             let second = file.start_read_aligned(0, 4096);
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
@@ -705,7 +706,7 @@ pub(crate) mod test {
         path,
         _k,
         {
-            let file = a_scheduled_file_of_one_block(&path).await;
+            let file = a_scheduled_file_of(&path, 4096).await;
             let first = file.start_read_aligned(0, 4096);
             let second = file.start_read_aligned(0, 4096);
             first.collect_rw().await.unwrap();
@@ -722,7 +723,7 @@ pub(crate) mod test {
         path,
         _k,
         {
-            let file = a_scheduled_file_of_one_block(&path).await;
+            let file = a_scheduled_file_of(&path, 8192).await;
             let starter = crate::executor().current_task_queue();
             let sharer = crate::executor().create_task_queue(
                 crate::Shares::default(),
@@ -740,21 +741,21 @@ pub(crate) mod test {
                 let file = file.clone();
                 crate::spawn_local_into(
                     async move {
-                        assert_eq!(file.read_at(0, 512).await.unwrap().len(), 512);
+                        assert_eq!(file.read_at(4096, 4096).await.unwrap().len(), 4096);
                     },
                     queue,
                 )
                 .unwrap()
             };
 
-            let started = file.start_read_aligned(0, 4096);
+            let started = file.start_read_aligned(0, 8192);
             share_in(sharer).await;
-            assert_eq!(deduped(sharer), (1, 512), "shared while in flight");
+            assert_eq!(deduped(sharer), (1, 4096), "shared while in flight");
             assert_eq!(deduped(starter), (0, 0));
 
             assert!(started.result().is_some());
             share_in(sharer).await;
-            assert_eq!(deduped(sharer), (1, 512), "shared once complete");
+            assert_eq!(deduped(sharer), (1, 4096), "shared once complete");
             assert_eq!(deduped(starter), (0, 0));
             drop(started);
             file.close_rc().await.expect("failed to close file");

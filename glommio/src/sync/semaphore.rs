@@ -3,169 +3,52 @@
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
-use crate::error::{GlommioError, ResourceType};
+use crate::{
+    error::{GlommioError, ResourceType},
+    sync::wait_queue::{Pick, WaitNode, WaitQueue, Wakers},
+};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     future::Future,
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
-use intrusive_collections::{
-    container_of, linked_list::LinkOps, offset_of, Adapter, LinkedList, LinkedListLink, PointerOps,
-};
 use pin_project::{pin_project, pinned_drop};
-use smallvec::SmallVec;
-use std::{marker::PhantomPinned, ptr::NonNull, rc::Rc};
+use std::rc::Rc;
 
 type Result<T> = crate::error::Result<T, ()>;
 
+/// A future waiting for units. Its node carries how many it waits for.
 #[pin_project(PinnedDrop)]
 #[derive(Debug)]
 struct Waiter<'a> {
     #[pin]
-    node: WaiterNode,
+    node: WaitNode<u64>,
     semaphore: &'a Semaphore,
-}
-
-#[derive(Debug)]
-struct WaiterNode {
-    link: LinkedListLink,
-    units: u64,
-    waker: RefCell<Option<Waker>>,
-    /// Woken by a release and unlinked, but not yet polled.
-    woken: Cell<bool>,
-
-    // Waiter node can not be `Unpin` so its pointer could be used inside intrusive
-    // collections, it also can not outlive the container which is guaranteed by the
-    // Waiter lifetime bound to the Semaphore which is container of all Waiters.
-    _p: PhantomPinned,
-}
-
-struct WaiterPointerOps;
-
-unsafe impl PointerOps for WaiterPointerOps {
-    type Value = WaiterNode;
-    type Pointer = NonNull<WaiterNode>;
-
-    unsafe fn from_raw(&self, value: *const Self::Value) -> Self::Pointer {
-        NonNull::new(value as *mut Self::Value).expect("Passed in Pointer can not be null")
-    }
-
-    fn into_raw(&self, ptr: Self::Pointer) -> *const Self::Value {
-        ptr.as_ptr() as *const Self::Value
-    }
-}
-
-struct WaiterAdapter {
-    pointers_ops: WaiterPointerOps,
-    link_ops: LinkOps,
-}
-
-impl WaiterAdapter {
-    fn new() -> Self {
-        WaiterAdapter {
-            pointers_ops: WaiterPointerOps,
-            link_ops: LinkOps,
-        }
-    }
-}
-
-unsafe impl Adapter for WaiterAdapter {
-    type LinkOps = LinkOps;
-    type PointerOps = WaiterPointerOps;
-
-    unsafe fn get_value(
-        &self,
-        link: <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr,
-    ) -> *const <Self::PointerOps as PointerOps>::Value {
-        container_of!(link.as_ptr(), WaiterNode, link)
-    }
-
-    unsafe fn get_link(
-        &self,
-        value: *const <Self::PointerOps as PointerOps>::Value,
-    ) -> <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr {
-        if value.is_null() {
-            panic!("Passed in pointer to the value can not be null");
-        }
-
-        let ptr = (value as *const u8).add(offset_of!(WaiterNode, link));
-        // We call unchecked method because of safety check above
-        core::ptr::NonNull::new_unchecked(ptr as *mut _)
-    }
-
-    fn link_ops(&self) -> &Self::LinkOps {
-        &self.link_ops
-    }
-
-    fn link_ops_mut(&mut self) -> &mut Self::LinkOps {
-        &mut self.link_ops
-    }
-
-    fn pointer_ops(&self) -> &Self::PointerOps {
-        &self.pointers_ops
-    }
 }
 
 impl<'a> Waiter<'a> {
     fn new(units: u64, semaphore: &'a Semaphore) -> Waiter<'a> {
         Waiter {
-            node: WaiterNode {
-                link: LinkedListLink::new(),
-                units,
-                waker: RefCell::new(None),
-                woken: Cell::new(false),
-                _p: PhantomPinned,
-            },
+            node: WaitNode::new(units),
             semaphore,
         }
-    }
-
-    fn remove_from_waiting_queue(
-        waiter_node: Pin<&mut WaiterNode>,
-        sem_state: &mut SemaphoreState,
-    ) {
-        if waiter_node.link.is_linked() {
-            let mut cursor = unsafe {
-                sem_state
-                    .waiters_list
-                    .cursor_mut_from_ptr(Pin::into_inner_unchecked(waiter_node) as *const _)
-            };
-
-            if cursor.remove().is_none() {
-                panic!("Waiter has to be linked into the list of waiting futures");
-            }
-        }
-    }
-
-    fn register_in_waiting_queue(
-        waiter_node: Pin<&mut WaiterNode>,
-        sem_state: &mut SemaphoreState,
-        waker: Waker,
-    ) {
-        *waiter_node.waker.borrow_mut() = Some(waker);
-
-        if waiter_node.link.is_linked() {
-            return;
-        }
-
-        sem_state.waiters_list.push_back(unsafe {
-            // It is safe to use unchecked call here because we convert passed in reference
-            // which can not be null
-            NonNull::new_unchecked(Pin::into_inner_unchecked(waiter_node) as *mut _)
-        });
     }
 }
 
 #[pinned_drop]
 impl PinnedDrop for Waiter<'_> {
+    /// A waiter that was woken and goes without taking its units passes the
+    /// wakeup on. One still waiting leaves the queue: a waiter only ever
+    /// parks in its own semaphore's queue.
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
-        if this.node.woken.get() {
+        if this.node.is_woken() {
             process_wakes(this.semaphore, 0);
-        } else if this.node.link.is_linked() {
-            Waiter::remove_from_waiting_queue(this.node, &mut this.semaphore.state.borrow_mut())
+        } else if this.node.is_parked() {
+            let mut state = this.semaphore.state.borrow_mut();
+            unsafe { state.waiters.cancel(this.node.as_ref()) };
         }
     }
 }
@@ -173,25 +56,27 @@ impl PinnedDrop for Waiter<'_> {
 impl Future for Waiter<'_> {
     type Output = Result<()>;
 
+    /// A waiter only ever parks in its own semaphore's queue, which is what
+    /// taking it out of that queue relies on.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
+        let node = this.node.as_ref();
         let mut sem_state = this.semaphore.state.borrow_mut();
-        let waiter_node = this.node;
 
-        let was_woken = waiter_node.woken.replace(false);
-        let units = waiter_node.units;
-        match sem_state.try_acquire(units) {
+        let was_woken = node.take_woken();
+        match sem_state.try_acquire(*node.tag()) {
             Err(x) => {
-                Self::remove_from_waiting_queue(waiter_node, &mut sem_state);
+                unsafe { sem_state.waiters.cancel(node) };
                 Poll::Ready(Err(x))
             }
             Ok(true) => {
-                Self::remove_from_waiting_queue(waiter_node, &mut sem_state);
+                unsafe { sem_state.waiters.cancel(node) };
                 Poll::Ready(Ok(()))
             }
             Ok(false) => {
-                Self::register_in_waiting_queue(waiter_node, &mut sem_state, cx.waker().clone());
+                let displaced = sem_state.waiters.park(node, cx.waker());
                 drop(sem_state);
+                drop(displaced);
                 if was_woken {
                     process_wakes(this.semaphore, 0);
                 }
@@ -205,7 +90,7 @@ impl Future for Waiter<'_> {
 struct SemaphoreState {
     avail: u64,
     closed: bool,
-    waiters_list: LinkedList<WaiterAdapter>,
+    waiters: WaitQueue<u64>,
 }
 
 impl SemaphoreState {
@@ -213,7 +98,7 @@ impl SemaphoreState {
         SemaphoreState {
             avail,
             closed: false,
-            waiters_list: LinkedList::new(WaiterAdapter::new()),
+            waiters: WaitQueue::new(),
         }
     }
 
@@ -238,18 +123,12 @@ impl SemaphoreState {
 
     /// Unlinks every waiter and returns their wakers, to be woken once the
     /// state is no longer borrowed.
-    fn close(&mut self) -> Vec<Waker> {
+    #[must_use = "the waiters are unlinked but not woken until these are called"]
+    fn close(&mut self) -> Wakers {
         self.closed = true;
 
-        let mut wakers = Vec::new();
-        let mut cursor = self.waiters_list.front_mut();
-        while !cursor.is_null() {
-            let node = cursor.remove().unwrap();
-
-            let node = unsafe { Pin::new_unchecked(&*node.as_ptr()) };
-            let waker = node.waker.borrow_mut().take();
-            wakers.push(waker.expect("Future is linked into the waiting list without a waker"));
-        }
+        let mut wakers = Wakers::new();
+        self.waiters.dismiss_all(&mut wakers);
         wakers
     }
 
@@ -317,30 +196,25 @@ impl Drop for StaticPermit {
 /// borrowed, so a waker can neither leave its waiter linked nor find the
 /// semaphore borrowed.
 fn process_wakes(sem: &Semaphore, units: u64) {
-    let mut wakers = SmallVec::<[Waker; 4]>::new();
+    let mut wakers = Wakers::new();
     {
         let mut state = sem.state.borrow_mut();
         state.signal(units);
 
         let mut available_units = state.avail;
-
-        let mut cursor = state.waiters_list.front_mut();
-
-        while available_units > 0 {
-            let Some(node) = cursor.get() else {
-                break;
-            };
-            if node.units <= available_units {
-                available_units -= node.units;
-                node.woken.set(true);
-                let waker = node.waker.borrow_mut().take();
-                wakers
-                    .push(waker.expect("Future was linked into the waiting list without a waker"));
-                cursor.remove();
-            } else {
-                cursor.move_next();
-            }
-        }
+        state.waiters.wake_while(
+            |&units| {
+                if available_units == 0 {
+                    Pick::Stop
+                } else if units <= available_units {
+                    available_units -= units;
+                    Pick::Wake
+                } else {
+                    Pick::Skip
+                }
+            },
+            &mut wakers,
+        );
     }
     for waker in wakers {
         waker.wake();
@@ -483,7 +357,7 @@ impl Semaphore {
             let mut state = self.state.borrow_mut();
             // Try acquiring first without paying the price to construct a waker.
             // If that fails then we construct a waker and wait on it.
-            if state.waiters_list.is_empty() && state.try_acquire(units)? {
+            if state.waiters.is_empty() && state.try_acquire(units)? {
                 return Ok(());
             }
             Waiter::new(units, self)
@@ -528,7 +402,7 @@ impl Semaphore {
     pub fn try_acquire(&self, units: u64) -> Result<bool> {
         let mut state = self.state.borrow_mut();
 
-        if state.waiters_list.is_empty() && state.try_acquire(units)? {
+        if state.waiters.is_empty() && state.try_acquire(units)? {
             return Ok(true);
         }
 
@@ -576,7 +450,7 @@ impl Semaphore {
     pub fn try_acquire_permit(&self, units: u64) -> Result<Permit<'_>> {
         let mut state = self.state.borrow_mut();
 
-        if state.waiters_list.is_empty() && state.try_acquire(units)? {
+        if state.waiters.is_empty() && state.try_acquire(units)? {
             return Ok(Permit::new(units, self));
         }
         Err(GlommioError::WouldBlock(ResourceType::Semaphore {
@@ -628,7 +502,7 @@ impl Semaphore {
     pub fn try_acquire_static_permit(self: &Rc<Self>, units: u64) -> Result<StaticPermit> {
         let mut state = self.state.borrow_mut();
 
-        if state.waiters_list.is_empty() && state.try_acquire(units)? {
+        if state.waiters.is_empty() && state.try_acquire(units)? {
             return Ok(StaticPermit::new(units, self.clone()));
         }
         Err(GlommioError::WouldBlock(ResourceType::Semaphore {
@@ -711,7 +585,7 @@ impl Semaphore {
 
 impl Drop for Semaphore {
     fn drop(&mut self) {
-        assert!(self.state.borrow().waiters_list.is_empty());
+        assert!(self.state.borrow().waiters.is_empty());
     }
 }
 
@@ -732,7 +606,7 @@ mod test {
             atomic::{AtomicBool, Ordering},
             Arc,
         },
-        task::Wake,
+        task::{Wake, Waker},
         time::{Duration, Instant},
     };
 
@@ -990,10 +864,7 @@ mod test {
                     Timer::new(Duration::from_micros(100)).await;
                 }
 
-                let mut waiters_count = 0;
-                for _ in &semaphore_c.state.borrow().waiters_list {
-                    waiters_count += 1;
-                }
+                let waiters_count = semaphore_c.state.borrow().waiters.tags().count();
 
                 assert_eq!(1, waiters_count);
 
@@ -1017,6 +888,109 @@ mod test {
     fn flagged() -> (Arc<WakeFlag>, Waker) {
         let flag = Arc::new(WakeFlag::default());
         (flag.clone(), Waker::from(flag))
+    }
+
+    fn was_woken(flag: &WakeFlag) -> bool {
+        flag.0.load(Ordering::Relaxed)
+    }
+
+    type Acquiring = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+    thread_local! {
+        static PARKED: std::cell::RefCell<Option<Acquiring>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A waker that, when the last of it goes, drops the future in `PARKED`.
+    struct DropsParked;
+
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for DropsParked {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropsParked {
+        fn drop(&mut self) {
+            drop(PARKED.with(|parked| parked.borrow_mut().take()));
+        }
+    }
+
+    /// Guards against a waker being dropped while the semaphore is borrowed:
+    /// what its drop runs may need the semaphore, here to take another
+    /// waiter out of the queue. That waiter used to be freed while linked.
+    #[test]
+    fn a_displaced_waker_is_dropped_with_the_semaphore_free() {
+        let sem: &'static Semaphore = Box::leak(Box::new(Semaphore::new(0)));
+        let mut first: Acquiring = Box::pin(sem.acquire(1));
+        let mut second: Acquiring = Box::pin(sem.acquire(1));
+        let waker = Waker::from(Arc::new(DropsParked));
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        PARKED.with(|parked| *parked.borrow_mut() = Some(second));
+
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(PARKED.with(|parked| parked.borrow().is_none()));
+        sem.signal(1);
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+    }
+
+    #[test]
+    fn a_signal_wakes_no_more_waiters_than_it_has_units_for() {
+        let sem = Semaphore::new(0);
+        let (first, first_waker) = flagged();
+        let (second, second_waker) = flagged();
+        let mut one = Box::pin(sem.acquire(1));
+        let mut two = Box::pin(sem.acquire(1));
+        assert!(one
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        assert!(two
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+
+        sem.signal(1);
+        assert!(was_woken(&first));
+        assert!(!was_woken(&second), "woken for a unit the first was given");
+        drop(one);
+        drop(two);
+    }
+
+    #[test]
+    fn a_waiter_wanting_more_than_there_is_does_not_hold_up_a_smaller_one() {
+        let sem = Semaphore::new(0);
+        let (large, large_waker) = flagged();
+        let (small, small_waker) = flagged();
+        let mut three = Box::pin(sem.acquire(3));
+        let mut one = Box::pin(sem.acquire(1));
+        assert!(three
+            .as_mut()
+            .poll(&mut Context::from_waker(&large_waker))
+            .is_pending());
+        assert!(one
+            .as_mut()
+            .poll(&mut Context::from_waker(&small_waker))
+            .is_pending());
+
+        sem.signal(1);
+        assert!(!was_woken(&large));
+        assert!(was_woken(&small), "the smaller waiter was left waiting");
+        drop(one);
+        drop(three);
     }
 
     /// Guards against a woken waiter that cannot take its units going back
@@ -1069,7 +1043,7 @@ mod test {
         assert!(signalled.is_err());
         drop(waiter);
         assert!(
-            sem.state.borrow().waiters_list.is_empty(),
+            sem.state.borrow().waiters.is_empty(),
             "a dropped waiter is still linked"
         );
     }

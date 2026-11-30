@@ -32,23 +32,18 @@
 //! ```
 use core::fmt::Debug;
 use std::{
-    cell::{Cell, Ref, RefCell, RefMut},
+    cell::{Ref, RefCell, RefMut},
     future::Future,
     ops::{Deref, DerefMut},
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
-use intrusive_collections::{
-    container_of, linked_list::LinkOps, offset_of, Adapter, LinkedList, LinkedListLink, PointerOps,
+use crate::{
+    sync::wait_queue::{Pick, WaitNode, WaitQueue, Wakers},
+    GlommioError, ResourceType,
 };
-
-use crate::{GlommioError, ResourceType};
 use pin_project::{pin_project, pinned_drop};
-use smallvec::SmallVec;
-use std::{marker::PhantomPinned, ptr::NonNull};
-
-type Wakers = SmallVec<[Waker; 4]>;
 
 fn wake_all(wakers: Wakers) {
     for waker in wakers {
@@ -66,7 +61,7 @@ pub type TryLockResult<T> = Result<T, GlommioError<()>>;
 #[derive(Debug)]
 struct Waiter<'a, T> {
     #[pin]
-    node: WaiterNode,
+    node: WaitNode<WaiterKind>,
     rw: &'a RwLock<T>,
 }
 
@@ -74,88 +69,6 @@ struct Waiter<'a, T> {
 enum WaiterKind {
     Reader,
     Writer,
-}
-
-#[derive(Debug)]
-struct WaiterNode {
-    kind: WaiterKind,
-    link: LinkedListLink,
-    waker: RefCell<Option<Waker>>,
-    /// Woken by a release and unlinked, but not yet polled.
-    woken: Cell<bool>,
-
-    // waiter node can not be `Unpin` so its pointer could be used inside intrusive
-    // collection, it also can not outlive the container which is guaranteed by the
-    // Waiter lifetime bound to the RwLock which is container of all Waiters.
-    _p: PhantomPinned,
-}
-
-struct WaiterPointerOps;
-
-unsafe impl PointerOps for WaiterPointerOps {
-    type Value = WaiterNode;
-    type Pointer = NonNull<WaiterNode>;
-
-    unsafe fn from_raw(&self, value: *const Self::Value) -> Self::Pointer {
-        NonNull::new(value as *mut Self::Value).expect("Pointer to the value can not be null")
-    }
-
-    fn into_raw(&self, ptr: Self::Pointer) -> *const Self::Value {
-        ptr.as_ptr() as *const Self::Value
-    }
-}
-
-struct WaiterAdapter {
-    pointers_ops: WaiterPointerOps,
-    link_ops: LinkOps,
-}
-
-impl WaiterAdapter {
-    fn new() -> Self {
-        WaiterAdapter {
-            pointers_ops: WaiterPointerOps,
-            link_ops: LinkOps,
-        }
-    }
-}
-
-/// Adapter which converts pointer to link to the pointer to the object which is
-/// hold in collection and vice versa
-unsafe impl Adapter for WaiterAdapter {
-    type LinkOps = LinkOps;
-    type PointerOps = WaiterPointerOps;
-
-    unsafe fn get_value(
-        &self,
-        link: <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr,
-    ) -> *const <Self::PointerOps as PointerOps>::Value {
-        container_of!(link.as_ptr(), WaiterNode, link)
-    }
-
-    unsafe fn get_link(
-        &self,
-        value: *const <Self::PointerOps as PointerOps>::Value,
-    ) -> <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr {
-        if value.is_null() {
-            panic!("Passed in pointer to the value can not be null");
-        }
-
-        let ptr = (value as *const u8).add(offset_of!(WaiterNode, link));
-        //null check is performed above
-        core::ptr::NonNull::new_unchecked(ptr as *mut _)
-    }
-
-    fn link_ops(&self) -> &Self::LinkOps {
-        &self.link_ops
-    }
-
-    fn link_ops_mut(&mut self) -> &mut Self::LinkOps {
-        &mut self.link_ops
-    }
-
-    fn pointer_ops(&self) -> &Self::PointerOps {
-        &self.pointers_ops
-    }
 }
 
 /// A reader-writer lock
@@ -222,10 +135,7 @@ struct State {
     // Number of granted read accesses
     readers: u32,
 
-    // Number of queued requests to get write access
-    queued_writers: u32,
-
-    waiters_queue: LinkedList<WaiterAdapter>,
+    waiters_queue: WaitQueue<WaiterKind>,
     /// Set only by `close`, which refuses while any guard is live, so no
     /// guard ever sees it set.
     closed: bool,
@@ -235,51 +145,14 @@ impl<'a, T> Waiter<'a, T> {
     fn new(kind: WaiterKind, rw: &'a RwLock<T>) -> Self {
         Waiter {
             rw,
-            node: WaiterNode {
-                kind,
-                link: LinkedListLink::new(),
-                waker: RefCell::new(None),
-                woken: Cell::new(false),
-                _p: PhantomPinned,
-            },
+            node: WaitNode::new(kind),
         }
     }
 
-    fn remove_from_waiting_queue(node: Pin<&mut WaiterNode>, rw: &mut State) {
-        if node.link.is_linked() {
-            if node.kind == WaiterKind::Writer {
-                rw.queued_writers -= 1;
-            }
-            let mut cursor = unsafe {
-                rw.waiters_queue
-                    .cursor_mut_from_ptr(node.get_unchecked_mut())
-            };
-
-            if cursor.remove().is_none() {
-                panic!("Waiter has to be linked into the list of waiting futures");
-            }
-        }
-    }
-
-    fn register_in_waiting_queue(
-        node: Pin<&mut WaiterNode>,
-        rw: &mut State,
-        waker: Waker,
-        kind: WaiterKind,
-    ) {
-        *node.waker.borrow_mut() = Some(waker);
-
-        if node.link.is_linked() {
-            return;
-        }
-
-        if kind == WaiterKind::Writer {
-            rw.queued_writers += 1;
-        }
-
-        // It is safe to skip null check here because we use object reference
-        rw.waiters_queue
-            .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
+    /// Takes a waiter that is still waiting out of the queue. A waiter only
+    /// ever parks in its own lock's queue, which is what this relies on.
+    fn remove_from_waiting_queue(node: Pin<&WaitNode<WaiterKind>>, rw: &mut State) {
+        unsafe { rw.waiters_queue.cancel(node) };
     }
 }
 
@@ -289,46 +162,28 @@ impl<T> Future for Waiter<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let mut rw = this.rw.state.borrow_mut();
-        let pinned_node = this.node;
+        let pinned_node = this.node.as_ref();
 
-        let was_woken = pinned_node.woken.replace(false);
-        let polled = match pinned_node.kind {
-            WaiterKind::Writer => {
-                if rw.try_write()? {
-                    Self::remove_from_waiting_queue(pinned_node, &mut rw);
-                    Poll::Ready(Ok(()))
-                } else {
-                    Self::register_in_waiting_queue(
-                        pinned_node,
-                        &mut rw,
-                        cx.waker().clone(),
-                        WaiterKind::Writer,
-                    );
-                    Poll::Pending
-                }
-            }
-
-            WaiterKind::Reader => {
-                if rw.try_read()? {
-                    Self::remove_from_waiting_queue(pinned_node, &mut rw);
-                    Poll::Ready(Ok(()))
-                } else {
-                    Self::register_in_waiting_queue(
-                        pinned_node,
-                        &mut rw,
-                        cx.waker().clone(),
-                        WaiterKind::Reader,
-                    );
-                    Poll::Pending
-                }
-            }
+        let was_woken = pinned_node.take_woken();
+        let granted = match pinned_node.tag() {
+            WaiterKind::Writer => rw.try_write()?,
+            WaiterKind::Reader => rw.try_read()?,
         };
-        if was_woken && polled.is_pending() {
+        if granted {
+            Self::remove_from_waiting_queue(pinned_node, &mut rw);
+            return Poll::Ready(Ok(()));
+        }
+        let displaced = rw.waiters_queue.park(pinned_node, cx.waker());
+        if was_woken {
             let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
             drop(rw);
+            drop(displaced);
             wake_all(wakers);
+        } else {
+            drop(rw);
+            drop(displaced);
         }
-        polled
+        Poll::Pending
     }
 }
 
@@ -336,15 +191,18 @@ impl<T> Future for Waiter<'_, T> {
 impl<T> PinnedDrop for Waiter<'_, T> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
-        if this.node.woken.get() {
+        if this.node.is_woken() {
             let mut state = this.rw.state.borrow_mut();
             if !state.closed {
                 let wakers = RwLock::<T>::wake_up_fibers(&mut state);
                 drop(state);
                 wake_all(wakers);
             }
-        } else if this.node.link.is_linked() {
-            Waiter::<T>::remove_from_waiting_queue(this.node, &mut this.rw.state.borrow_mut())
+        } else if this.node.is_parked() {
+            Waiter::<T>::remove_from_waiting_queue(
+                this.node.as_ref(),
+                &mut this.rw.state.borrow_mut(),
+            )
         }
     }
 }
@@ -354,10 +212,9 @@ impl State {
         State {
             writers: 0,
             readers: 0,
-            queued_writers: 0,
             closed: false,
 
-            waiters_queue: LinkedList::new(WaiterAdapter::new()),
+            waiters_queue: WaitQueue::new(),
         }
     }
 
@@ -775,7 +632,7 @@ impl<T> RwLock<T> {
         state.closed = true;
 
         let mut wakers = Wakers::new();
-        Self::wake_up_all_fibers(&mut state, &mut wakers);
+        state.waiters_queue.dismiss_all(&mut wakers);
         drop(state);
         wake_all(wakers);
         Ok(())
@@ -822,94 +679,47 @@ impl<T> RwLock<T> {
     /// Unlinks the waiters to wake and returns their wakers, to be woken once
     /// the state is no longer borrowed: a waker can then neither leave its
     /// waiter linked nor find the lock borrowed.
+    ///
+    /// Waiters are woken in the order they asked for the lock. With the lock
+    /// free, that is every reader up to the first writer and that writer.
+    /// With readers holding it, only the readers before the first writer.
+    /// With a writer holding it, nobody.
+    #[must_use = "the waiters are unlinked but not woken until these are called"]
     fn wake_up_fibers(rw: &mut State) -> Wakers {
         let mut wakers = Wakers::new();
-        // Created with assumption in mind that waker will trigger delayed execution of
-        // fibers such behaviour supports users intuition about tasks.
-
-        // All tasks waked up in the fair order (in the order of acquiring of the lock)
-        // if that matters. That allows to avoid lock starvation as much as
-        // possible.
-        if rw.readers == 0 && rw.writers == 0 {
-            if rw.queued_writers == 0 {
-                // Only readers are waiting in the queue and no one holding a lock
-                // wake up all of them
-                Self::wake_up_all_fibers(rw, &mut wakers);
-            } else {
-                // There are some writers waiting into the queue so wake up all readers and
-                // single writer no one holding the lock, so likely they will be
-                // executed in order so all will have a chance to proceed
-                Self::wake_up_readers_and_first_writer(rw, &mut wakers);
-            }
-        } else if rw.writers == 0 {
-            if rw.queued_writers == 0 {
-                // Only readers in the waiting queue and some readers holding the lock
-                // wake up all of them
-                Self::wake_up_all_fibers(rw, &mut wakers);
-            } else {
-                // There are both readers and writers in the queue
-                // so only readers are awakened
-                Self::wake_up_all_readers_till_first_writer(rw, &mut wakers);
-            }
+        if rw.waiters_queue.is_empty() || rw.writers > 0 {
+            return wakers;
         }
-        // The only option left that some writers still holding the lock
-        // so no reason to try to wake up anyone.
+        if rw.readers == 0 {
+            Self::wake_up_readers_and_first_writer(rw, &mut wakers);
+        } else {
+            Self::wake_up_all_readers_till_first_writer(rw, &mut wakers);
+        }
         wakers
     }
 
     fn wake_up_all_readers_till_first_writer(rw: &mut State, wakers: &mut Wakers) {
-        let mut cursor = rw.waiters_queue.front_mut();
-        while !cursor.is_null() {
-            {
-                let node = unsafe { Pin::new_unchecked(cursor.get().unwrap()) };
-                if node.kind == WaiterKind::Writer {
-                    break;
-                }
-
-                let waker = node.waker.borrow_mut().take();
-                node.woken.set(true);
-                wakers.push(waker.expect("Future was linked in waiting list without an a waker"));
-            }
-
-            cursor.remove();
-        }
+        rw.waiters_queue.wake_while(
+            |kind| match kind {
+                WaiterKind::Reader => Pick::Wake,
+                WaiterKind::Writer => Pick::Stop,
+            },
+            wakers,
+        );
     }
 
     fn wake_up_readers_and_first_writer(rw: &mut State, wakers: &mut Wakers) {
-        let mut cursor = rw.waiters_queue.front_mut();
-        // We need to remove writer from the list too,
-        // so we use flag instead of execution of break
-        let mut only_readers = true;
-
-        while !cursor.is_null() && only_readers {
-            {
-                let node = unsafe { Pin::new_unchecked(cursor.get().unwrap()) };
-
-                let waker = node.waker.borrow_mut().take();
-                node.woken.set(true);
-                wakers.push(waker.expect("Future was linked in waiting list without an a waker"));
-
-                if node.kind == WaiterKind::Writer {
-                    rw.queued_writers -= 1;
-                    only_readers = false;
+        let mut writer_woken = false;
+        rw.waiters_queue.wake_while(
+            |kind| {
+                if writer_woken {
+                    return Pick::Stop;
                 }
-            }
-
-            cursor.remove();
-        }
-    }
-
-    fn wake_up_all_fibers(rw: &mut State, wakers: &mut Wakers) {
-        let mut cursor = rw.waiters_queue.front_mut();
-        while !cursor.is_null() {
-            let node = unsafe { cursor.remove().unwrap().as_ref() };
-            if node.kind == WaiterKind::Writer {
-                rw.queued_writers -= 1;
-            }
-            let waker = node.waker.borrow_mut().take();
-            node.woken.set(true);
-            wakers.push(waker.expect("Future was linked in waiting list without an a waker"));
-        }
+                writer_woken = *kind == WaiterKind::Writer;
+                Pick::Wake
+            },
+            wakers,
+        );
     }
 }
 
@@ -942,7 +752,7 @@ mod test {
             atomic::{AtomicBool, Ordering},
             Arc,
         },
-        task::Wake,
+        task::{Wake, Waker},
     };
 
     #[derive(Eq, PartialEq, Debug)]
@@ -1005,6 +815,131 @@ mod test {
 
     fn ready<F: Future>(f: Pin<&mut F>) -> bool {
         f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+    }
+
+    type Writing = Pin<Box<dyn Future<Output = bool>>>;
+
+    thread_local! {
+        static PARKED: RefCell<Option<Writing>> = const { RefCell::new(None) };
+    }
+
+    /// A waker that, when the last of it goes, drops the future in `PARKED`.
+    struct DropsParked;
+
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for DropsParked {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropsParked {
+        fn drop(&mut self) {
+            drop(PARKED.with(|parked| parked.borrow_mut().take()));
+        }
+    }
+
+    /// Guards against a waker being dropped while the lock is borrowed: what
+    /// its drop runs may need the lock, here to take another waiter out of
+    /// the queue.
+    #[test]
+    fn a_displaced_waker_is_dropped_with_the_lock_free() {
+        let rw: &'static RwLock<()> = Box::leak(Box::new(RwLock::new(())));
+        let reading = rw.try_read().unwrap();
+        let mut first: Writing = Box::pin(async { rw.write().await.is_ok() });
+        let mut second: Writing = Box::pin(async { rw.write().await.is_ok() });
+        let waker = Waker::from(Arc::new(DropsParked));
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        PARKED.with(|parked| *parked.borrow_mut() = Some(second));
+
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(PARKED.with(|parked| parked.borrow().is_none()));
+        drop(first);
+        drop(reading);
+    }
+
+    #[test]
+    fn a_writer_is_not_woken_while_a_reader_still_holds_the_lock() {
+        let rw = RwLock::new(());
+        let first = rw.try_read().unwrap();
+        let second = rw.try_read().unwrap();
+        let mut writer = Box::pin(rw.write());
+        let (woken, waker) = flagged();
+        assert!(writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        drop(first);
+        assert!(
+            !woken.0.load(Ordering::Relaxed),
+            "the writer was woken for a lock a reader still holds"
+        );
+        drop(second);
+        assert!(woken.0.load(Ordering::Relaxed));
+        drop(writer);
+    }
+
+    #[test]
+    fn a_woken_writer_that_finds_a_writer_holding_the_lock_wakes_nobody() {
+        let rw = RwLock::new(());
+        let held = rw.try_write().unwrap();
+        let mut writer = Box::pin(rw.write());
+        let mut reader = Box::pin(rw.read());
+        let (woken, waker) = flagged();
+        assert!(!ready(writer.as_mut()));
+        assert!(reader
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        drop(held);
+        let barged = rw.try_write().unwrap();
+        assert!(!ready(writer.as_mut()));
+        assert!(
+            !woken.0.load(Ordering::Relaxed),
+            "the reader was woken for a lock a writer holds"
+        );
+        drop(reader);
+        drop(writer);
+        drop(barged);
+    }
+
+    #[test]
+    fn a_reader_queued_behind_a_writer_is_not_woken_past_it() {
+        let rw = RwLock::new(());
+        let held = rw.try_write().unwrap();
+        let mut w1 = Box::pin(rw.write());
+        let mut w2 = Box::pin(rw.write());
+        let mut r1 = Box::pin(rw.read());
+        let (reader, reader_waker) = flagged();
+        assert!(!ready(w1.as_mut()));
+        assert!(!ready(w2.as_mut()));
+        assert!(r1
+            .as_mut()
+            .poll(&mut Context::from_waker(&reader_waker))
+            .is_pending());
+
+        drop(held);
+        let reading = rw.try_read().unwrap();
+        assert!(!ready(w1.as_mut()));
+        assert!(
+            !reader.0.load(Ordering::Relaxed),
+            "the reader was woken past the writer queued before it"
+        );
+        drop(r1);
+        drop(w2);
+        drop(w1);
+        drop(reading);
     }
 
     /// Guards against a woken writer that cannot take the lock going back
@@ -1157,83 +1092,6 @@ mod test {
                 "a waiter was never woken by close"
             );
         }
-    }
-
-    /// The writer count the lock keeps, beside the number of writers
-    /// actually linked in its queue. The two must agree.
-    fn queued_writers<T>(rw: &RwLock<T>) -> (u32, u32) {
-        let state = rw.state.borrow();
-        let linked = state
-            .waiters_queue
-            .iter()
-            .filter(|node| node.kind == WaiterKind::Writer)
-            .count();
-        (state.queued_writers, linked as u32)
-    }
-
-    /// Guards against a writer dropped while queued still being counted
-    /// as queued.
-    #[test]
-    fn a_cancelled_queued_writer_is_no_longer_counted() {
-        let rw = RwLock::new(());
-        let _reading = rw.try_read().unwrap();
-        let mut writer = Box::pin(rw.write());
-        assert!(!ready(writer.as_mut()));
-        assert_eq!(queued_writers(&rw), (1, 1));
-        drop(writer);
-        assert_eq!(queued_writers(&rw), (0, 0));
-    }
-
-    /// Guards against a queued writer that takes the lock before it is
-    /// woken, as a spurious poll from `select!` or `join!` lets it, still
-    /// being counted as queued.
-    #[test]
-    fn a_queued_writer_that_takes_the_lock_unwoken_is_no_longer_counted() {
-        let rw = RwLock::new(());
-        let writing = rw.try_write().unwrap();
-        let mut first = Box::pin(rw.write());
-        let mut second = Box::pin(rw.write());
-        assert!(!ready(first.as_mut()));
-        assert!(!ready(second.as_mut()));
-        drop(writing);
-        assert_eq!(queued_writers(&rw), (1, 1));
-        assert!(ready(second.as_mut()));
-        drop(first);
-        assert_eq!(queued_writers(&rw), (0, 0));
-    }
-
-    /// Guards against the writers a close unlinks still being counted as
-    /// queued.
-    #[test]
-    fn a_writer_queued_at_close_is_no_longer_counted() {
-        let rw = RwLock::new(());
-        let writing = rw.try_write().unwrap();
-        let mut first = Box::pin(rw.write());
-        let mut second = Box::pin(rw.write());
-        assert!(!ready(first.as_mut()));
-        assert!(!ready(second.as_mut()));
-        drop(writing);
-        rw.close().unwrap();
-        assert_eq!(queued_writers(&rw), (0, 0));
-    }
-
-    /// Guards against counting a writer out twice: once when a release
-    /// wakes and unlinks it, and again when it is dropped before it runs.
-    #[test]
-    fn a_woken_writer_dropped_before_it_runs_is_counted_out_once() {
-        let rw = RwLock::new(());
-        let reading = rw.try_read().unwrap();
-        let mut first = Box::pin(rw.write());
-        let mut second = Box::pin(rw.write());
-        assert!(!ready(first.as_mut()));
-        assert!(!ready(second.as_mut()));
-        assert_eq!(queued_writers(&rw), (2, 2));
-        drop(reading);
-        assert_eq!(queued_writers(&rw), (1, 1));
-        drop(first);
-        assert_eq!(queued_writers(&rw), (0, 0));
-        drop(second);
-        assert_eq!(queued_writers(&rw), (0, 0));
     }
 
     #[test]
@@ -1569,10 +1427,7 @@ mod test {
                     Timer::new(Duration::from_micros(100)).await;
                 }
 
-                let mut waiters_count = 0;
-                for _ in &c_lock.state.borrow().waiters_queue {
-                    waiters_count += 1;
-                }
+                let waiters_count = c_lock.state.borrow().waiters_queue.tags().count();
 
                 assert_eq!(waiters_count, 1);
             })

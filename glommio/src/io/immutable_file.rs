@@ -238,7 +238,8 @@ where
         let size = file.file_size().await?;
         let stream_builder = DmaStreamReaderBuilder::from_rc(file)
             .with_buffer_size(self.buffer_size)
-            .with_read_ahead(self.concurrency);
+            .with_read_ahead(self.concurrency)
+            .with_end_pos(size);
 
         Ok(ImmutableFile {
             stream_builder,
@@ -257,6 +258,7 @@ impl ImmutableFilePreSealSink {
         stream_builder.file.attach_scheduler();
 
         let size = stream_builder.file.file_size().await?;
+        let stream_builder = stream_builder.with_end_pos(size);
         Ok(ImmutableFile {
             stream_builder,
             size,
@@ -621,4 +623,72 @@ mod test {
             stream.close().await.unwrap();
         }
     );
+
+    immutable_file_test!(stream_reader_does_not_read_past_eof, path, {
+        let fname = path.join("testfile");
+        let mut sink = ImmutableFileBuilder::new(&fname)
+            .build_sink()
+            .await
+            .unwrap();
+        sink.write_all(&[0, 1, 2, 3, 4, 5]).await.unwrap();
+        let sealed = sink.seal().await.unwrap();
+
+        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let mut reader = sealed.stream_reader().build();
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await.unwrap();
+        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
+        assert_eq!(buf, &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(reads, 1);
+        reader.close().await.unwrap();
+        sealed.close().await.unwrap();
+
+        let existing = ImmutableFileBuilder::new(&fname)
+            .build_existing()
+            .await
+            .unwrap();
+        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let mut reader = existing.stream_reader().build();
+        buf.clear();
+        reader.read_to_end(&mut buf).await.unwrap();
+        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
+        assert_eq!(buf, &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(reads, 1);
+        reader.close().await.unwrap();
+        existing.close().await.unwrap();
+    });
+
+    immutable_file_test!(empty_immutable_file_stream_reader_issues_no_reads, path, {
+        let fname = path.join("empty");
+        let sink = ImmutableFileBuilder::new(&fname)
+            .build_sink()
+            .await
+            .unwrap();
+        let sealed = sink.seal().await.unwrap();
+
+        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let mut reader = sealed.stream_reader().build();
+        let mut buf = Vec::new();
+        assert_eq!(reader.read_to_end(&mut buf).await.unwrap(), 0);
+        assert_eq!(
+            crate::executor().io_stats().all_rings().file_reads().0 - before,
+            0
+        );
+        reader.close().await.unwrap();
+        sealed.close().await.unwrap();
+
+        let existing = ImmutableFileBuilder::new(&fname)
+            .build_existing()
+            .await
+            .unwrap();
+        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let mut reader = existing.stream_reader().build();
+        assert_eq!(reader.read_to_end(&mut buf).await.unwrap(), 0);
+        assert_eq!(
+            crate::executor().io_stats().all_rings().file_reads().0 - before,
+            0
+        );
+        reader.close().await.unwrap();
+        existing.close().await.unwrap();
+    });
 }

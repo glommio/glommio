@@ -14,7 +14,6 @@ use futures_lite::{
 };
 use pin_project_lite::pin_project;
 use std::{
-    borrow::Borrow,
     convert::TryInto,
     io,
     os::unix::io::AsRawFd,
@@ -28,9 +27,22 @@ use crate::Result;
 /// Takes the source out of `slot` once its operation has completed. Until
 /// then the source stays where it is and `cx` is registered to hear when it
 /// does.
-fn take_completed<S: Borrow<Source>>(slot: &mut Option<S>, cx: &Context<'_>) -> Poll<Option<S>> {
+fn take_completed(slot: &mut Option<Source>, cx: &Context<'_>) -> Poll<Option<Source>> {
     if let Some(source) = slot.as_ref() {
-        let source: &Source = source.borrow();
+        if source.result().is_none() {
+            source.add_waiter_single(cx.waker());
+            return Poll::Pending;
+        }
+    }
+    Poll::Ready(slot.take())
+}
+
+/// [`take_completed`] for a read that may be shared with other consumers.
+fn take_completed_read(
+    slot: &mut Option<ScheduledSource>,
+    cx: &Context<'_>,
+) -> Poll<Option<ScheduledSource>> {
+    if let Some(source) = slot.as_ref() {
         if source.result().is_none() {
             source.add_waiter_single(cx.waker());
             return Poll::Pending;
@@ -626,7 +638,7 @@ impl AsyncBufRead for StreamReader {
         mut self: Pin<&'a mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<&'a [u8]>> {
-        match ready!(take_completed(&mut self.io_source, cx)) {
+        match ready!(take_completed_read(&mut self.io_source, cx)) {
             Some(source) => {
                 let res = source.result().unwrap();
                 match res {
@@ -724,7 +736,7 @@ impl AsyncBufRead for Stdin {
         mut self: Pin<&'a mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<&'a [u8]>> {
-        match ready!(take_completed(&mut self.source, cx)) {
+        match ready!(take_completed_read(&mut self.source, cx)) {
             Some(source) => {
                 let res = source.result().unwrap();
                 match res {

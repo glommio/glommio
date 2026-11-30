@@ -512,12 +512,15 @@ impl Source {
         Poll::Ready(result.map(|fd| fd as RawFd))
     }
 
+    /// Polls for completion of this source, registering at most one active
+    /// waker so repeated polls or cancelled pollers do not accumulate stale
+    /// wakers on a non-`Clone` source.
     pub(crate) fn poll_collect_rw(&self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if let Some(result) = self.result() {
             return Poll::Ready(result);
         }
 
-        self.add_waiter_many(cx.waker().clone());
+        self.add_waiter_single(cx.waker());
         Poll::Pending
     }
 }

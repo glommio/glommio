@@ -294,15 +294,28 @@ impl TcpListener {
     /// [`TcpStream`]: struct.TcpStream.html
     /// [`Send`]: https://doc.rust-lang.org/std/marker/trait.Send.html
     pub async fn shared_accept(&self) -> Result<AcceptedTcpStream> {
-        poll_fn(|cx| self.poll_shared_accept(cx)).await
+        let reactor = self.reactor.upgrade().unwrap();
+        if let Some(fd) = self.immediate.accept(&reactor, self.listener.as_fd()) {
+            return Ok(AcceptedTcpStream { fd: fd? });
+        }
+        let source = reactor.accept(self.listener.as_raw_fd());
+        let fd = source.collect_fd().await?;
+        Ok(AcceptedTcpStream { fd })
     }
 
     /// Poll version of [`shared_accept`].
     ///
+    /// Unlike [`shared_accept`], a pending accept operation stays attached to
+    /// the listener until polled to completion or the listener is dropped, and
+    /// only the waker from the most recent poll is registered. Prefer
+    /// [`shared_accept`] or [`accept`] when cancelling or running concurrent
+    /// accepts.
+    ///
     /// [`shared_accept`]: TcpListener::shared_accept
+    /// [`accept`]: TcpListener::accept
     pub fn poll_shared_accept(&self, cx: &mut Context<'_>) -> Poll<Result<AcceptedTcpStream>> {
         let mut poll_source = |source: Source| match source.poll_collect_fd(cx) {
-            Poll::Ready(Ok(fd)) => Poll::Ready(Ok(AcceptedTcpStream { fd: fd as RawFd })),
+            Poll::Ready(Ok(fd)) => Poll::Ready(Ok(AcceptedTcpStream { fd })),
             Poll::Ready(Err(err)) => Poll::Ready(Err(GlommioError::IoError(err))),
             Poll::Pending => {
                 *self.current_source.borrow_mut() = Some(source);
@@ -1203,6 +1216,7 @@ mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
         StreamExt,
     };
+    use rusty_fork::rusty_fork_test;
     use std::{
         cell::Cell,
         sync::{
@@ -2727,6 +2741,180 @@ mod tests {
             assert!(
                 !reactor.timer_exists(read_id),
                 "speculative buffered fill leaked armed read timeout timer"
+            );
+        });
+    }
+
+    rusty_fork_test! {
+        /// Cancelling `TcpListener::accept` must cancel its in-flight `ACCEPT`
+        /// request instead of caching it on the listener and silently accepting
+        /// subsequent connections into limbo.
+        #[test]
+        fn cancelled_tcp_accept_does_not_cache_source_or_accept_client() {
+            test_executor!(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+
+                let timed_out = crate::timer::timeout(Duration::from_millis(20), async {
+                    listener.accept().await
+                })
+                .await;
+                assert!(timed_out.is_err());
+                assert!(
+                    listener.current_source.borrow().is_none(),
+                    "cancelled accept left a cached Source on TcpListener"
+                );
+
+                Timer::new(Duration::from_millis(20)).await;
+                let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+                let mut client = std::net::TcpStream::connect(addr).unwrap();
+                Timer::new(Duration::from_millis(30)).await;
+                let after = std::fs::read_dir("/proc/self/fd").unwrap().count();
+                assert_eq!(
+                    after,
+                    before + 1,
+                    "cancelled accept kept an ACCEPT active and accepted a socket in limbo"
+                );
+
+                let mut server = listener.accept().await.unwrap();
+                std::io::Write::write_all(&mut client, b"ok").unwrap();
+                let mut buf = [0u8; 2];
+                server.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ok");
+            });
+        }
+    }
+
+    /// Dropping an `accept` future after the kernel already completed the
+    /// `ACCEPT` closes the orphaned socket promptly instead of stranding it on
+    /// the listener.
+    #[test]
+    fn cancelled_tcp_accept_closes_raced_connection() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let mut accept_fut = Box::pin(listener.accept());
+            let first = futures_lite::future::poll_once(&mut accept_fut).await;
+            assert!(first.is_none());
+            Timer::new(Duration::from_millis(10)).await;
+
+            let peer = std::thread::spawn(move || {
+                let mut client = std::net::TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut b = [0u8; 1];
+                std::io::Read::read(&mut client, &mut b).map_err(|e| e.kind())
+            });
+
+            Timer::new(Duration::from_millis(30)).await;
+            drop(accept_fut);
+            Timer::new(Duration::from_millis(20)).await;
+
+            let res = peer.join().unwrap();
+            assert_eq!(
+                res,
+                Ok(0),
+                "orphaned accepted connection stayed open instead of closing on future drop"
+            );
+        });
+    }
+
+    /// Cancelling one concurrent `accept` on a shared `TcpListener` does not
+    /// interfere with a sibling `accept` waiting for a connection.
+    #[test]
+    fn concurrent_tcp_accepts_survive_sibling_cancellation() {
+        test_executor!(async move {
+            let listener = Rc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+            let addr = listener.local_addr().unwrap();
+
+            let l1 = listener.clone();
+            let cancelled = crate::spawn_local(async move {
+                let _ =
+                    crate::timer::timeout(Duration::from_millis(20), async { l1.accept().await })
+                        .await;
+            });
+
+            let l2 = listener.clone();
+            let survivor = crate::spawn_local(async move {
+                let mut stream = l2.accept().await.unwrap();
+                let mut buf = [0u8; 2];
+                stream.read_exact(&mut buf).await.unwrap();
+                buf
+            });
+
+            cancelled.await;
+            Timer::new(Duration::from_millis(20)).await;
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(b"hi").await.unwrap();
+
+            let got = crate::timer::timeout(Duration::from_secs(1), async { Ok(survivor.await) })
+                .await
+                .expect("surviving accept did not receive the connection");
+            assert_eq!(&got, b"hi");
+        });
+    }
+
+    /// Repeated polls of `poll_shared_accept` from distinct wakers keep only
+    /// the latest waker instead of accumulating dead wakers on `current_source`.
+    #[test]
+    fn poll_shared_accept_does_not_accumulate_wakers() {
+        struct CountingWaker {
+            inner: std::task::Waker,
+            count: Arc<AtomicUsize>,
+        }
+
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                self.inner.wake_by_ref();
+            }
+        }
+
+        test_executor!(async move {
+            let listener = Rc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+            let addr = listener.local_addr().unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+
+            for _ in 0..500 {
+                let waker = std::task::Waker::from(Arc::new(CountingWaker {
+                    inner: std::task::Waker::noop().clone(),
+                    count: count.clone(),
+                }));
+                let mut cx = Context::from_waker(&waker);
+                assert!(listener.poll_shared_accept(&mut cx).is_pending());
+            }
+
+            count.store(0, Ordering::SeqCst);
+            let l = listener.clone();
+            let wake_count = count.clone();
+            let task = crate::spawn_local(async move {
+                poll_fn(|cx| {
+                    let waker = std::task::Waker::from(Arc::new(CountingWaker {
+                        inner: cx.waker().clone(),
+                        count: wake_count.clone(),
+                    }));
+                    let mut cx = Context::from_waker(&waker);
+                    l.poll_shared_accept(&mut cx)
+                })
+                .await
+                .unwrap()
+                .bind_to_executor()
+            });
+
+            Timer::new(Duration::from_millis(10)).await;
+            let _client = TcpStream::connect(addr).await.unwrap();
+            let _server = task.await;
+
+            let wakes = count.load(Ordering::SeqCst);
+            assert!(
+                wakes <= 1,
+                "poll_shared_accept accumulated stale wakers: one accept triggered {wakes} wakes"
             );
         });
     }

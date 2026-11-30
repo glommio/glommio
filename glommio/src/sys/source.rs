@@ -475,6 +475,13 @@ impl Source {
         self.inner.borrow_mut().wakers.waiters.push(waker)
     }
 
+    /// Takes all registered waiters from this source and wakes them after
+    /// releasing the inner borrow.
+    pub(crate) fn wake_waiters(&self) {
+        let waiters = self.inner.borrow_mut().wakers.take_waiters();
+        super::wake_all(waiters);
+    }
+
     pub(super) fn is_installed(&self) -> Option<bool> {
         match &self.inner.borrow().source_type {
             SourceType::ForeignNotifier(_, installed) => Some(*installed),
@@ -512,12 +519,28 @@ impl Source {
         Poll::Ready(result.map(|fd| fd as RawFd))
     }
 
+    /// Like [`poll_collect_fd`](Self::poll_collect_fd), for a source shared
+    /// across multiple callers through `&self`. Each distinct task waker is
+    /// registered once without displacing earlier tasks' wakers.
+    pub(crate) fn poll_collect_fd_unique(&self, cx: &mut Context<'_>) -> Poll<io::Result<RawFd>> {
+        if let Some(result) = self.result() {
+            self.inner.borrow_mut().wakers.result = None;
+            return Poll::Ready(result.map(|fd| fd as RawFd));
+        }
+
+        self.add_waiter_unique(cx.waker());
+        Poll::Pending
+    }
+
+    /// Polls for completion of this source, registering at most one active
+    /// waker so repeated polls or cancelled pollers do not accumulate stale
+    /// wakers on a non-`Clone` source.
     pub(crate) fn poll_collect_rw(&self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if let Some(result) = self.result() {
             return Poll::Ready(result);
         }
 
-        self.add_waiter_many(cx.waker().clone());
+        self.add_waiter_single(cx.waker());
         Poll::Pending
     }
 }

@@ -391,7 +391,8 @@ impl<T> LocalSender<T> {
     /// [`Other`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.Other
     /// [`io::Error`]: https://doc.rust-lang.org/std/io/struct.Error.html
     pub fn try_send(&self, item: T) -> Result<(), GlommioError<T>> {
-        if let Some(w) = self.channel.state.borrow_mut().push(item)? {
+        let waker = self.channel.state.borrow_mut().push(item)?;
+        if let Some(w) = waker {
             w.wake();
         }
         Ok(())
@@ -1165,6 +1166,23 @@ mod test {
             std::mem::size_of::<LocalReceiver<u64>>(),
             std::mem::size_of::<usize>()
         );
+    }
+
+    /// Guards against `try_send` holding its `RefMut` borrow across `wake()`,
+    /// which made an inline waker polling the receiver panic with
+    /// `BorrowMutError`.
+    #[test]
+    fn a_receiver_polled_inside_try_send_wake_receives_the_item() {
+        let (sender, receiver) = new_bounded(1);
+        let got = Rc::new(Cell::new(None));
+        crate::test_utils::poll_on_wake(enclose! { (got) async move {
+            got.set(Some(receiver.recv().await));
+        }});
+        assert_eq!(got.get(), None);
+
+        sender.try_send(42).unwrap();
+
+        assert_eq!(got.get(), Some(Some(42)));
     }
 
     rusty_fork_test! {

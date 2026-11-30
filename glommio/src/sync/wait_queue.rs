@@ -231,24 +231,15 @@ impl<T> WaitQueue<T> {
         while let Some(node) = cursor.get() {
             match pick(&node.tag) {
                 Pick::Wake => {
-                    node.woken.set(true);
-                    if let Some(waker) = node.waker.take() {
-                        wakers.push(waker);
+                    if let Some(node) = cursor.remove() {
+                        node.woken.set(true);
+                        if let Some(waker) = node.waker.take() {
+                            wakers.push(waker);
+                        }
                     }
-                    cursor.remove();
                 }
                 Pick::Skip => cursor.move_next(),
                 Pick::Stop => break,
-            }
-        }
-    }
-
-    /// Wakes every waiter, adding their wakers to `wakers`.
-    pub(crate) fn wake_all(&mut self, wakers: &mut Wakers) {
-        while let Some(node) = self.list.pop_front() {
-            node.woken.set(true);
-            if let Some(waker) = node.waker.take() {
-                wakers.push(waker);
             }
         }
     }
@@ -313,7 +304,7 @@ mod test {
         assert_eq!(tags(&queue), [2, 3]);
 
         let mut wakers = Wakers::new();
-        queue.wake_all(&mut wakers);
+        queue.wake_while(|_| Pick::Wake, &mut wakers);
         assert_eq!(wakers.len(), 2);
         assert!(queue.is_empty());
         assert!(b.take_woken() && c.take_woken());
@@ -372,7 +363,7 @@ mod test {
         let mut queue = WaitQueue::<u32>::new();
         assert!(queue.wake_first().is_none());
         let mut wakers = Wakers::new();
-        queue.wake_all(&mut wakers);
+        queue.dismiss_all(&mut wakers);
         queue.wake_while(|_| Pick::Wake, &mut wakers);
         assert!(wakers.is_empty());
     }
@@ -492,7 +483,7 @@ mod test {
         drop(queue.park(a.as_ref(), &waker));
         assert_eq!(tags(&queue), [2, 1]);
         let mut wakers = Wakers::new();
-        queue.wake_all(&mut wakers);
+        queue.dismiss_all(&mut wakers);
     }
 
     #[test]
@@ -533,7 +524,7 @@ mod test {
             waker.wake();
         }
         assert_eq!(woken(&c), 2);
-        queue.wake_all(&mut wakers);
+        queue.dismiss_all(&mut wakers);
     }
 
     #[test]

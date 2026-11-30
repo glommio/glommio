@@ -562,7 +562,7 @@ impl<T> Stream for ChannelStream<'_, T> {
             }
             PollResult::Ready(result) => {
                 remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
-                drop(this.node.take_waker());
+                let _stale = this.node.take_waker();
 
                 Poll::Ready(result.map(|(ret, mw)| {
                     if let Some(waker) = mw {

@@ -632,7 +632,7 @@ impl<T> RwLock<T> {
         state.closed = true;
 
         let mut wakers = Wakers::new();
-        state.waiters_queue.wake_all(&mut wakers);
+        state.waiters_queue.dismiss_all(&mut wakers);
         drop(state);
         wake_all(wakers);
         Ok(())

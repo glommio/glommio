@@ -1077,6 +1077,47 @@ mod test {
         ));
     }
 
+    /// Guards against a panicking reader waker aborting the process when a
+    /// write guard drops during stack unwinding.
+    #[test]
+    fn a_panicking_waker_during_unwinding_wakes_waiters_without_aborting() {
+        let rw = RwLock::new(11u32);
+        let held = rw.try_write().unwrap();
+        let mut first = Box::pin(rw.read());
+        let mut second = Box::pin(rw.read());
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = held;
+            panic!("outer panic");
+        }))
+        .expect_err("the outer panic was swallowed");
+        assert_eq!(
+            err.downcast_ref::<&'static str>().copied(),
+            Some("outer panic")
+        );
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the second reader was never woken during unwinding"
+        );
+        let Poll::Ready(Ok(guard)) = second.as_mut().poll(&mut Context::from_waker(&waker)) else {
+            panic!("the second reader could not acquire the lock");
+        };
+        assert_eq!(*guard, 11);
+        drop(guard);
+        drop(first);
+        rw.close().unwrap();
+    }
+
     thread_local! {
         static WATCHED: RefCell<Option<Rc<RwLock<()>>>> = const { RefCell::new(None) };
     }

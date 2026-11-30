@@ -24,22 +24,49 @@ use std::{
 /// The wakers of the waiters one operation woke.
 pub(crate) type Wakers = SmallVec<[Waker; 4]>;
 
-/// Wakes every waker in `wakers`, in order, once the caller no longer
+/// Wakes every waker produced by `next`, in order, once the caller no longer
 /// borrows the state its queue lives in.
 ///
-/// A waker that panics does not stop the rest: the remaining wakers are
-/// still woken before the first panic is resumed, so no waiter already
-/// taken out of the queue is stranded.
-pub(crate) fn wake_all(wakers: Wakers) {
+/// A waker that panics does not stop the rest: the remaining wakers are still
+/// woken before the first panic is resumed, so no waiter already taken out of
+/// the queue is stranded. Any secondary panic payload is dropped inside
+/// `catch_unwind` so a panicking payload destructor cannot abort dispatch or
+/// replace the first panic. While already unwinding, the remaining wakers are
+/// still woken and any waker panic is suppressed rather than triggering a
+/// double-panic abort.
+pub(crate) fn wake_each(mut next: impl FnMut() -> Option<Waker>) {
+    let unwinding = std::thread::panicking();
     let mut panicked = None;
-    for waker in wakers {
+    while let Some(waker) = next() {
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
-            panicked.get_or_insert(payload);
+            if !unwinding && panicked.is_none() {
+                panicked = Some(payload);
+            } else {
+                let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
+            }
         }
     }
     if let Some(payload) = panicked {
         panic::resume_unwind(payload);
     }
+}
+
+/// Wakes every waker in `wakers`, in order, once the caller no longer
+/// borrows the state its queue lives in.
+///
+/// See [`wake_each`] for how panicking wakers and unwinding are handled.
+#[inline]
+pub(crate) fn wake_all(wakers: Wakers) {
+    if wakers.is_empty() {
+        return;
+    }
+    wake_all_non_empty(wakers);
+}
+
+#[inline(never)]
+fn wake_all_non_empty(wakers: Wakers) {
+    let mut iter = wakers.into_iter();
+    wake_each(|| iter.next());
 }
 
 /// What to do with the waiter at hand, see [`WaitQueue::wake_while`].
@@ -587,5 +614,67 @@ mod test {
         assert_eq!(msg, "first panic");
         assert_eq!(woken(&first), 1);
         assert_eq!(woken(&second), 1);
+    }
+
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic!("secondary payload drop panic");
+        }
+    }
+
+    struct PanicsWithBomb;
+
+    impl Wake for PanicsWithBomb {
+        fn wake(self: Arc<Self>) {
+            panic::panic_any(PanickingPayload);
+        }
+    }
+
+    /// Guards against a secondary panic whose payload panics on `Drop`
+    /// escaping dispatch, replacing the first panic, or skipping remaining
+    /// wakers.
+    #[test]
+    fn wake_all_continues_when_a_secondary_panic_payload_panics_on_drop() {
+        let (after, after_waker) = counter();
+        let mut wakers = Wakers::new();
+        wakers.push(Waker::from(Arc::new(Panics("first panic"))));
+        wakers.push(Waker::from(Arc::new(PanicsWithBomb)));
+        wakers.push(after_waker);
+
+        let err = panic::catch_unwind(AssertUnwindSafe(|| wake_all(wakers)))
+            .expect_err("the first waker's panic was swallowed");
+        let msg = err
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert_eq!(msg, "first panic");
+        assert_eq!(woken(&after), 1);
+    }
+
+    /// Guards against `wake_all` resuming a waker panic while already
+    /// unwinding, which would trigger a double-panic abort.
+    #[test]
+    fn wake_all_suppresses_waker_panic_while_unwinding() {
+        let (after, after_waker) = counter();
+        let mut wakers = Wakers::new();
+        wakers.push(Waker::from(Arc::new(Panics("waker panic"))));
+        wakers.push(Waker::from(Arc::new(PanicsWithBomb)));
+        wakers.push(after_waker);
+
+        let err = panic::catch_unwind(AssertUnwindSafe(move || {
+            let _guard = scopeguard::guard(wakers, wake_all);
+            panic!("outer panic");
+        }))
+        .expect_err("the outer panic was swallowed");
+        let msg = err
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert_eq!(msg, "outer panic");
+        assert_eq!(woken(&after), 1);
     }
 }

@@ -127,11 +127,18 @@ enum FileStatus {
 #[derive(Debug)]
 /// Provides linear write access to a [`BufferedFile`].
 ///
-/// The [`StreamWriter`] implements [`AsyncWrite`]
+/// The [`StreamWriter`] implements [`AsyncWrite`] and [`AsyncSeek`].
+///
+/// If a flush or close fails to write buffered bytes, the unwritten bytes
+/// remain in the internal buffer so the caller can retry once the error
+/// clears; under a persistent write error, `flush` and `close` continue
+/// returning `Err` rather than silently discarding data (dropping the writer
+/// releases the file and discards any remaining buffered bytes).
 ///
 /// [`BufferedFile`]: struct.BufferedFile.html
 /// [`StreamWriter`]: struct.StreamWriter.html
 /// [`AsyncWrite`]: https://docs.rs/futures/0.3.6/futures/io/trait.AsyncWrite.html
+/// [`AsyncSeek`]: https://docs.rs/futures/0.3.6/futures/io/trait.AsyncSeek.html
 pub struct StreamWriter {
     file: Option<BufferedFile>,
     file_pos: u64,
@@ -593,6 +600,10 @@ macro_rules! do_seek {
 }
 
 impl AsyncSeek for StreamReader {
+    /// Seeks to `pos`. Any intervening read or non-`End` seek clears a
+    /// pending `SeekFrom::End` `statx` operation; however, a back-to-back
+    /// `SeekFrom::End` immediately after a cancelled `SeekFrom::End` reuses
+    /// the in-flight `statx` because `AsyncSeek` carries no per-call state.
     fn poll_seek(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -609,6 +620,11 @@ impl AsyncSeek for StreamReader {
 }
 
 impl AsyncSeek for StreamWriter {
+    /// Flushes buffered writes and seeks to `pos`. Any intervening write,
+    /// flush, close, or non-`End` seek clears a pending `SeekFrom::End`
+    /// `statx` operation; however, a back-to-back `SeekFrom::End` immediately
+    /// after a cancelled `SeekFrom::End` reuses the in-flight `statx` because
+    /// `AsyncSeek` carries no per-call state.
     fn poll_seek(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1143,7 +1159,9 @@ mod test {
                 let mut seek = writer.seek(SeekFrom::End(0));
                 assert!(futures::poll!(&mut seek).is_pending());
             }
-            crate::timer::sleep(Duration::from_millis(20)).await;
+            while writer.seek_source.as_ref().unwrap().result().is_none() {
+                crate::timer::sleep(Duration::from_millis(1)).await;
+            }
 
             writer.write_all(&[2u8; 50]).await.unwrap();
             writer.flush().await.unwrap();
@@ -1175,7 +1193,9 @@ mod test {
                 let mut seek = reader.seek(SeekFrom::End(0));
                 assert!(futures::poll!(&mut seek).is_pending());
             }
-            crate::timer::sleep(Duration::from_millis(20)).await;
+            while reader.seek_source.as_ref().unwrap().result().is_none() {
+                crate::timer::sleep(Duration::from_millis(1)).await;
+            }
 
             std::fs::write(&path, [2u8; 60]).unwrap();
             let mut b = [0u8; 1];

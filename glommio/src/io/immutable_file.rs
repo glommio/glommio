@@ -633,11 +633,11 @@ mod test {
         sink.write_all(&[0, 1, 2, 3, 4, 5]).await.unwrap();
         let sealed = sink.seal().await.unwrap();
 
-        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let _ = crate::executor().io_stats();
         let mut reader = sealed.stream_reader().build();
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).await.unwrap();
-        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
+        let reads = crate::executor().io_stats().all_rings().file_reads().0;
         assert_eq!(buf, &[0, 1, 2, 3, 4, 5]);
         assert_eq!(reads, 1);
         reader.close().await.unwrap();
@@ -647,11 +647,11 @@ mod test {
             .build_existing()
             .await
             .unwrap();
-        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let _ = crate::executor().io_stats();
         let mut reader = existing.stream_reader().build();
         buf.clear();
         reader.read_to_end(&mut buf).await.unwrap();
-        let reads = crate::executor().io_stats().all_rings().file_reads().0 - before;
+        let reads = crate::executor().io_stats().all_rings().file_reads().0;
         assert_eq!(buf, &[0, 1, 2, 3, 4, 5]);
         assert_eq!(reads, 1);
         reader.close().await.unwrap();
@@ -666,14 +666,11 @@ mod test {
             .unwrap();
         let sealed = sink.seal().await.unwrap();
 
-        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let _ = crate::executor().io_stats();
         let mut reader = sealed.stream_reader().build();
         let mut buf = Vec::new();
         assert_eq!(reader.read_to_end(&mut buf).await.unwrap(), 0);
-        assert_eq!(
-            crate::executor().io_stats().all_rings().file_reads().0 - before,
-            0
-        );
+        assert_eq!(crate::executor().io_stats().all_rings().file_reads().0, 0);
         reader.close().await.unwrap();
         sealed.close().await.unwrap();
 
@@ -681,13 +678,10 @@ mod test {
             .build_existing()
             .await
             .unwrap();
-        let before = crate::executor().io_stats().all_rings().file_reads().0;
+        let _ = crate::executor().io_stats();
         let mut reader = existing.stream_reader().build();
         assert_eq!(reader.read_to_end(&mut buf).await.unwrap(), 0);
-        assert_eq!(
-            crate::executor().io_stats().all_rings().file_reads().0 - before,
-            0
-        );
+        assert_eq!(crate::executor().io_stats().all_rings().file_reads().0, 0);
         reader.close().await.unwrap();
         existing.close().await.unwrap();
     });

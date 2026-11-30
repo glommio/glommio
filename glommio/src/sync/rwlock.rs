@@ -32,23 +32,18 @@
 //! ```
 use core::fmt::Debug;
 use std::{
-    cell::{Cell, Ref, RefCell, RefMut},
+    cell::{Ref, RefCell, RefMut},
     future::Future,
     ops::{Deref, DerefMut},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 
-use intrusive_collections::{
-    container_of, linked_list::LinkOps, offset_of, Adapter, LinkedList, LinkedListLink, PointerOps,
+use crate::{
+    sync::wait_queue::{Pick, WaitNode, WaitQueue, Wakers},
+    GlommioError, ResourceType,
 };
-
-use crate::{GlommioError, ResourceType};
 use pin_project::{pin_project, pinned_drop};
-use smallvec::SmallVec;
-use std::{marker::PhantomPinned, ptr::NonNull};
-
-type Wakers = SmallVec<[Waker; 4]>;
 
 fn wake_all(wakers: Wakers) {
     for waker in wakers {
@@ -66,7 +61,7 @@ pub type TryLockResult<T> = Result<T, GlommioError<()>>;
 #[derive(Debug)]
 struct Waiter<'a, T> {
     #[pin]
-    node: WaiterNode,
+    node: WaitNode<WaiterKind>,
     rw: &'a RwLock<T>,
 }
 
@@ -74,88 +69,6 @@ struct Waiter<'a, T> {
 enum WaiterKind {
     Reader,
     Writer,
-}
-
-#[derive(Debug)]
-struct WaiterNode {
-    kind: WaiterKind,
-    link: LinkedListLink,
-    waker: RefCell<Option<Waker>>,
-    /// Woken by a release and unlinked, but not yet polled.
-    woken: Cell<bool>,
-
-    // waiter node can not be `Unpin` so its pointer could be used inside intrusive
-    // collection, it also can not outlive the container which is guaranteed by the
-    // Waiter lifetime bound to the RwLock which is container of all Waiters.
-    _p: PhantomPinned,
-}
-
-struct WaiterPointerOps;
-
-unsafe impl PointerOps for WaiterPointerOps {
-    type Value = WaiterNode;
-    type Pointer = NonNull<WaiterNode>;
-
-    unsafe fn from_raw(&self, value: *const Self::Value) -> Self::Pointer {
-        NonNull::new(value as *mut Self::Value).expect("Pointer to the value can not be null")
-    }
-
-    fn into_raw(&self, ptr: Self::Pointer) -> *const Self::Value {
-        ptr.as_ptr() as *const Self::Value
-    }
-}
-
-struct WaiterAdapter {
-    pointers_ops: WaiterPointerOps,
-    link_ops: LinkOps,
-}
-
-impl WaiterAdapter {
-    fn new() -> Self {
-        WaiterAdapter {
-            pointers_ops: WaiterPointerOps,
-            link_ops: LinkOps,
-        }
-    }
-}
-
-/// Adapter which converts pointer to link to the pointer to the object which is
-/// hold in collection and vice versa
-unsafe impl Adapter for WaiterAdapter {
-    type LinkOps = LinkOps;
-    type PointerOps = WaiterPointerOps;
-
-    unsafe fn get_value(
-        &self,
-        link: <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr,
-    ) -> *const <Self::PointerOps as PointerOps>::Value {
-        container_of!(link.as_ptr(), WaiterNode, link)
-    }
-
-    unsafe fn get_link(
-        &self,
-        value: *const <Self::PointerOps as PointerOps>::Value,
-    ) -> <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr {
-        if value.is_null() {
-            panic!("Passed in pointer to the value can not be null");
-        }
-
-        let ptr = (value as *const u8).add(offset_of!(WaiterNode, link));
-        //null check is performed above
-        core::ptr::NonNull::new_unchecked(ptr as *mut _)
-    }
-
-    fn link_ops(&self) -> &Self::LinkOps {
-        &self.link_ops
-    }
-
-    fn link_ops_mut(&mut self) -> &mut Self::LinkOps {
-        &mut self.link_ops
-    }
-
-    fn pointer_ops(&self) -> &Self::PointerOps {
-        &self.pointers_ops
-    }
 }
 
 /// A reader-writer lock
@@ -225,7 +138,7 @@ struct State {
     // Number of queued requests to get write access
     queued_writers: u32,
 
-    waiters_queue: LinkedList<WaiterAdapter>,
+    waiters_queue: WaitQueue<WaiterKind>,
     /// Set only by `close`, which refuses while any guard is live, so no
     /// guard ever sees it set.
     closed: bool,
@@ -235,51 +148,23 @@ impl<'a, T> Waiter<'a, T> {
     fn new(kind: WaiterKind, rw: &'a RwLock<T>) -> Self {
         Waiter {
             rw,
-            node: WaiterNode {
-                kind,
-                link: LinkedListLink::new(),
-                waker: RefCell::new(None),
-                woken: Cell::new(false),
-                _p: PhantomPinned,
-            },
+            node: WaitNode::new(kind),
         }
     }
 
-    fn remove_from_waiting_queue(node: Pin<&mut WaiterNode>, rw: &mut State) {
-        if node.link.is_linked() {
-            if node.kind == WaiterKind::Writer {
-                rw.queued_writers -= 1;
-            }
-            let mut cursor = unsafe {
-                rw.waiters_queue
-                    .cursor_mut_from_ptr(node.get_unchecked_mut())
-            };
-
-            if cursor.remove().is_none() {
-                panic!("Waiter has to be linked into the list of waiting futures");
-            }
+    /// Takes a waiter that is still waiting out of the queue. A waiter only
+    /// ever parks in its own lock's queue, which is what this relies on.
+    fn remove_from_waiting_queue(node: Pin<&WaitNode<WaiterKind>>, rw: &mut State) {
+        if unsafe { rw.waiters_queue.cancel(node) } && *node.tag() == WaiterKind::Writer {
+            rw.queued_writers -= 1;
         }
     }
 
-    fn register_in_waiting_queue(
-        node: Pin<&mut WaiterNode>,
-        rw: &mut State,
-        waker: Waker,
-        kind: WaiterKind,
-    ) {
-        *node.waker.borrow_mut() = Some(waker);
-
-        if node.link.is_linked() {
-            return;
-        }
-
-        if kind == WaiterKind::Writer {
+    fn register_in_waiting_queue(node: Pin<&WaitNode<WaiterKind>>, rw: &mut State, waker: &Waker) {
+        if !node.is_parked() && *node.tag() == WaiterKind::Writer {
             rw.queued_writers += 1;
         }
-
-        // It is safe to skip null check here because we use object reference
-        rw.waiters_queue
-            .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
+        rw.waiters_queue.park(node, waker);
     }
 }
 
@@ -289,39 +174,19 @@ impl<T> Future for Waiter<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let mut rw = this.rw.state.borrow_mut();
-        let pinned_node = this.node;
+        let pinned_node = this.node.as_ref();
 
-        let was_woken = pinned_node.woken.replace(false);
-        let polled = match pinned_node.kind {
-            WaiterKind::Writer => {
-                if rw.try_write()? {
-                    Self::remove_from_waiting_queue(pinned_node, &mut rw);
-                    Poll::Ready(Ok(()))
-                } else {
-                    Self::register_in_waiting_queue(
-                        pinned_node,
-                        &mut rw,
-                        cx.waker().clone(),
-                        WaiterKind::Writer,
-                    );
-                    Poll::Pending
-                }
-            }
-
-            WaiterKind::Reader => {
-                if rw.try_read()? {
-                    Self::remove_from_waiting_queue(pinned_node, &mut rw);
-                    Poll::Ready(Ok(()))
-                } else {
-                    Self::register_in_waiting_queue(
-                        pinned_node,
-                        &mut rw,
-                        cx.waker().clone(),
-                        WaiterKind::Reader,
-                    );
-                    Poll::Pending
-                }
-            }
+        let was_woken = pinned_node.take_woken();
+        let granted = match pinned_node.tag() {
+            WaiterKind::Writer => rw.try_write()?,
+            WaiterKind::Reader => rw.try_read()?,
+        };
+        let polled = if granted {
+            Self::remove_from_waiting_queue(pinned_node, &mut rw);
+            Poll::Ready(Ok(()))
+        } else {
+            Self::register_in_waiting_queue(pinned_node, &mut rw, cx.waker());
+            Poll::Pending
         };
         if was_woken && polled.is_pending() {
             let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
@@ -336,15 +201,18 @@ impl<T> Future for Waiter<'_, T> {
 impl<T> PinnedDrop for Waiter<'_, T> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
-        if this.node.woken.get() {
+        if this.node.is_woken() {
             let mut state = this.rw.state.borrow_mut();
             if !state.closed {
                 let wakers = RwLock::<T>::wake_up_fibers(&mut state);
                 drop(state);
                 wake_all(wakers);
             }
-        } else if this.node.link.is_linked() {
-            Waiter::<T>::remove_from_waiting_queue(this.node, &mut this.rw.state.borrow_mut())
+        } else if this.node.is_parked() {
+            Waiter::<T>::remove_from_waiting_queue(
+                this.node.as_ref(),
+                &mut this.rw.state.borrow_mut(),
+            )
         }
     }
 }
@@ -357,7 +225,7 @@ impl State {
             queued_writers: 0,
             closed: false,
 
-            waiters_queue: LinkedList::new(WaiterAdapter::new()),
+            waiters_queue: WaitQueue::new(),
         }
     }
 
@@ -824,6 +692,9 @@ impl<T> RwLock<T> {
     /// waiter linked nor find the lock borrowed.
     fn wake_up_fibers(rw: &mut State) -> Wakers {
         let mut wakers = Wakers::new();
+        if rw.waiters_queue.is_empty() {
+            return wakers;
+        }
         // Created with assumption in mind that waker will trigger delayed execution of
         // fibers such behaviour supports users intuition about tasks.
 
@@ -858,58 +729,35 @@ impl<T> RwLock<T> {
     }
 
     fn wake_up_all_readers_till_first_writer(rw: &mut State, wakers: &mut Wakers) {
-        let mut cursor = rw.waiters_queue.front_mut();
-        while !cursor.is_null() {
-            {
-                let node = unsafe { Pin::new_unchecked(cursor.get().unwrap()) };
-                if node.kind == WaiterKind::Writer {
-                    break;
-                }
-
-                let waker = node.waker.borrow_mut().take();
-                node.woken.set(true);
-                wakers.push(waker.expect("Future was linked in waiting list without an a waker"));
-            }
-
-            cursor.remove();
-        }
+        rw.waiters_queue.wake_while(
+            |kind| match kind {
+                WaiterKind::Reader => Pick::Wake,
+                WaiterKind::Writer => Pick::Stop,
+            },
+            wakers,
+        );
     }
 
     fn wake_up_readers_and_first_writer(rw: &mut State, wakers: &mut Wakers) {
-        let mut cursor = rw.waiters_queue.front_mut();
-        // We need to remove writer from the list too,
-        // so we use flag instead of execution of break
-        let mut only_readers = true;
-
-        while !cursor.is_null() && only_readers {
-            {
-                let node = unsafe { Pin::new_unchecked(cursor.get().unwrap()) };
-
-                let waker = node.waker.borrow_mut().take();
-                node.woken.set(true);
-                wakers.push(waker.expect("Future was linked in waiting list without an a waker"));
-
-                if node.kind == WaiterKind::Writer {
-                    rw.queued_writers -= 1;
-                    only_readers = false;
+        let mut writer_woken = false;
+        rw.waiters_queue.wake_while(
+            |kind| {
+                if writer_woken {
+                    return Pick::Stop;
                 }
-            }
-
-            cursor.remove();
+                writer_woken = *kind == WaiterKind::Writer;
+                Pick::Wake
+            },
+            wakers,
+        );
+        if writer_woken {
+            rw.queued_writers -= 1;
         }
     }
 
     fn wake_up_all_fibers(rw: &mut State, wakers: &mut Wakers) {
-        let mut cursor = rw.waiters_queue.front_mut();
-        while !cursor.is_null() {
-            let node = unsafe { cursor.remove().unwrap().as_ref() };
-            if node.kind == WaiterKind::Writer {
-                rw.queued_writers -= 1;
-            }
-            let waker = node.waker.borrow_mut().take();
-            node.woken.set(true);
-            wakers.push(waker.expect("Future was linked in waiting list without an a waker"));
-        }
+        rw.waiters_queue.wake_all(wakers);
+        rw.queued_writers = 0;
     }
 }
 
@@ -1165,8 +1013,8 @@ mod test {
         let state = rw.state.borrow();
         let linked = state
             .waiters_queue
-            .iter()
-            .filter(|node| node.kind == WaiterKind::Writer)
+            .tags()
+            .filter(|kind| **kind == WaiterKind::Writer)
             .count();
         (state.queued_writers, linked as u32)
     }
@@ -1569,10 +1417,7 @@ mod test {
                     Timer::new(Duration::from_micros(100)).await;
                 }
 
-                let mut waiters_count = 0;
-                for _ in &c_lock.state.borrow().waiters_queue {
-                    waiters_count += 1;
-                }
+                let waiters_count = c_lock.state.borrow().waiters_queue.tags().count();
 
                 assert_eq!(waiters_count, 1);
             })

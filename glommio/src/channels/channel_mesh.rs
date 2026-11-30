@@ -336,6 +336,7 @@ impl<T: 'static + Send, A: MeshAdapter> MeshBuilder<T, A> {
         self.nr_peers
     }
 
+    #[allow(no_comments_allowed)]
     async fn register(&self, role: Role) -> Result<(usize, usize), ()> {
         let (is_last, exec_id) = {
             let mut state = self.state.lock().unwrap();
@@ -422,7 +423,8 @@ impl<T: 'static + Send, A: MeshAdapter> MeshBuilder<T, A> {
         }
 
         let state = self.state.lock().unwrap();
-        // At this point st.ready == true and st.peers is stable.
+        // At this point `ready` is true and `peers` is stable: the peers list
+        // is frozen once `ready` flips.
 
         let peer_id = state
             .peers
@@ -476,7 +478,6 @@ impl<T: 'static + Send, A: MeshAdapter> MeshBuilder<T, A> {
     async fn join_with(self, role: Role) -> Result<(Senders<T>, Receivers<T>), ()> {
         let (peer_id, role_id) = self.register(role).await?;
 
-        // Extract Senders and Receivers for this peer
         let (mut senders, mut receivers) = {
             let mut st = self.state.lock().unwrap();
 

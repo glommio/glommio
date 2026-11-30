@@ -17,7 +17,8 @@ use crate::{
 };
 
 /// The error for an index that names no channel: the peer's own slot in a
-/// full mesh, or an index past the last peer.
+/// full mesh, a slot the deprecated `Receivers::streams` emptied, or an index
+/// past the last peer.
 fn no_channel<T>(idx: usize, peers: usize, own_slot: &str) -> GlommioError<T> {
     let msg = if idx < peers {
         own_slot.into()
@@ -41,7 +42,9 @@ impl<T: Send> Senders<T> {
         self.peer_id
     }
 
-    /// Index of the local executor in the list of producers
+    /// Index of the local executor in the list of producers. It is `None`
+    /// only for the empty senders a consumer gets from the deprecated
+    /// [`MeshBuilder::join`] of a partial mesh.
     pub fn producer_id(&self) -> Option<usize> {
         self.producer_id
     }
@@ -119,7 +122,9 @@ impl<T: Send> Receivers<T> {
         self.peer_id
     }
 
-    /// Index of the local executor in the list of consumers.
+    /// Index of the local executor in the list of consumers. It is `None`
+    /// only for the empty receivers a producer gets from the deprecated
+    /// [`MeshBuilder::join`] of a partial mesh.
     pub fn consumer_id(&self) -> Option<usize> {
         self.consumer_id
     }
@@ -182,6 +187,7 @@ impl<T: Send> Receivers<T> {
     }
 }
 
+#[allow(deprecated)]
 struct Peer {
     executor_id: usize,
     role: Role,
@@ -191,6 +197,7 @@ struct Peer {
     waker: Option<Waker>,
 }
 
+#[allow(deprecated)]
 impl Peer {
     fn new(role: Role) -> Self {
         Self {
@@ -202,6 +209,9 @@ impl Peer {
 }
 
 /// The role an executor plays in the mesh
+#[deprecated(
+    note = "a role is given by the call that joins: `join_producer` or `join_consumer` on a partial mesh, `join` on a full one"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// The executor produces message
@@ -212,6 +222,7 @@ pub enum Role {
     Both,
 }
 
+#[allow(deprecated)]
 impl Role {
     fn is_producer(&self) -> bool {
         Self::Consumer.ne(self)
@@ -249,6 +260,11 @@ impl<T: Send> JoinState<T> {
 }
 
 /// An adapter for MeshBuilder
+///
+/// It tells a full mesh from a partial one and is implemented by [`Full`]
+/// and [`Partial`]. It is not meant to be implemented elsewhere: a mesh can
+/// only be built through [`MeshBuilder::full`] and [`MeshBuilder::partial`].
+#[allow(deprecated)]
 pub trait MeshAdapter: Clone {
     /// Determine whether a channel should be created between a pair of peers
     /// considering their roles.
@@ -263,6 +279,7 @@ pub trait MeshAdapter: Clone {
 #[derive(Clone, Debug)]
 pub struct Full;
 
+#[allow(deprecated)]
 impl MeshAdapter for Full {
     fn connect(&self, _: &Role, _: &Role) -> bool {
         true
@@ -280,6 +297,7 @@ pub type FullMesh<T> = MeshBuilder<T, Full>;
 #[derive(Clone, Debug)]
 pub struct Partial;
 
+#[allow(deprecated)]
 impl MeshAdapter for Partial {
     fn connect(&self, from: &Role, to: &Role) -> bool {
         matches!((from, to), (Role::Producer, Role::Consumer))
@@ -321,6 +339,7 @@ impl<T: Send, A: MeshAdapter> Debug for MeshBuilder<T, A> {
     }
 }
 
+#[allow(deprecated)]
 impl<T: 'static + Send> MeshBuilder<T, Full> {
     /// Create a full mesh builder.
     pub fn full(nr_peers: usize, channel_size: usize) -> Self {
@@ -333,6 +352,7 @@ impl<T: 'static + Send> MeshBuilder<T, Full> {
     }
 }
 
+#[allow(deprecated)]
 impl<T: 'static + Send> MeshBuilder<T, Partial> {
     /// Create a partial mesh builder.
     pub fn partial(nr_peers: usize, channel_size: usize) -> Self {
@@ -349,7 +369,10 @@ impl<T: 'static + Send> MeshBuilder<T, Partial> {
     /// A partial mesh connects producers to consumers and has no place for
     /// a peer that is both. Joining as [`Role::Both`] is an [`InvalidInput`]
     /// error and takes no seat in the mesh; a [`FullMesh`] connects every
-    /// peer to every other.
+    /// peer to every other. The seat stays free, so the peers that did join
+    /// keep waiting until some peer joins in its place.
+    ///
+    /// The errors of [`join_producer`](Self::join_producer) apply as well.
     ///
     /// [`InvalidInput`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.InvalidInput
     #[deprecated(
@@ -366,6 +389,11 @@ impl<T: 'static + Send> MeshBuilder<T, Partial> {
     }
 
     /// Join a partial mesh as a producer, with a sender to every consumer.
+    ///
+    /// # Errors
+    ///
+    /// Joining a mesh that already has all its peers is an error, and so is
+    /// joining one mesh twice from the same executor.
     pub async fn join_producer(self) -> Result<Senders<T>, ()> {
         let (senders, _) = self.join_with(Role::Producer).await?;
         Ok(senders)
@@ -373,12 +401,18 @@ impl<T: 'static + Send> MeshBuilder<T, Partial> {
 
     /// Join a partial mesh as a consumer, with a receiver from every
     /// producer.
+    ///
+    /// # Errors
+    ///
+    /// Joining a mesh that already has all its peers is an error, and so is
+    /// joining one mesh twice from the same executor.
     pub async fn join_consumer(self) -> Result<Receivers<T>, ()> {
         let (_, receivers) = self.join_with(Role::Consumer).await?;
         Ok(receivers)
     }
 }
 
+#[allow(deprecated)]
 impl<T: 'static + Send, A: MeshAdapter> MeshBuilder<T, A> {
     fn new(nr_peers: usize, channel_size: usize, adapter: A) -> Self {
         MeshBuilder {

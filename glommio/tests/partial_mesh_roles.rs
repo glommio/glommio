@@ -1,5 +1,8 @@
 //! A partial mesh can be joined by role from outside the crate, and the
-//! receivers it gives can be turned into streams.
+//! receivers it gives can be turned into streams. None of it needs an item
+//! that is deprecated.
+
+#![deny(deprecated)]
 
 use glommio::{
     channels::channel_mesh::{MeshBuilder, PartialMesh, Receivers, Senders},

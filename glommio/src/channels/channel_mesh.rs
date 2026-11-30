@@ -44,7 +44,7 @@ impl<T: Send> Senders<T> {
 
     /// Index of the local executor in the list of producers. It is `None`
     /// only for the empty senders a consumer gets from the deprecated
-    /// [`MeshBuilder::join`] of a partial mesh.
+    /// `join` of a [`PartialMesh`].
     pub fn producer_id(&self) -> Option<usize> {
         self.producer_id
     }
@@ -124,7 +124,7 @@ impl<T: Send> Receivers<T> {
 
     /// Index of the local executor in the list of consumers. It is `None`
     /// only for the empty receivers a producer gets from the deprecated
-    /// [`MeshBuilder::join`] of a partial mesh.
+    /// `join` of a [`PartialMesh`].
     pub fn consumer_id(&self) -> Option<usize> {
         self.consumer_id
     }

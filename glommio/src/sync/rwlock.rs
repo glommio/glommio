@@ -40,16 +40,10 @@ use std::{
 };
 
 use crate::{
-    sync::wait_queue::{Pick, WaitNode, WaitQueue, Wakers},
+    sync::wait_queue::{wake_all, Pick, WaitNode, WaitQueue, Wakers},
     GlommioError, ResourceType,
 };
 use pin_project::{pin_project, pinned_drop};
-
-fn wake_all(wakers: Wakers) {
-    for waker in wakers {
-        waker.wake();
-    }
-}
 
 /// A type alias for the result of a lock method which can be suspended.
 pub type LockResult<T> = Result<T, GlommioError<()>>;
@@ -1000,6 +994,76 @@ mod test {
             rw.state.borrow().waiters_queue.is_empty(),
             "a dropped waiter is still linked"
         );
+    }
+
+    /// Guards against a panicking reader waker stranding the remaining readers
+    /// already unlinked from the queue when a write guard is dropped.
+    #[test]
+    fn a_panicking_waker_still_wakes_the_remaining_readers() {
+        let rw = RwLock::new(7);
+        let held = rw.try_write().unwrap();
+        let mut first = Box::pin(rw.read());
+        let mut second = Box::pin(rw.read());
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(held)));
+        assert!(released.is_err());
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the second reader was stranded after the first waker panicked"
+        );
+        let Poll::Ready(Ok(guard)) = second.as_mut().poll(&mut Context::from_waker(&waker)) else {
+            panic!("the second reader could not acquire the lock");
+        };
+        assert_eq!(*guard, 7);
+        drop(guard);
+        drop(first);
+    }
+
+    /// Guards against `close` stranding remaining waiters when an earlier
+    /// waiter's waker panics.
+    #[test]
+    fn close_still_wakes_remaining_waiters_when_one_panics() {
+        let rw = RwLock::new(());
+        let guard = rw.try_write().unwrap();
+        let mut first = Box::pin(rw.write());
+        let mut second = Box::pin(rw.write());
+        let mut third = Box::pin(rw.write());
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(third
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        drop(guard);
+        let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rw.close()));
+        assert!(closed.is_err());
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the third waiter was never woken by close"
+        );
+        assert!(matches!(
+            third.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(GlommioError::Closed(ResourceType::RwLock)))
+        ));
     }
 
     thread_local! {

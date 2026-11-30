@@ -16,12 +16,31 @@ use std::{
     cell::Cell,
     fmt,
     marker::{PhantomData, PhantomPinned},
+    panic::{self, AssertUnwindSafe},
     pin::Pin,
     task::Waker,
 };
 
 /// The wakers of the waiters one operation woke.
 pub(crate) type Wakers = SmallVec<[Waker; 4]>;
+
+/// Wakes every waker in `wakers`, in order, once the caller no longer
+/// borrows the state its queue lives in.
+///
+/// A waker that panics does not stop the rest: the remaining wakers are
+/// still woken before the first panic is resumed, so no waiter already
+/// taken out of the queue is stranded.
+pub(crate) fn wake_all(wakers: Wakers) {
+    let mut panicked = None;
+    for waker in wakers {
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+            panicked.get_or_insert(payload);
+        }
+    }
+    if let Some(payload) = panicked {
+        panic::resume_unwind(payload);
+    }
+}
 
 /// What to do with the waiter at hand, see [`WaitQueue::wake_while`].
 pub(crate) enum Pick {
@@ -538,5 +557,35 @@ mod test {
             drop(queue.park(b.as_ref(), &waker));
         }
         assert!(!a.is_parked() && !b.is_parked());
+    }
+
+    struct Panics(&'static str);
+
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("{}", self.0);
+        }
+    }
+
+    #[test]
+    fn wake_all_wakes_remaining_waiters_when_one_panics() {
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        let mut wakers = Wakers::new();
+        wakers.push(Waker::from(Arc::new(Panics("first panic"))));
+        wakers.push(first_waker);
+        wakers.push(Waker::from(Arc::new(Panics("second panic"))));
+        wakers.push(second_waker);
+
+        let err = panic::catch_unwind(AssertUnwindSafe(|| wake_all(wakers)))
+            .expect_err("the first waker's panic was swallowed");
+        let msg = err
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert_eq!(msg, "first panic");
+        assert_eq!(woken(&first), 1);
+        assert_eq!(woken(&second), 1);
     }
 }

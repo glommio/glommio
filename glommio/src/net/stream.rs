@@ -348,8 +348,11 @@ impl Timeout {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
         }
-        self.timeout.set(dur);
-        self.cancel_timer();
+        if self.timeout.replace(dur) != dur {
+            if let Some(waker) = self.cancel_timer() {
+                waker.wake();
+            }
+        }
         Ok(())
     }
 
@@ -370,13 +373,14 @@ impl Timeout {
     }
 
     /// Cancels any armed timer, upgrading the reactor handle only when one
-    /// is actually registered.
-    fn cancel_timer(&self) {
+    /// is actually registered. Returns the removed timer's waker, if any.
+    fn cancel_timer(&self) -> Option<Waker> {
         if let Some(handle) = self.handle.take() {
             if let Some(reactor) = self.reactor.upgrade() {
-                reactor.remove_timer(handle);
+                return reactor.remove_timer(handle);
             }
         }
+        None
     }
 
     /// Cancels any armed timer on a reactor reference the caller already

@@ -512,6 +512,19 @@ impl Source {
         Poll::Ready(result.map(|fd| fd as RawFd))
     }
 
+    /// Like [`poll_collect_fd`](Self::poll_collect_fd), for a source shared
+    /// across multiple callers through `&self`. Each distinct task waker is
+    /// registered once without displacing earlier tasks' wakers.
+    pub(crate) fn poll_collect_fd_unique(&self, cx: &mut Context<'_>) -> Poll<io::Result<RawFd>> {
+        if let Some(result) = self.result() {
+            self.inner.borrow_mut().wakers.result = None;
+            return Poll::Ready(result.map(|fd| fd as RawFd));
+        }
+
+        self.add_waiter_unique(cx.waker());
+        Poll::Pending
+    }
+
     /// Polls for completion of this source, registering at most one active
     /// waker so repeated polls or cancelled pollers do not accumulate stale
     /// wakers on a non-`Clone` source.

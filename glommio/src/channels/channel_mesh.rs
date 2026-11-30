@@ -16,6 +16,17 @@ use crate::{
     GlommioError, Result,
 };
 
+/// The error for an index that names no channel: the peer's own slot in a
+/// full mesh, or an index past the last peer.
+fn no_channel<T>(idx: usize, peers: usize, own_slot: &str) -> GlommioError<T> {
+    let msg = if idx < peers {
+        own_slot.into()
+    } else {
+        format!("Shard {idx} is invalid in the channel mesh")
+    };
+    GlommioError::IoError(Error::new(ErrorKind::InvalidInput, msg))
+}
+
 /// Sender side
 #[derive(Debug)]
 pub struct Senders<T: Send> {
@@ -55,17 +66,11 @@ impl<T: Send> Senders<T> {
     pub async fn send_to(&self, idx: usize, msg: T) -> Result<(), T> {
         match self.senders.get(idx) {
             Some(Some(consumer)) => consumer.send(msg).await,
-            _ => {
-                let msg = if idx < self.nr_consumers() {
-                    "Local message should not be sent via channel mesh".into()
-                } else {
-                    format!("Shard {idx} is invalid in the channel mesh")
-                };
-                Err(GlommioError::IoError(Error::new(
-                    ErrorKind::InvalidInput,
-                    msg,
-                )))
-            }
+            _ => Err(no_channel(
+                idx,
+                self.nr_consumers(),
+                "Local message should not be sent via channel mesh",
+            )),
         }
     }
 
@@ -84,10 +89,11 @@ impl<T: Send> Senders<T> {
     pub fn try_send_to(&self, idx: usize, msg: T) -> Result<(), T> {
         match self.senders.get(idx) {
             Some(Some(consumer)) => consumer.try_send(msg),
-            _ => Err(GlommioError::IoError(Error::new(
-                ErrorKind::InvalidInput,
+            _ => Err(no_channel(
+                idx,
+                self.nr_consumers(),
                 "Local message should not be sent via channel mesh",
-            ))),
+            )),
         }
     }
 
@@ -138,17 +144,35 @@ impl<T: Send> Receivers<T> {
     pub async fn recv_from(&self, idx: usize) -> Result<Option<T>, ()> {
         match self.receivers.get(idx) {
             Some(Some(producer)) => Ok(producer.recv().await),
-            _ => Err(GlommioError::IoError(Error::new(
-                ErrorKind::InvalidInput,
+            _ => Err(no_channel(
+                idx,
+                self.nr_producers(),
                 "Local message should not be received from channel mesh",
-            ))),
+            )),
         }
+    }
+
+    /// Consumes the receivers, giving each [`ConnectedReceiver`] with the id
+    /// of its upstream producer.
+    ///
+    /// [`ConnectedReceiver`]: ../shared_channel/struct.ConnectedReceiver.html
+    pub fn into_streams(self) -> Vec<(usize, ConnectedReceiver<T>)> {
+        self.receivers
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, recv)| recv.map(|recv| (idx, recv)))
+            .collect()
     }
 
     /// Returns a vec of [`ConnectedReceiver`]s with the id of their upstream
     /// producers.
     ///
+    /// The receivers are taken out, so nothing can be received through
+    /// `self` afterwards. [`into_streams`](Self::into_streams) says so in
+    /// its signature.
+    ///
     /// [`ConnectedReceiver`]: ../shared_channel/struct.ConnectedReceiver.html
+    #[deprecated(note = "use `into_streams`, which consumes the receivers it empties")]
     pub fn streams(&mut self) -> Vec<(usize, ConnectedReceiver<T>)> {
         self.receivers
             .iter_mut()
@@ -316,8 +340,42 @@ impl<T: 'static + Send> MeshBuilder<T, Partial> {
     }
 
     /// Join a partial mesh
+    ///
+    /// A producer gets no receivers and a consumer no senders, so one half
+    /// of what this returns is always empty.
+    ///
+    /// # Errors
+    ///
+    /// A partial mesh connects producers to consumers and has no place for
+    /// a peer that is both. Joining as [`Role::Both`] is an [`InvalidInput`]
+    /// error and takes no seat in the mesh; a [`FullMesh`] connects every
+    /// peer to every other.
+    ///
+    /// [`InvalidInput`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.InvalidInput
+    #[deprecated(
+        note = "use `join_producer` or `join_consumer`, which return only the half that has channels"
+    )]
     pub async fn join(self, role: Role) -> Result<(Senders<T>, Receivers<T>), ()> {
+        if role == Role::Both {
+            return Err(GlommioError::IoError(Error::new(
+                ErrorKind::InvalidInput,
+                "A partial mesh has no peers that both produce and consume; use a full mesh",
+            )));
+        }
         self.join_with(role).await
+    }
+
+    /// Join a partial mesh as a producer, with a sender to every consumer.
+    pub async fn join_producer(self) -> Result<Senders<T>, ()> {
+        let (senders, _) = self.join_with(Role::Producer).await?;
+        Ok(senders)
+    }
+
+    /// Join a partial mesh as a consumer, with a receiver from every
+    /// producer.
+    pub async fn join_consumer(self) -> Result<Receivers<T>, ()> {
+        let (_, receivers) = self.join_with(Role::Consumer).await?;
+        Ok(receivers)
     }
 }
 
@@ -846,6 +904,156 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_mesh_joined_by_role_connects_producers_to_consumers() {
+        let nr_producers = 2;
+        let nr_consumers = 3;
+        let mesh_builder = MeshBuilder::partial(5, 100);
+
+        let producers = (0..nr_producers).map(|i| {
+            LocalExecutorBuilder::default().spawn(enclose!((mesh_builder) move || async move {
+                let sender = mesh_builder.join_producer().await.unwrap();
+                assert_eq!(nr_consumers, sender.nr_consumers());
+                assert_eq!(Some(i), sender.producer_id());
+
+                for consumer_id in 0..sender.nr_consumers() {
+                    sender.send_to(consumer_id, (i, consumer_id)).await.unwrap();
+                }
+            }))
+        });
+
+        let consumers = (0..nr_consumers).map(|i| {
+            LocalExecutorBuilder::default().spawn(enclose!((mesh_builder) move || async move {
+                let receiver = mesh_builder.join_consumer().await.unwrap();
+                assert_eq!(nr_producers, receiver.nr_producers());
+                assert_eq!(Some(i), receiver.consumer_id());
+
+                for producer_id in 0..receiver.nr_producers() {
+                    assert_eq!(
+                        Some((producer_id, i)),
+                        receiver.recv_from(producer_id).await.unwrap()
+                    );
+                }
+            }))
+        });
+
+        for ex in producers.chain(consumers).collect::<Vec<_>>() {
+            ex.unwrap().join().unwrap();
+        }
+    }
+
+    fn invalid_input<T, U>(result: Result<T, U>) -> String {
+        match result {
+            Err(GlommioError::IoError(err)) if err.kind() == ErrorKind::InvalidInput => {
+                err.to_string()
+            }
+            Err(_) => panic!("not an InvalidInput error"),
+            Ok(_) => panic!("not an error"),
+        }
+    }
+
+    /// Guards against a peer joining a partial mesh as both roles: it used
+    /// to take a seat and come back with no channels at all.
+    #[test]
+    #[allow(deprecated)]
+    fn joining_a_partial_mesh_as_both_is_an_error_and_takes_no_seat() {
+        let mesh = MeshBuilder::<u32, _>::partial(2, 1);
+        let producer = LocalExecutorBuilder::default()
+            .spawn(enclose! { (mesh) move || async move {
+                let refused = invalid_input(mesh.clone().join(Role::Both).await);
+                assert!(refused.contains("full mesh"), "{refused}");
+                let sender = mesh.join_producer().await.unwrap();
+                sender.send_to(0, 7).await.unwrap();
+            }})
+            .unwrap();
+        let consumer = LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let receiver = mesh.join_consumer().await.unwrap();
+                assert_eq!(receiver.recv_from(0).await.unwrap(), Some(7));
+            })
+            .unwrap();
+        producer.join().unwrap();
+        consumer.join().unwrap();
+    }
+
+    #[test]
+    fn the_streams_of_a_partial_mesh_come_with_their_producer_ids() {
+        let mesh = MeshBuilder::<usize, _>::partial(3, 1);
+        let producers = (0..2).map(|_| {
+            LocalExecutorBuilder::default().spawn(enclose! { (mesh) move || async move {
+                let sender = mesh.join_producer().await.unwrap();
+                sender.send_to(0, sender.producer_id().unwrap()).await.unwrap();
+            }})
+        });
+        let consumer =
+            LocalExecutorBuilder::default().spawn(enclose! { (mesh) move || async move {
+                let streams = mesh.join_consumer().await.unwrap().into_streams();
+                assert_eq!(streams.len(), 2);
+                for (producer, stream) in streams {
+                    assert_eq!(stream.recv().await, Some(producer));
+                }
+            }});
+        for ex in producers.chain(Some(consumer)).collect::<Vec<_>>() {
+            ex.unwrap().join().unwrap();
+        }
+    }
+
+    /// A full mesh keeps a slot for the peer itself, which has no channel,
+    /// so its streams skip that id.
+    #[test]
+    fn the_streams_of_a_full_mesh_skip_the_peer_itself() {
+        let mesh = MeshBuilder::<usize, _>::full(3, 1);
+        let executors = (0..3).map(|_| {
+            LocalExecutorBuilder::default().spawn(enclose! { (mesh) move || async move {
+                let (sender, receiver) = mesh.join().await.unwrap();
+                let me = sender.peer_id();
+                for peer in (0..3).filter(|peer| *peer != me) {
+                    sender.send_to(peer, me).await.unwrap();
+                }
+                let refused = invalid_input(sender.try_send_to(me, me));
+                assert!(refused.contains("Local message"), "{refused}");
+                let refused = invalid_input(receiver.recv_from(me).await);
+                assert!(refused.contains("Local message"), "{refused}");
+                let streams = receiver.into_streams();
+                let ids: Vec<usize> = streams.iter().map(|(id, _)| *id).collect();
+                let others: Vec<usize> = (0..3).filter(|peer| *peer != me).collect();
+                assert_eq!(ids, others);
+                for (producer, stream) in streams {
+                    assert_eq!(stream.recv().await, Some(producer));
+                }
+            }})
+        });
+        for ex in executors.collect::<Vec<_>>() {
+            ex.unwrap().join().unwrap();
+        }
+    }
+
+    /// Guards against an index past the last peer being reported as the
+    /// peer's own slot, which a partial mesh does not even have.
+    #[test]
+    fn an_index_past_the_last_peer_is_reported_as_invalid() {
+        let mesh = MeshBuilder::<u32, _>::partial(2, 1);
+        let producer = LocalExecutorBuilder::default()
+            .spawn(enclose! { (mesh) move || async move {
+                let sender = mesh.join_producer().await.unwrap();
+                let refused = invalid_input(sender.try_send_to(1, 0));
+                assert!(refused.contains("Shard 1 is invalid"), "{refused}");
+                let refused = invalid_input(sender.send_to(1, 0).await);
+                assert!(refused.contains("Shard 1 is invalid"), "{refused}");
+            }})
+            .unwrap();
+        let consumer = LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let receiver = mesh.join_consumer().await.unwrap();
+                let refused = invalid_input(receiver.recv_from(1).await);
+                assert!(refused.contains("Shard 1 is invalid"), "{refused}");
+            })
+            .unwrap();
+        producer.join().unwrap();
+        consumer.join().unwrap();
+    }
+
+    #[test]
+    #[allow(deprecated)]
     fn test_partial_mesh() {
         let nr_producers = 2;
         let nr_consumers = 3;

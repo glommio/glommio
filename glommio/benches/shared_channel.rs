@@ -122,7 +122,7 @@ fn test_mesh_mpmc(capacity: usize, peers: usize) {
     let t = Instant::now();
     LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(peers, None))
         .on_all_shards(enclose! {(mesh) move || async move {
-            let (sender, mut receiver) = mesh.join().await.unwrap();
+            let (sender, receiver) = mesh.join().await.unwrap();
 
             let sender_task = async move {
                 let mut rng = rand::rng();
@@ -141,7 +141,7 @@ fn test_mesh_mpmc(capacity: usize, peers: usize) {
             };
 
             let mut recvs = vec![];
-            for (_, recv) in receiver.streams() {
+            for (_, recv) in receiver.into_streams() {
                 recvs.push(crate::spawn_local(async move {
                     while recv.recv().await.is_some(){};
                 }));

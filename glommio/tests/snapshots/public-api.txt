@@ -116,6 +116,8 @@ pub fn glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channe
 pub async fn glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channel_mesh::Full>::join(self) -> glommio::Result<(glommio::channels::channel_mesh::Senders<T>, glommio::channels::channel_mesh::Receivers<T>), ()>
 impl<T: 'static + core::marker::Send> glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channel_mesh::Partial>
 pub async fn glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channel_mesh::Partial>::join(self, role: glommio::channels::channel_mesh::Role) -> glommio::Result<(glommio::channels::channel_mesh::Senders<T>, glommio::channels::channel_mesh::Receivers<T>), ()>
+pub async fn glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channel_mesh::Partial>::join_consumer(self) -> glommio::Result<glommio::channels::channel_mesh::Receivers<T>, ()>
+pub async fn glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channel_mesh::Partial>::join_producer(self) -> glommio::Result<glommio::channels::channel_mesh::Senders<T>, ()>
 pub fn glommio::channels::channel_mesh::MeshBuilder<T, glommio::channels::channel_mesh::Partial>::partial(nr_peers: usize, channel_size: usize) -> Self
 impl<T: core::marker::Send, A: glommio::channels::channel_mesh::MeshAdapter> core::clone::Clone for glommio::channels::channel_mesh::MeshBuilder<T, A>
 pub fn glommio::channels::channel_mesh::MeshBuilder<T, A>::clone(&self) -> Self
@@ -214,6 +216,7 @@ impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusi
 pub struct glommio::channels::channel_mesh::Receivers<T: core::marker::Send>
 impl<T: core::marker::Send> glommio::channels::channel_mesh::Receivers<T>
 pub fn glommio::channels::channel_mesh::Receivers<T>::consumer_id(&self) -> core::option::Option<usize>
+pub fn glommio::channels::channel_mesh::Receivers<T>::into_streams(self) -> alloc::vec::Vec<(usize, glommio::channels::shared_channel::ConnectedReceiver<T>)>
 pub fn glommio::channels::channel_mesh::Receivers<T>::nr_producers(&self) -> usize
 pub fn glommio::channels::channel_mesh::Receivers<T>::peer_id(&self) -> usize
 pub async fn glommio::channels::channel_mesh::Receivers<T>::recv_from(&self, idx: usize) -> glommio::Result<core::option::Option<T>, ()>

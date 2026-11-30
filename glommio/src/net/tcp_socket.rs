@@ -2457,4 +2457,277 @@ mod tests {
             );
         });
     }
+
+    /// Shrinks both ends' socket buffers and writes until `poll_write`
+    /// suspends and arms the write timeout.
+    async fn arm_write_timeout<W: AsyncWrite + Unpin + AsFd>(writer: &mut W, peer: &impl AsFd) {
+        socket2::SockRef::from(&*writer)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(peer)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let chunk = vec![0x55u8; 64 * 1024];
+        for _ in 0..1024 {
+            if futures_lite::future::poll_once(writer.write(&chunk))
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+        panic!("write never returned Pending to arm write_timeout");
+    }
+
+    /// Dropping a stream with armed read and write timeouts withdraws both
+    /// timers from the reactor immediately rather than leaving them behind
+    /// until expiry.
+    #[test]
+    fn dropping_stream_cancels_armed_timeouts() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            server
+                .set_write_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+
+            let mut buf = [0u8; 8];
+            assert!(futures_lite::future::poll_once(server.read(&mut buf))
+                .await
+                .is_none());
+            arm_write_timeout(&mut server, &peer).await;
+
+            let reactor = crate::executor().reactor();
+            let read_id = server
+                .stream
+                .read_timeout_handle()
+                .expect("read timeout should be armed");
+            let write_id = server
+                .stream
+                .write_timeout_handle()
+                .expect("write timeout should be armed");
+            assert!(reactor.timer_exists(read_id));
+            assert!(reactor.timer_exists(write_id));
+
+            drop(server);
+
+            assert!(
+                !reactor.timer_exists(read_id),
+                "dropping stream leaked armed read timeout timer"
+            );
+            assert!(
+                !reactor.timer_exists(write_id),
+                "dropping stream leaked armed write timeout timer"
+            );
+        });
+    }
+
+    /// Dropping a split read or write half cancels only that half's armed
+    /// timeout timer.
+    #[test]
+    fn dropping_split_halves_cancels_armed_timeouts() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = TcpStream::connect(addr).await.unwrap();
+            let server = listener.accept().await.unwrap();
+            let (mut rx, mut tx) = server.split();
+
+            rx.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            tx.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
+
+            let mut buf = [0u8; 8];
+            assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                .await
+                .is_none());
+            arm_write_timeout(&mut tx, &peer).await;
+
+            let reactor = crate::executor().reactor();
+            let read_id = rx
+                .stream
+                .read_timeout_handle()
+                .expect("read timeout should be armed");
+            let write_id = tx
+                .stream
+                .write_timeout_handle()
+                .expect("write timeout should be armed");
+            assert!(reactor.timer_exists(read_id));
+            assert!(reactor.timer_exists(write_id));
+
+            drop(rx);
+            assert!(
+                !reactor.timer_exists(read_id),
+                "dropping read half leaked armed read timeout timer"
+            );
+            assert!(
+                reactor.timer_exists(write_id),
+                "dropping read half cancelled unrelated write timeout timer"
+            );
+
+            drop(tx);
+            assert!(
+                !reactor.timer_exists(write_id),
+                "dropping write half leaked armed write timeout timer"
+            );
+        });
+    }
+
+    /// Closing the write half via `AsyncWriteExt::close` cancels any armed
+    /// write timeout even while the stream stays alive.
+    #[test]
+    fn poll_close_cancels_armed_write_timeout() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server
+                .set_write_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+
+            arm_write_timeout(&mut server, &peer).await;
+
+            let reactor = crate::executor().reactor();
+            let write_id = server
+                .stream
+                .write_timeout_handle()
+                .expect("write timeout should be armed");
+            assert!(reactor.timer_exists(write_id));
+
+            server.close().await.unwrap();
+
+            assert!(
+                !reactor.timer_exists(write_id),
+                "poll_close leaked armed write timeout timer"
+            );
+            assert!(server.stream.write_timeout_handle().is_none());
+        });
+    }
+
+    /// Clearing or changing a stream timeout cancels any previously armed
+    /// timer from an abandoned operation so later reads honor the new setting.
+    #[test]
+    fn changing_or_clearing_timeout_cancels_armed_timer() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+
+            let mut buf = [0u8; 8];
+            assert!(futures_lite::future::poll_once(server.read(&mut buf))
+                .await
+                .is_none());
+
+            let reactor = crate::executor().reactor();
+            let old_id = server
+                .stream
+                .read_timeout_handle()
+                .expect("read timeout should be armed");
+            assert!(reactor.timer_exists(old_id));
+
+            server.set_read_timeout(None).unwrap();
+            assert!(!reactor.timer_exists(old_id));
+
+            server
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            assert!(futures_lite::future::poll_once(server.read(&mut buf))
+                .await
+                .is_none());
+            server
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+
+            let res = crate::timer::timeout(Duration::from_secs(1), async {
+                Ok(server.read(&mut buf).await)
+            })
+            .await
+            .expect("shortened read timeout did not replace previous 30s timer");
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    /// If a stream with an already-armed timeout is subsequently polled from a
+    /// different task, the timer's waker is updated so that the new task is
+    /// woken when the deadline expires.
+    #[test]
+    fn armed_timeout_updates_waker_when_polled_from_new_task() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+
+            let mut buf = [0u8; 8];
+            let noop = futures_lite::future::poll_fn(|_| {
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                assert!(Pin::new(&mut server)
+                    .poll_read(&mut cx, &mut buf)
+                    .is_pending());
+                Poll::Ready(())
+            });
+            noop.await;
+
+            let reader = crate::spawn_local(async move {
+                let mut buf = [0u8; 8];
+                server.read(&mut buf).await
+            });
+
+            let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+                .await
+                .expect("new task was never woken when armed read timeout expired");
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    /// A speculative buffered fill after a cancelled timed read clears the
+    /// armed read timeout so later reads do not time out on the old deadline.
+    #[test]
+    fn speculative_buffered_fill_cancels_armed_read_timeout() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap().buffered();
+            server
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+
+            let mut big = vec![0u8; Preallocated::DEFAULT_BUFFER_SIZE];
+            assert!(futures_lite::future::poll_once(server.read(&mut big))
+                .await
+                .is_none());
+
+            let reactor = crate::executor().reactor();
+            let read_id = server
+                .stream
+                .read_timeout_handle()
+                .expect("read timeout should be armed");
+            assert!(reactor.timer_exists(read_id));
+
+            peer.write_all(b"hi").await.unwrap();
+            wait_readable(server.as_raw_fd());
+
+            let mut small = [0u8; 2];
+            assert_eq!(server.read(&mut small).await.unwrap(), 2);
+            assert_eq!(&small, b"hi");
+            assert!(
+                !reactor.timer_exists(read_id),
+                "speculative buffered fill leaked armed read timeout timer"
+            );
+        });
+    }
 }

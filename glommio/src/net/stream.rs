@@ -299,6 +299,11 @@ impl RxBuf for Preallocated {
 
 #[derive(Debug)]
 struct Timeout {
+    /// Reactor holding any registered timer, so dropping the timeout cancels
+    /// it without preventing moves out of `NonBufferedStream` in `split`,
+    /// `unsplit`, and `into_raw_fd`.
+    reactor: Weak<Reactor>,
+
     /// Handle to the registered timer, minted by the reactor rather than by
     /// the caller. Present exactly while a timer is registered, and the only
     /// record that one is: a separate deadline would be a second copy of the
@@ -310,9 +315,20 @@ struct Timeout {
     timeout: Cell<Option<Duration>>,
 }
 
+impl Drop for Timeout {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.get_mut().take() {
+            if let Some(reactor) = self.reactor.upgrade() {
+                reactor.remove_timer(handle);
+            }
+        }
+    }
+}
+
 impl Timeout {
-    fn new() -> Self {
+    fn new(reactor: Weak<Reactor>) -> Self {
         Self {
+            reactor,
             handle: Cell::new(None),
             timeout: Cell::new(None),
         }
@@ -329,21 +345,39 @@ impl Timeout {
             }
         }
         self.timeout.set(dur);
+        self.cancel_timer();
         Ok(())
     }
 
     fn maybe_set_timer(&self, reactor: &Reactor, waker: &Waker) {
+        if let Some(handle) = self.handle.get() {
+            if let Some(displaced) = reactor.update_timer_waker(handle, waker) {
+                drop(displaced);
+                return;
+            }
+            self.handle.set(None);
+        }
         if let Some(timeout) = self.timeout.get() {
-            if self.handle.get().is_none() {
-                if let Some(deadline) = Instant::now().checked_add(timeout) {
-                    self.handle
-                        .set(Some(reactor.insert_timer(deadline, waker.clone())));
-                }
+            if let Some(deadline) = Instant::now().checked_add(timeout) {
+                self.handle
+                    .set(Some(reactor.insert_timer(deadline, waker.clone())));
             }
         }
     }
 
-    fn cancel_timer(&self, reactor: &Reactor) {
+    /// Cancels any armed timer, upgrading the reactor handle only when one
+    /// is actually registered.
+    fn cancel_timer(&self) {
+        if let Some(handle) = self.handle.take() {
+            if let Some(reactor) = self.reactor.upgrade() {
+                reactor.remove_timer(handle);
+            }
+        }
+    }
+
+    /// Cancels any armed timer on a reactor reference the caller already
+    /// holds.
+    fn cancel_timer_on(&self, reactor: &Reactor) {
         if let Some(handle) = self.handle.take() {
             reactor.remove_timer(handle);
         }
@@ -360,6 +394,11 @@ impl Timeout {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn handle(&self) -> Option<crate::timer::TimerId> {
+        self.handle.get()
     }
 }
 
@@ -413,9 +452,6 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         cx: &Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let reactor = self.reactor.upgrade().unwrap();
-        let reactor = reactor.as_ref();
-
         let no_pending_poll = self
             .source_rx
             .as_ref()
@@ -425,12 +461,14 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         if no_pending_poll {
             if let Some(result) = super::yolo_recv(self.stream.as_raw_fd(), buf) {
                 self.source_rx.take();
-                self.read_timeout.cancel_timer(reactor);
+                self.read_timeout.cancel_timer();
                 let result = poll_err!(result);
                 return Poll::Ready(Ok(result));
             }
         }
 
+        let reactor = self.reactor.upgrade().unwrap();
+        let reactor = reactor.as_ref();
         poll_err!(self.read_timeout.check(reactor));
 
         if no_pending_poll {
@@ -450,8 +488,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if let Some(result) = super::yolo_sendv(self.stream.as_raw_fd(), bufs) {
-            let reactor = self.reactor.upgrade().unwrap();
-            self.write_timeout.cancel_timer(reactor.as_ref());
+            self.write_timeout.cancel_timer();
             self.source_tx.take();
             return Poll::Ready(result);
         }
@@ -489,8 +526,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
     /// but giving it one last chance costs little.
     pub(crate) fn poll_write(&mut self, cx: &Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if let Some(result) = super::yolo_send(self.stream.as_raw_fd(), buf) {
-            let reactor = self.reactor.upgrade().unwrap();
-            self.write_timeout.cancel_timer(reactor.as_ref());
+            self.write_timeout.cancel_timer();
             self.source_tx.take();
             return Poll::Ready(result);
         }
@@ -500,6 +536,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
 
     pub(crate) fn poll_close(&mut self, _: &Context<'_>) -> Poll<io::Result<()>> {
         self.source_tx.take();
+        self.write_timeout.cancel_timer();
         Poll::Ready(sys::shutdown(self.stream.as_raw_fd(), Shutdown::Write))
     }
 
@@ -540,14 +577,14 @@ where
     S: AsRawFd + From<socket2::Socket> + Unpin,
 {
     fn from(socket: socket2::Socket) -> Self {
-        let reactor = crate::executor().reactor();
+        let reactor = Rc::downgrade(&crate::executor().reactor());
         let stream = NonBufferedStream {
-            reactor: Rc::downgrade(&reactor),
+            write_timeout: Timeout::new(reactor.clone()),
+            read_timeout: Timeout::new(reactor.clone()),
+            reactor,
             stream: socket.into(),
             source_tx: None,
             source_rx: None,
-            write_timeout: Timeout::new(),
-            read_timeout: Timeout::new(),
         };
         GlommioStream {
             stream,
@@ -761,7 +798,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                     .maybe_set_timer(&reactor, cx.waker());
                 return Poll::Pending;
             };
-            self.stream.read_timeout.cancel_timer(&reactor);
+            self.stream.read_timeout.cancel_timer_on(&reactor);
 
             let source = self.rx_source.take().unwrap();
             match source.extract_source_type() {
@@ -775,6 +812,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
 
         if let Some(result) = self.stream.poll_read_speculative(self.rx_buf.unfilled()) {
+            self.stream.read_timeout.cancel_timer();
             return Poll::Ready(result);
         }
 
@@ -822,25 +860,28 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     fn poll_fill_multishot(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
         let polled = self.poll_fill_multishot_inner(cx);
         if polled.is_ready() {
-            let reactor = self.stream.reactor.upgrade().unwrap();
-            self.stream.read_timeout.cancel_timer(&reactor);
+            self.stream.read_timeout.cancel_timer();
         }
         polled
     }
 
     fn poll_fill_multishot_inner(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        let taken = self.take_arrivals();
+        if taken > 0 {
+            return Poll::Ready(Ok(taken));
+        }
         let reactor = self.stream.reactor.upgrade().unwrap();
         let mut reaped = false;
         loop {
-            let taken = self.take_arrivals();
-            if taken > 0 {
-                return Poll::Ready(Ok(taken));
-            }
             let multi = self.rx_multi.as_ref().unwrap();
             let Some(result) = multi.result() else {
                 if !reaped {
                     reaped = true;
                     if poll_err!(reactor.reap_socket_completions()) > 0 {
+                        let taken = self.take_arrivals();
+                        if taken > 0 {
+                            return Poll::Ready(Ok(taken));
+                        }
                         continue;
                     }
                 }
@@ -1049,6 +1090,16 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         self.stream.read_timeout.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_timeout_handle(&self) -> Option<crate::timer::TimerId> {
+        self.stream.read_timeout.handle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_timeout_handle(&self) -> Option<crate::timer::TimerId> {
+        self.stream.write_timeout.handle()
+    }
+
     pub(crate) fn stream(&self) -> &S {
         &self.stream.stream
     }
@@ -1083,16 +1134,16 @@ impl<S: AsRawFd> NonBufferedStream<S> {
             stream: stream.clone(),
             source_tx: None,
             source_rx: self.source_rx,
-            write_timeout: Timeout::new(),
+            write_timeout: Timeout::new(self.reactor.clone()),
             read_timeout: self.read_timeout,
         };
         let tx = NonBufferedStream {
-            reactor: self.reactor,
+            reactor: self.reactor.clone(),
             stream,
             source_tx: self.source_tx,
             source_rx: None,
             write_timeout: self.write_timeout,
-            read_timeout: Timeout::new(),
+            read_timeout: Timeout::new(self.reactor),
         };
         (rx, tx)
     }
@@ -1108,10 +1159,8 @@ impl<S: AsRawFd> NonBufferedStream<Rc<S>> {
     /// Reassembles the stream `split` took apart. The caller has checked
     /// [`is_pair`](Self::is_pair).
     fn unsplit(rx: Self, tx: Self) -> NonBufferedStream<S> {
-        if let Some(reactor) = rx.reactor.upgrade() {
-            rx.write_timeout.cancel_timer(&reactor);
-            tx.read_timeout.cancel_timer(&reactor);
-        }
+        rx.write_timeout.cancel_timer();
+        tx.read_timeout.cancel_timer();
         drop(tx.stream);
         let stream = Rc::try_unwrap(rx.stream)
             .unwrap_or_else(|_| unreachable!("a split pair has exactly two owners"));
@@ -1187,12 +1236,8 @@ impl<S: AsRawFd + IntoRawFd> NonBufferedStream<S> {
     fn into_raw_fd(mut self) -> RawFd {
         self.source_tx.take();
         self.source_rx.take();
-
-        if let Some(reactor) = self.reactor.upgrade() {
-            self.write_timeout.cancel_timer(&reactor);
-            self.read_timeout.cancel_timer(&reactor);
-        }
-
+        self.write_timeout.cancel_timer();
+        self.read_timeout.cancel_timer();
         self.stream.into_raw_fd()
     }
 }

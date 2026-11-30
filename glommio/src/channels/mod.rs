@@ -226,7 +226,7 @@ pub mod shared_channel;
 /// ```
 /// use glommio::enclose;
 /// use glommio::prelude::*;
-/// use glommio::channels::channel_mesh::{MeshBuilder, Role};
+/// use glommio::channels::channel_mesh::MeshBuilder;
 ///
 /// let nr_producers = 2;
 /// let nr_consumers = 3;
@@ -235,11 +235,9 @@ pub mod shared_channel;
 ///
 /// let producers = (0..nr_producers).map(|i| {
 ///     LocalExecutorBuilder::default().spawn(enclose!((mesh_builder) move || async move {
-///         let (sender, receiver) = mesh_builder.join(Role::Producer).await.unwrap();
+///         let sender = mesh_builder.join_producer().await.unwrap();
 ///         assert_eq!(nr_consumers, sender.nr_consumers());
 ///         assert_eq!(Some(i), sender.producer_id());
-///         assert_eq!(0, receiver.nr_producers());
-///         assert_eq!(None, receiver.consumer_id());
 ///
 ///         for consumer_id in 0..sender.nr_consumers() {
 ///             sender.send_to(consumer_id, (sender.producer_id().unwrap(), consumer_id)).await.unwrap();
@@ -249,9 +247,7 @@ pub mod shared_channel;
 ///
 /// let consumers = (0..nr_consumers).map(|i| {
 ///     LocalExecutorBuilder::default().spawn(enclose!((mesh_builder) move || async move {
-///         let (sender, receiver) = mesh_builder.join(Role::Consumer).await.unwrap();
-///         assert_eq!(0, sender.nr_consumers());
-///         assert_eq!(None, sender.producer_id());
+///         let receiver = mesh_builder.join_consumer().await.unwrap();
 ///         assert_eq!(nr_producers, receiver.nr_producers());
 ///         assert_eq!(Some(i), receiver.consumer_id());
 ///

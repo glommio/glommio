@@ -49,7 +49,7 @@ impl<T: Send + 'static, H: Handler<T> + 'static> Sharded<T, H> {
     pub async fn new(mesh: FullMesh<T>, shard_fn: ShardFn<T>, handler: H) -> Result<Self, ()> {
         let nr_shards = mesh.nr_peers();
 
-        let (senders, mut receivers) = mesh.join().await?;
+        let (senders, receivers) = mesh.join().await?;
 
         let shard = Rc::new(Shard {
             nr_shards,
@@ -60,7 +60,7 @@ impl<T: Send + 'static, H: Handler<T> + 'static> Sharded<T, H> {
         });
 
         let mut forward_tasks = Vec::with_capacity(nr_shards);
-        for (src_shard, stream) in receivers.streams() {
+        for (src_shard, stream) in receivers.into_streams() {
             let handler = handler.clone();
             let cur_shard = shard.shard_id;
             let consumer = crate::spawn_local(async move {

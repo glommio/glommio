@@ -26,10 +26,7 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use glommio::{
-    channels::{
-        channel_mesh::{MeshBuilder, Role},
-        local_channel, shared_channel, TryRecvError,
-    },
+    channels::{channel_mesh::MeshBuilder, local_channel, shared_channel, TryRecvError},
     enclose, spawn_local, ExecutorJoinHandle, LocalExecutorBuilder, Placement,
 };
 use std::{
@@ -210,7 +207,7 @@ fn mesh_fan_in(capacity: usize, iters: u64) -> Duration {
             pinned(
                 on_cpu(RECEIVER_CPU + cpu).spin_before_park(FAN_IN_SPIN),
                 enclose! {(mesh, barrier) move || async move {
-                    let (senders, _) = mesh.join(Role::Producer).await.unwrap();
+                    let senders = mesh.join_producer().await.unwrap();
                     assert_eq!(senders.nr_consumers(), 1);
                     for i in 0..WARM_UP {
                         senders.send_to(0, i).await.unwrap();
@@ -229,8 +226,12 @@ fn mesh_fan_in(capacity: usize, iters: u64) -> Duration {
     handles.push(pinned(
         on_cpu(RECEIVER_CPU).spin_before_park(FAN_IN_SPIN),
         move || async move {
-            let (_, mut receivers) = mesh.join(Role::Consumer).await.unwrap();
-            let streams: Vec<_> = receivers.streams().into_iter().map(|(_, rx)| rx).collect();
+            let receivers = mesh.join_consumer().await.unwrap();
+            let streams: Vec<_> = receivers
+                .into_streams()
+                .into_iter()
+                .map(|(_, rx)| rx)
+                .collect();
             drain_round_robin(&streams, WARM_UP).await;
             barrier.wait();
             let started = Instant::now();

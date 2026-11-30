@@ -74,8 +74,9 @@ impl Future for Waiter<'_> {
                 Poll::Ready(Ok(()))
             }
             Ok(false) => {
-                sem_state.waiters.park(node, cx.waker());
+                let displaced = sem_state.waiters.park(node, cx.waker());
                 drop(sem_state);
+                drop(displaced);
                 if was_woken {
                     process_wakes(this.semaphore, 0);
                 }
@@ -127,7 +128,7 @@ impl SemaphoreState {
         self.closed = true;
 
         let mut wakers = Wakers::new();
-        self.waiters.wake_all(&mut wakers);
+        self.waiters.dismiss_all(&mut wakers);
         wakers
     }
 
@@ -891,6 +892,59 @@ mod test {
 
     fn was_woken(flag: &WakeFlag) -> bool {
         flag.0.load(Ordering::Relaxed)
+    }
+
+    type Acquiring = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+    thread_local! {
+        static PARKED: std::cell::RefCell<Option<Acquiring>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A waker that, when the last of it goes, drops the future in `PARKED`.
+    struct DropsParked;
+
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for DropsParked {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropsParked {
+        fn drop(&mut self) {
+            drop(PARKED.with(|parked| parked.borrow_mut().take()));
+        }
+    }
+
+    /// Guards against a waker being dropped while the semaphore is borrowed:
+    /// what its drop runs may need the semaphore, here to take another
+    /// waiter out of the queue. That waiter used to be freed while linked.
+    #[test]
+    fn a_displaced_waker_is_dropped_with_the_semaphore_free() {
+        let sem: &'static Semaphore = Box::leak(Box::new(Semaphore::new(0)));
+        let mut first: Acquiring = Box::pin(sem.acquire(1));
+        let mut second: Acquiring = Box::pin(sem.acquire(1));
+        let waker = Waker::from(Arc::new(DropsParked));
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        PARKED.with(|parked| *parked.borrow_mut() = Some(second));
+
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(PARKED.with(|parked| parked.borrow().is_none()));
+        sem.signal(1);
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
     }
 
     #[test]

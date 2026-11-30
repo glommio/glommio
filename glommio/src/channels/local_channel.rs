@@ -116,11 +116,11 @@ where
         let result = (this.poll_fn)();
         match result {
             PollResult::Pending => {
-                register_into_waiting_queue(
+                drop(register_into_waiting_queue(
                     pinned_node,
-                    &mut this.channel.state.borrow_mut(),
+                    &this.channel.state,
                     cx.waker(),
-                );
+                ));
                 Poll::Pending
             }
             PollResult::Ready(result) => {
@@ -131,12 +131,20 @@ where
     }
 }
 
-fn register_into_waiting_queue<T>(node: Pin<&WaiterNode>, state: &mut State<T>, waker: &Waker) {
+/// Parks a waiter in the queue of its kind. The waker it held before, if
+/// any, comes back to be dropped once the state is no longer borrowed.
+#[must_use = "drop the displaced waker once the state is no longer borrowed"]
+fn register_into_waiting_queue<T>(
+    node: Pin<&WaiterNode>,
+    state: &RefCell<State<T>>,
+    waker: &Waker,
+) -> Option<Waker> {
     state
+        .borrow_mut()
         .waiters(*node.tag())
         .as_mut()
         .expect("There should be an active instance of that part of the channel")
-        .park(node, waker);
+        .park(node, waker)
 }
 
 /// Takes a waiter that is still waiting out of its queue, and leaves the
@@ -484,7 +492,7 @@ fn wake_up_all<T>(state: &RefCell<State<T>>, waiters: fn(&mut State<T>) -> &mut 
         let waker = {
             let mut state = state.borrow_mut();
             match waiters(&mut state).as_mut() {
-                Some(waiters) if !waiters.is_empty() => waiters.wake_first(),
+                Some(waiters) if !waiters.is_empty() => waiters.dismiss_first(),
                 _ => break,
             }
         };
@@ -544,16 +552,17 @@ impl<T> Stream for ChannelStream<'_, T> {
 
         match result {
             PollResult::Pending => {
-                register_into_waiting_queue(
+                drop(register_into_waiting_queue(
                     this.node.as_ref(),
-                    &mut this.channel.state.borrow_mut(),
+                    &this.channel.state,
                     cx.waker(),
-                );
+                ));
 
                 Poll::Pending
             }
             PollResult::Ready(result) => {
                 remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
+                drop(this.node.take_waker());
 
                 Poll::Ready(result.map(|(ret, mw)| {
                     if let Some(waker) = mw {
@@ -897,6 +906,73 @@ mod test {
         assert!(is_closed(
             send.as_mut().poll(&mut Context::from_waker(&waker))
         ));
+    }
+
+    type Receiving = Pin<Box<dyn Future<Output = Option<u8>>>>;
+
+    thread_local! {
+        static PARKED: RefCell<Option<Receiving>> = const { RefCell::new(None) };
+    }
+
+    /// A waker that, when the last of it goes, drops the future in `PARKED`.
+    struct DropsParked;
+
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for DropsParked {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropsParked {
+        fn drop(&mut self) {
+            drop(PARKED.with(|parked| parked.borrow_mut().take()));
+        }
+    }
+
+    /// Guards against a waker being dropped while the channel is borrowed:
+    /// what its drop runs may need the channel, here to take another waiter
+    /// out of the queue.
+    #[test]
+    fn a_displaced_waker_is_dropped_with_the_channel_free() {
+        let (_sender, receiver) = new_unbounded::<u8>();
+        let receiver: &'static LocalReceiver<u8> = Box::leak(Box::new(receiver));
+        let mut first: Receiving = Box::pin(receiver.recv());
+        let mut second: Receiving = Box::pin(receiver.recv());
+        let waker = Waker::from(Arc::new(DropsParked));
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        PARKED.with(|parked| *parked.borrow_mut() = Some(second));
+
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(PARKED.with(|parked| parked.borrow().is_none()));
+        drop(first);
+    }
+
+    /// Guards against a stream that took an item while still queued, as a
+    /// spurious poll lets it, holding on to the waker it queued with.
+    #[test]
+    fn a_stream_that_takes_an_item_unwoken_can_wait_again() {
+        let (sender, receiver) = new_unbounded::<u8>();
+        let mut noop = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(receiver.recv());
+        let mut stream = receiver.stream();
+        assert!(first.as_mut().poll(&mut noop).is_pending());
+        assert!(stream.poll_next(&mut noop).is_pending());
+
+        sender.try_send(1).unwrap();
+        assert_eq!(stream.poll_next(&mut noop), Poll::Ready(Some(1)));
+        assert!(stream.poll_next(&mut noop).is_pending());
+        drop(stream);
+        drop(first);
     }
 
     #[test]

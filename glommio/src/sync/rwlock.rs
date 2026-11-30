@@ -169,19 +169,21 @@ impl<T> Future for Waiter<'_, T> {
             WaiterKind::Writer => rw.try_write()?,
             WaiterKind::Reader => rw.try_read()?,
         };
-        let polled = if granted {
+        if granted {
             Self::remove_from_waiting_queue(pinned_node, &mut rw);
-            Poll::Ready(Ok(()))
-        } else {
-            rw.waiters_queue.park(pinned_node, cx.waker());
-            Poll::Pending
-        };
-        if was_woken && polled.is_pending() {
+            return Poll::Ready(Ok(()));
+        }
+        let displaced = rw.waiters_queue.park(pinned_node, cx.waker());
+        if was_woken {
             let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
             drop(rw);
+            drop(displaced);
             wake_all(wakers);
+        } else {
+            drop(rw);
+            drop(displaced);
         }
-        polled
+        Poll::Pending
     }
 }
 
@@ -813,6 +815,56 @@ mod test {
 
     fn ready<F: Future>(f: Pin<&mut F>) -> bool {
         f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+    }
+
+    type Writing = Pin<Box<dyn Future<Output = bool>>>;
+
+    thread_local! {
+        static PARKED: RefCell<Option<Writing>> = const { RefCell::new(None) };
+    }
+
+    /// A waker that, when the last of it goes, drops the future in `PARKED`.
+    struct DropsParked;
+
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for DropsParked {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropsParked {
+        fn drop(&mut self) {
+            drop(PARKED.with(|parked| parked.borrow_mut().take()));
+        }
+    }
+
+    /// Guards against a waker being dropped while the lock is borrowed: what
+    /// its drop runs may need the lock, here to take another waiter out of
+    /// the queue.
+    #[test]
+    fn a_displaced_waker_is_dropped_with_the_lock_free() {
+        let rw: &'static RwLock<()> = Box::leak(Box::new(RwLock::new(())));
+        let reading = rw.try_read().unwrap();
+        let mut first: Writing = Box::pin(async { rw.write().await.is_ok() });
+        let mut second: Writing = Box::pin(async { rw.write().await.is_ok() });
+        let waker = Waker::from(Arc::new(DropsParked));
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        PARKED.with(|parked| *parked.borrow_mut() = Some(second));
+
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(PARKED.with(|parked| parked.borrow().is_none()));
+        drop(first);
+        drop(reading);
     }
 
     #[test]

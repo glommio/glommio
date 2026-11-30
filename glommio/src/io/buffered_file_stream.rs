@@ -419,15 +419,22 @@ impl StreamWriter {
     }
 
     /// Takes back the buffer a finished write used, without the bytes the
-    /// write took. A write the kernel cut short leaves its tail at the front
-    /// of the buffer, to go out with the next write as `write(2)` callers
-    /// retry, which also brings out the error that cut it short. A write
-    /// that took nothing of a non-empty buffer is an error of its own, or
-    /// retrying would never end.
+    /// write took. A write that failed or that the kernel cut short leaves its
+    /// unwritten bytes at the front of the buffer, to go out with the next
+    /// write or flush instead of being silently dropped. A write that took
+    /// nothing of a non-empty buffer is an error of its own, or retrying would
+    /// never end.
     fn consume_flush_result(&mut self, source: Source) -> io::Result<()> {
-        let written = source.result().unwrap()?;
+        let result = source.result().unwrap();
         let IoBuffer::Buffered(mut buffer) = source.extract_buffer() else {
             unreachable!("expected vec buffer");
+        };
+        let written = match result {
+            Ok(written) => written,
+            Err(err) => {
+                self.buffer.replace_buffer(buffer);
+                return Err(err);
+            }
         };
         if written == 0 && !buffer.is_empty() {
             self.buffer.replace_buffer(buffer);
@@ -796,6 +803,54 @@ mod test {
                     .await
                     .expect_err("the bytes past the limit were reported as written");
                 assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
+            });
+        }
+
+        /// Guards against `consume_flush_result` discarding buffered bytes when
+        /// a write fails, so a subsequent flush or close neither loses data nor
+        /// succeeds prematurely. Forked, since the file-size limit is per
+        /// process.
+        #[test]
+        fn a_failed_flush_keeps_its_buffered_bytes_for_retry() {
+            use futures_lite::AsyncWriteExt;
+
+            let dir = make_test_directories("failed-buffered-write-retry").remove(0);
+            let mut original = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut original), 0);
+                let soft = libc::rlimit {
+                    rlim_cur: 64 << 10,
+                    rlim_max: original.rlim_max,
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &soft), 0);
+            }
+            test_executor!(async move {
+                let path = dir.path.join("out");
+                let data: Vec<u8> = (0..(100 << 10)).map(|i| (i % 251) as u8).collect();
+                let mut writer =
+                    StreamWriterBuilder::new(BufferedFile::create(&path).await.unwrap()).build();
+                writer.write_all(&data).await.unwrap();
+
+                let err = writer.flush().await.expect_err("first flush exceeded limit");
+                assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
+
+                let err = writer
+                    .flush()
+                    .await
+                    .expect_err("unflushed tail was silently dropped after first error");
+                assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
+
+                assert_eq!(
+                    unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &original) },
+                    0
+                );
+                writer.flush().await.unwrap();
+                writer.close().await.unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), data);
             });
         }
 

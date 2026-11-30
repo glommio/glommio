@@ -753,6 +753,11 @@ struct DmaStreamWriterState {
     current_buffer: Option<DmaBuffer>,
     aligned_pos: u64,
     synced_pos: u64,
+    /// Highest byte offset written to the file by any completed write
+    /// (including zero padding from a partial flush). When this exceeds
+    /// `flushed_pos()`, closing or dropping the writer must truncate the file
+    /// back to `flushed_pos()`.
+    written_size: u64,
     buffer_pos: usize,
     write_behind: usize,
     sync_on_close: bool,
@@ -830,7 +835,7 @@ impl DmaStreamWriterState {
         if let FileStatus::Closed = self.file_status {
             return false;
         }
-        self.flushed_pos() > self.aligned_pos
+        self.written_size > self.flushed_pos()
     }
 
     /// Flushes what is left, padded to the alignment, then truncates the
@@ -881,6 +886,7 @@ impl DmaStreamWriterState {
                     if collect_error!(state, res) {
                         return;
                     }
+                    state.written_size = final_pos;
                 }
             }
 
@@ -959,12 +965,16 @@ impl DmaStreamWriterState {
             assert!(last_flush_pos < current_pos);
         }
         let mut buffer = self.current_buffer.take().unwrap();
-        buffer.as_bytes_mut()[self.buffer_pos..].fill(0);
         if let FileStatus::Open = self.file_status {
+            buffer.as_bytes_mut()[self.buffer_pos..].fill(0);
             let mut buffer_copy = file.alloc_dma_buffer(self.buffer_size);
             buffer_copy.as_bytes_mut()[..self.buffer_pos]
                 .copy_from_slice(&buffer.as_bytes()[..self.buffer_pos]);
             self.current_buffer = Some(buffer_copy);
+        } else {
+            let write_len = (file.align_up(self.buffer_pos as u64) as usize).min(buffer.len());
+            buffer.as_bytes_mut()[self.buffer_pos..write_len].fill(0);
+            buffer.trim_to_size(write_len);
         }
         self.flush_one_buffer(buffer, state, file);
         true
@@ -975,21 +985,23 @@ impl DmaStreamWriterState {
         let flush_pos = self.current_pos();
         let handle = crate::spawn_local(async move {
             let len = buffer.len();
-            let res =
-                file.write_at(buffer, aligned_pos)
-                    .await
-                    .and_then(|written| {
-                        if written < len {
-                            Err(io::Error::new(
+            let raw = file.write_at(buffer, aligned_pos).await;
+            let (written_on_disk, res) = match raw {
+                Ok(written) if written < len => (
+                    written,
+                    Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         format!("the file took {written} of the {len} bytes of an aligned write"),
                     )
-                    .into())
-                        } else {
-                            Ok(written)
-                        }
-                    });
+                    .into()),
+                ),
+                Ok(written) => (written, Ok(written)),
+                Err(err) => (0, Err(err)),
+            };
             let mut state = state.borrow_mut();
+            if written_on_disk > 0 {
+                state.written_size = state.written_size.max(aligned_pos + written_on_disk as u64);
+            }
             if collect_error!(state, res) {
                 state.write_failed = true;
             } else {
@@ -1081,6 +1093,7 @@ impl DmaStreamWriter {
             aligned_pos: 0,
             buffer_pos: 0,
             synced_pos: 0,
+            written_size: 0,
             write_failed: false,
             flush_waiters: Vec::new(),
         };
@@ -3329,6 +3342,51 @@ mod test {
             .await
             .unwrap_err();
     });
+
+    file_stream_write_test!(
+        drop_truncates_padding_when_subsequent_full_write_is_cancelled,
+        path,
+        _k,
+        filename,
+        file,
+        {
+            let mut writer = DmaStreamWriterBuilder::new(file)
+                .with_buffer_size(4096)
+                .with_write_behind(2)
+                .build();
+
+            writer.write_all(&[1u8; 100]).await.unwrap();
+            writer.flush().await.unwrap();
+            assert_eq!(writer.current_flushed_pos(), 100);
+            assert_eq!(file_size(&filename), 4096);
+
+            writer.write_all(&[2u8; 3996]).await.unwrap();
+            drop(writer);
+            assert_eq!(file_size(&filename), 100);
+            assert_eq!(std::fs::read(&filename).unwrap(), vec![1u8; 100]);
+        }
+    );
+
+    file_stream_write_test!(
+        close_trims_final_padded_write_to_dma_alignment,
+        path,
+        _k,
+        filename,
+        file,
+        {
+            let expected_write = file.align_up(100);
+            let mut writer = DmaStreamWriterBuilder::new(file)
+                .with_buffer_size(128 << 10)
+                .build();
+            let before = crate::executor().io_stats().all_rings().file_writes().1;
+            let data: Vec<u8> = (0..100u8).collect();
+            writer.write_all(&data).await.unwrap();
+            writer.close().await.unwrap();
+            let written_bytes = crate::executor().io_stats().all_rings().file_writes().1 - before;
+            assert_eq!(written_bytes, expected_write);
+            assert_eq!(std::fs::read(&filename).unwrap(), data);
+        }
+    );
 
     file_stream_read_test!(a_reader_that_starts_past_its_end_reads_nothing, path, _k, file, _file_size: 8192, {
         let mut reader = DmaStreamReaderBuilder::new(file)

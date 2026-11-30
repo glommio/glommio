@@ -405,6 +405,7 @@ impl<T> Producer<T> {
     ///
     /// Takes `&mut self` so that the one producer cannot push from two
     /// threads at once through a shared reference.
+    #[must_use = "a full queue hands the value back, and dropping it loses the value"]
     pub fn try_push(&mut self, v: T) -> Option<T> {
         (*self.buffer).try_push(v)
     }
@@ -505,7 +506,7 @@ mod tests {
         assert_eq!(p.capacity(), 16);
 
         for i in 0..16 {
-            p.try_push(i);
+            assert!(p.try_push(i).is_none());
             assert_eq!(p.size(), i + 1);
         }
 
@@ -525,7 +526,7 @@ mod tests {
             unreachable!("Queue was empty but a value was read!")
         }
 
-        p.try_push(123);
+        assert!(p.try_push(123).is_none());
 
         match c.try_pop() {
             Some(v) => assert_eq!(v, 123),

@@ -1,0 +1,392 @@
+//! A queue of futures waiting on one executor, in the order they started
+//! to wait.
+//!
+//! A waiting future owns a [`WaitNode`] and parks it in a [`WaitQueue`]. The
+//! queue links the nodes themselves, so parking allocates nothing, and a
+//! future that gives up leaves in constant time.
+//!
+//! The queue never calls a waker. Waking a waiter unlinks it, marks it woken
+//! and hands its waker out, for the caller to call once it no longer borrows
+//! the state the queue lives in. A waker may run its future at once, and
+//! that future is free to park again or to wake others.
+use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
+use smallvec::SmallVec;
+use std::{cell::Cell, fmt, marker::PhantomPinned, pin::Pin, task::Waker};
+
+/// The wakers of the waiters one operation woke.
+pub(crate) type Wakers = SmallVec<[Waker; 4]>;
+
+/// What to do with the waiter at hand, see [`WaitQueue::wake_while`].
+pub(crate) enum Pick {
+    /// Wake it and look at the next.
+    Wake,
+    /// Leave it waiting and look at the next.
+    Skip,
+    /// Leave it waiting and look no further.
+    Stop,
+}
+
+/// One future's place in a [`WaitQueue`], with what the queue's owner needs
+/// to know about the waiter in `T`.
+pub(crate) struct WaitNode<T = ()> {
+    link: LinkedListLink,
+    waker: Cell<Option<Waker>>,
+    woken: Cell<bool>,
+    tag: T,
+    _pin: PhantomPinned,
+}
+
+intrusive_adapter!(NodeAdapter<T> = UnsafeRef<WaitNode<T>>: WaitNode<T> { link => LinkedListLink });
+
+impl<T> WaitNode<T> {
+    pub(crate) fn new(tag: T) -> Self {
+        WaitNode {
+            link: LinkedListLink::new(),
+            waker: Cell::new(None),
+            woken: Cell::new(false),
+            tag,
+            _pin: PhantomPinned,
+        }
+    }
+
+    pub(crate) fn tag(&self) -> &T {
+        &self.tag
+    }
+
+    /// Whether the node is in a queue, waiting to be woken.
+    pub(crate) fn is_parked(&self) -> bool {
+        self.link.is_linked()
+    }
+
+    /// Whether the node was woken and has not said so yet.
+    pub(crate) fn is_woken(&self) -> bool {
+        self.woken.get()
+    }
+
+    /// Takes `waker` in place of the one a waiting node holds, unless that
+    /// one wakes the same task already.
+    #[inline(never)]
+    fn keep_waiting(&self, waker: &Waker) {
+        let waker = match self.waker.take() {
+            Some(old) if old.will_wake(waker) => old,
+            _ => waker.clone(),
+        };
+        self.waker.set(Some(waker));
+    }
+
+    /// Whether the node was woken since this was last asked.
+    pub(crate) fn take_woken(&self) -> bool {
+        self.woken.replace(false)
+    }
+}
+
+impl<T> Drop for WaitNode<T> {
+    /// A queue points at the nodes parked in it, so a node must leave its
+    /// queue before it goes. One that has not would leave the queue pointing
+    /// at freed memory, and the process stops here instead.
+    fn drop(&mut self) {
+        if self.link.is_linked() {
+            std::process::abort();
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for WaitNode<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitNode")
+            .field("parked", &self.is_parked())
+            .field("woken", &self.woken.get())
+            .field("tag", &self.tag)
+            .finish()
+    }
+}
+
+/// The waiters of one resource, first come first.
+pub(crate) struct WaitQueue<T = ()> {
+    list: LinkedList<NodeAdapter<T>>,
+}
+
+impl<T> WaitQueue<T> {
+    pub(crate) fn new() -> Self {
+        WaitQueue {
+            list: LinkedList::new(NodeAdapter::new()),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The tags of the waiters, first to last.
+    #[cfg(test)]
+    pub(crate) fn tags(&self) -> impl Iterator<Item = &T> {
+        self.list.iter().map(|node| &node.tag)
+    }
+
+    /// Makes `node` wait at the back of the queue, to be woken through
+    /// `waker`. A node already waiting keeps its place and takes the waker.
+    ///
+    /// The queue keeps a pointer to the node. That is sound because a pinned
+    /// node stays where it is until it is dropped, and a node refuses to be
+    /// dropped while parked.
+    pub(crate) fn park(&mut self, node: Pin<&WaitNode<T>>, waker: &Waker) {
+        let node = node.get_ref();
+        if node.link.is_linked() {
+            return node.keep_waiting(waker);
+        }
+        node.waker.set(Some(waker.clone()));
+        self.list
+            .push_back(unsafe { UnsafeRef::from_raw(node as *const WaitNode<T>) });
+    }
+
+    /// Takes `node` out of the queue if it is waiting, and says whether it
+    /// was.
+    ///
+    /// # Safety
+    ///
+    /// `node` is parked in this queue or in none.
+    pub(crate) unsafe fn cancel(&mut self, node: Pin<&WaitNode<T>>) -> bool {
+        let node = node.get_ref();
+        if !node.link.is_linked() {
+            return false;
+        }
+        self.list
+            .cursor_mut_from_ptr(node as *const WaitNode<T>)
+            .remove()
+            .is_some()
+    }
+
+    /// Wakes the first waiter.
+    #[must_use = "the waiter is not woken until its waker is called"]
+    pub(crate) fn wake_first(&mut self) -> Option<Waker> {
+        let node = self.list.pop_front()?;
+        node.woken.set(true);
+        node.waker.take()
+    }
+
+    /// Goes through the waiters first to last and wakes the ones `pick`
+    /// chooses, adding their wakers to `wakers`.
+    pub(crate) fn wake_while(&mut self, mut pick: impl FnMut(&T) -> Pick, wakers: &mut Wakers) {
+        let mut cursor = self.list.front_mut();
+        while let Some(node) = cursor.get() {
+            match pick(&node.tag) {
+                Pick::Wake => {
+                    node.woken.set(true);
+                    if let Some(waker) = node.waker.take() {
+                        wakers.push(waker);
+                    }
+                    cursor.remove();
+                }
+                Pick::Skip => cursor.move_next(),
+                Pick::Stop => break,
+            }
+        }
+    }
+
+    /// Wakes every waiter, adding their wakers to `wakers`.
+    pub(crate) fn wake_all(&mut self, wakers: &mut Wakers) {
+        while let Some(node) = self.list.pop_front() {
+            node.woken.set(true);
+            if let Some(waker) = node.waker.take() {
+                wakers.push(waker);
+            }
+        }
+    }
+}
+
+impl<T> fmt::Debug for WaitQueue<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitQueue")
+            .field("waiters", &self.list.iter().count())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::{
+        pin::pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::Wake,
+    };
+
+    struct Counter(AtomicUsize);
+
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counter() -> (Arc<Counter>, Waker) {
+        let counter = Arc::new(Counter(AtomicUsize::new(0)));
+        (counter.clone(), Waker::from(counter))
+    }
+
+    fn woken(counter: &Counter) -> usize {
+        counter.0.load(Ordering::Relaxed)
+    }
+
+    fn tags(queue: &WaitQueue<u32>) -> Vec<u32> {
+        queue.tags().copied().collect()
+    }
+
+    #[test]
+    fn waiters_are_woken_in_the_order_they_parked() {
+        let (_c, waker) = counter();
+        let mut queue = WaitQueue::new();
+        let a = pin!(WaitNode::new(1));
+        let b = pin!(WaitNode::new(2));
+        let c = pin!(WaitNode::new(3));
+        queue.park(a.as_ref(), &waker);
+        queue.park(b.as_ref(), &waker);
+        queue.park(c.as_ref(), &waker);
+        assert_eq!(tags(&queue), [1, 2, 3]);
+
+        assert!(queue.wake_first().is_some());
+        assert!(a.is_woken() && !a.is_parked());
+        assert!(!b.is_woken() && b.is_parked());
+        assert_eq!(tags(&queue), [2, 3]);
+
+        let mut wakers = Wakers::new();
+        queue.wake_all(&mut wakers);
+        assert_eq!(wakers.len(), 2);
+        assert!(queue.is_empty());
+        assert!(b.take_woken() && c.take_woken());
+        assert!(!b.take_woken());
+    }
+
+    #[test]
+    fn an_empty_queue_wakes_nobody() {
+        let mut queue = WaitQueue::<u32>::new();
+        assert!(queue.wake_first().is_none());
+        let mut wakers = Wakers::new();
+        queue.wake_all(&mut wakers);
+        queue.wake_while(|_| Pick::Wake, &mut wakers);
+        assert!(wakers.is_empty());
+    }
+
+    #[test]
+    fn a_waiter_leaves_from_anywhere_in_the_queue() {
+        let (_c, waker) = counter();
+        let mut queue = WaitQueue::new();
+        let a = pin!(WaitNode::new(1));
+        let b = pin!(WaitNode::new(2));
+        let c = pin!(WaitNode::new(3));
+        queue.park(a.as_ref(), &waker);
+        queue.park(b.as_ref(), &waker);
+        queue.park(c.as_ref(), &waker);
+
+        assert!(unsafe { queue.cancel(b.as_ref()) });
+        assert!(!b.is_parked() && !b.is_woken());
+        assert_eq!(tags(&queue), [1, 3]);
+        assert!(!unsafe { queue.cancel(b.as_ref()) });
+
+        assert!(unsafe { queue.cancel(c.as_ref()) });
+        assert!(unsafe { queue.cancel(a.as_ref()) });
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn parking_again_keeps_the_place_and_takes_the_new_waker() {
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        let mut queue = WaitQueue::new();
+        let a = pin!(WaitNode::new(1));
+        let b = pin!(WaitNode::new(2));
+        queue.park(a.as_ref(), &first_waker);
+        queue.park(b.as_ref(), &first_waker);
+        queue.park(a.as_ref(), &second_waker);
+        assert_eq!(tags(&queue), [1, 2]);
+
+        queue.wake_first().unwrap().wake();
+        assert_eq!((woken(&first), woken(&second)), (0, 1));
+        queue.wake_first().unwrap().wake();
+        assert_eq!((woken(&first), woken(&second)), (1, 1));
+    }
+
+    #[test]
+    fn parking_again_with_the_same_waker_does_not_clone_it() {
+        let (c, waker) = counter();
+        let mut queue = WaitQueue::new();
+        let a = pin!(WaitNode::new(()));
+        queue.park(a.as_ref(), &waker);
+        let held = Arc::strong_count(&c);
+        queue.park(a.as_ref(), &waker);
+        assert_eq!(Arc::strong_count(&c), held);
+        unsafe { queue.cancel(a.as_ref()) };
+    }
+
+    #[test]
+    fn a_woken_waiter_can_park_again_at_the_back() {
+        let (_c, waker) = counter();
+        let mut queue = WaitQueue::new();
+        let a = pin!(WaitNode::new(1));
+        let b = pin!(WaitNode::new(2));
+        queue.park(a.as_ref(), &waker);
+        queue.park(b.as_ref(), &waker);
+        let _ = queue.wake_first();
+        queue.park(a.as_ref(), &waker);
+        assert_eq!(tags(&queue), [2, 1]);
+        let mut wakers = Wakers::new();
+        queue.wake_all(&mut wakers);
+    }
+
+    #[test]
+    fn wake_while_wakes_skips_and_stops_as_told() {
+        let (c, waker) = counter();
+        let mut queue = WaitQueue::new();
+        let nodes = [
+            pin!(WaitNode::new(1)),
+            pin!(WaitNode::new(2)),
+            pin!(WaitNode::new(3)),
+            pin!(WaitNode::new(4)),
+            pin!(WaitNode::new(5)),
+        ];
+        for node in &nodes {
+            queue.park(node.as_ref(), &waker);
+        }
+
+        let mut seen = Vec::new();
+        let mut wakers = Wakers::new();
+        queue.wake_while(
+            |&tag| {
+                seen.push(tag);
+                match tag {
+                    1 | 3 => Pick::Wake,
+                    2 => Pick::Skip,
+                    _ => Pick::Stop,
+                }
+            },
+            &mut wakers,
+        );
+        assert_eq!(seen, [1, 2, 3, 4]);
+        assert_eq!(tags(&queue), [2, 4, 5]);
+        let woken_nodes: Vec<bool> = nodes.iter().map(|node| node.is_woken()).collect();
+        assert_eq!(woken_nodes, [true, false, true, false, false]);
+
+        assert_eq!(wakers.len(), 2);
+        for waker in wakers.drain(..) {
+            waker.wake();
+        }
+        assert_eq!(woken(&c), 2);
+        queue.wake_all(&mut wakers);
+    }
+
+    #[test]
+    fn a_queue_dropped_with_waiters_lets_them_go() {
+        let (_c, waker) = counter();
+        let a = pin!(WaitNode::new(1));
+        let b = pin!(WaitNode::new(2));
+        {
+            let mut queue = WaitQueue::new();
+            queue.park(a.as_ref(), &waker);
+            queue.park(b.as_ref(), &waker);
+        }
+        assert!(!a.is_parked() && !b.is_parked());
+    }
+}

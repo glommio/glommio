@@ -16,12 +16,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use intrusive_collections::{
-    container_of, linked_list::LinkOps, offset_of, Adapter, LinkedList, LinkedListLink, PointerOps,
-};
-
+use crate::sync::wait_queue::{WaitNode, WaitQueue};
 use pin_project::{pin_project, pinned_drop};
-use std::{collections::VecDeque, marker::PhantomPinned, ptr::NonNull};
+use std::collections::VecDeque;
 
 #[derive(Debug)]
 /// Send endpoint to the `local_channel`
@@ -70,6 +67,11 @@ enum WaiterKind {
     Receiver,
 }
 
+/// A waiter's place in one of the channel's two queues. Which of the two is
+/// known from the first time it has to wait.
+type WaiterNode = WaitNode<Cell<Option<WaiterKind>>>;
+type Waiters = WaitQueue<Cell<Option<WaiterKind>>>;
+
 #[pin_project(PinnedDrop)]
 #[derive(Debug)]
 struct Waiter<'a, T, F> {
@@ -95,14 +97,7 @@ where
             poll_fn,
             channel,
 
-            node: WaiterNode {
-                waker: RefCell::new(None),
-                link: LinkedListLink::new(),
-                kind: RefCell::new(None),
-                woken: Cell::new(false),
-
-                _p: PhantomPinned,
-            },
+            node: WaitNode::new(Cell::new(None)),
         }
     }
 }
@@ -115,16 +110,18 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let pinned_node = this.node;
+        let pinned_node = this.node.as_ref();
 
-        pinned_node.woken.set(false);
+        pinned_node.take_woken();
         let result = (this.poll_fn)();
         match result {
             PollResult::Pending(kind) => {
-                *pinned_node.kind.borrow_mut() = Some(kind);
-                *pinned_node.waker.borrow_mut() = Some(cx.waker().clone());
-
-                register_into_waiting_queue(pinned_node, &mut this.channel.state.borrow_mut());
+                pinned_node.tag().set(Some(kind));
+                register_into_waiting_queue(
+                    pinned_node,
+                    &mut this.channel.state.borrow_mut(),
+                    cx.waker(),
+                );
                 Poll::Pending
             }
             PollResult::Ready(result) => {
@@ -135,172 +132,48 @@ where
     }
 }
 
-fn register_into_waiting_queue<T>(node: Pin<&mut WaiterNode>, state: &mut State<T>) {
-    if node.link.is_linked() {
-        return;
-    }
-
-    let kind = node.kind.borrow().expect("Unknown part of the channel");
-    match kind {
-        WaiterKind::Sender => {
-            state
-                .send_waiters
-                .as_mut()
-                .expect("There should be active sender instance for the channel")
-                //it is safe to use unchecked call here because we convert from reference
-                .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
-        }
-        WaiterKind::Receiver => {
-            state
-                .recv_waiters
-                .as_mut()
-                .expect("There should be active receiver instance for the channel")
-                //it is safe to use unchecked call here because we convert from reference
-                .push_back(unsafe { NonNull::new_unchecked(node.get_unchecked_mut()) });
-        }
-    }
+fn register_into_waiting_queue<T>(node: Pin<&WaiterNode>, state: &mut State<T>, waker: &Waker) {
+    let kind = node.tag().get().expect("Unknown part of the channel");
+    state
+        .waiters(kind)
+        .as_mut()
+        .expect("There should be an active instance of that part of the channel")
+        .park(node, waker);
 }
 
-fn remove_from_the_waiting_queue<T>(node: Pin<&mut WaiterNode>, state: &mut State<T>) {
-    if !node.link.is_linked() {
+/// Takes a waiter that is still waiting out of its queue. A waiter parks in
+/// the queue of its kind and its kind never changes, which is what this
+/// relies on.
+fn remove_from_the_waiting_queue<T>(node: Pin<&WaiterNode>, state: &mut State<T>) {
+    if !node.is_parked() {
         return;
     }
 
-    let kind = node.kind.borrow().expect("Unknown part of the channel");
-    let mut cursor = match kind {
-        WaiterKind::Sender => unsafe {
-            state
-                .send_waiters
-                .as_mut()
-                .expect("There should be active sender instance for the channel")
-                .cursor_mut_from_ptr(node.get_unchecked_mut())
-        },
-        WaiterKind::Receiver => unsafe {
-            state
-                .recv_waiters
-                .as_mut()
-                .expect("There should be active receiver instance for the channel")
-                .cursor_mut_from_ptr(node.get_unchecked_mut())
-        },
-    };
-
-    cursor
-        .remove()
-        .expect("Future has to be queue into the waiting queue");
+    let kind = node.tag().get().expect("Unknown part of the channel");
+    let waiters = state
+        .waiters(kind)
+        .as_mut()
+        .expect("There should be an active instance of that part of the channel");
+    unsafe { waiters.cancel(node) };
 }
 
 #[pinned_drop]
 impl<T, F> PinnedDrop for Waiter<'_, T, F> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
-        if this.node.woken.get() {
+        if this.node.is_woken() {
             let kind = this
                 .node
-                .kind
-                .borrow()
+                .tag()
+                .get()
                 .expect("A woken Future has a known kind");
             let waker = this.channel.state.borrow_mut().pass_on_wakeup(kind);
             if let Some(waker) = waker {
                 waker.wake();
             }
-        } else if this.node.link.is_linked() {
-            let pinned_node = this.node;
-            let kind = pinned_node
-                .kind
-                .borrow()
-                .expect("If Future is queued type of the queue has to be specified");
-
-            let mut state = this.channel.state.borrow_mut();
-            let waiters = match kind {
-                WaiterKind::Sender => state
-                    .send_waiters
-                    .as_mut()
-                    .expect("Waiting queue of senders can not be empty"),
-                WaiterKind::Receiver => state
-                    .recv_waiters
-                    .as_mut()
-                    .expect("Waiting queue of receivers can not be empty"),
-            };
-
-            let mut cursor =
-                unsafe { waiters.cursor_mut_from_ptr(pinned_node.get_unchecked_mut()) };
-            cursor
-                .remove()
-                .expect("Future has to be linked into the waiting queue");
+        } else {
+            remove_from_the_waiting_queue(this.node.as_ref(), &mut this.channel.state.borrow_mut());
         }
-    }
-}
-
-#[derive(Debug)]
-struct WaiterNode {
-    waker: RefCell<Option<Waker>>,
-    link: LinkedListLink,
-    kind: RefCell<Option<WaiterKind>>,
-    /// Woken by the other side and unlinked, but not yet polled.
-    woken: Cell<bool>,
-
-    _p: PhantomPinned,
-}
-
-struct WaiterPointerOps;
-
-unsafe impl PointerOps for WaiterPointerOps {
-    type Value = WaiterNode;
-    type Pointer = NonNull<WaiterNode>;
-
-    unsafe fn from_raw(&self, value: *const Self::Value) -> Self::Pointer {
-        NonNull::new(value as *mut Self::Value).expect("Pointer to the value can not be null")
-    }
-
-    fn into_raw(&self, ptr: Self::Pointer) -> *const Self::Value {
-        ptr.as_ptr() as *const Self::Value
-    }
-}
-
-struct WaiterAdapter {
-    pointers_ops: WaiterPointerOps,
-    link_ops: LinkOps,
-}
-
-impl WaiterAdapter {
-    pub const NEW: Self = WaiterAdapter {
-        pointers_ops: WaiterPointerOps,
-        link_ops: LinkOps,
-    };
-}
-
-unsafe impl Adapter for WaiterAdapter {
-    type LinkOps = LinkOps;
-    type PointerOps = WaiterPointerOps;
-
-    unsafe fn get_value(
-        &self,
-        link: <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr,
-    ) -> *const <Self::PointerOps as PointerOps>::Value {
-        container_of!(link.as_ptr(), WaiterNode, link)
-    }
-
-    unsafe fn get_link(
-        &self,
-        value: *const <Self::PointerOps as PointerOps>::Value,
-    ) -> <Self::LinkOps as intrusive_collections::LinkOps>::LinkPtr {
-        if value.is_null() {
-            panic!("Value pointer can not be null");
-        }
-        let ptr = (value as *const u8).add(offset_of!(WaiterNode, link));
-        core::ptr::NonNull::new_unchecked(ptr as *mut _)
-    }
-
-    fn link_ops(&self) -> &Self::LinkOps {
-        &self.link_ops
-    }
-
-    fn link_ops_mut(&mut self) -> &mut Self::LinkOps {
-        &mut self.link_ops
-    }
-
-    fn pointer_ops(&self) -> &Self::PointerOps {
-        &self.pointers_ops
     }
 }
 
@@ -308,11 +181,18 @@ unsafe impl Adapter for WaiterAdapter {
 struct State<T> {
     capacity: ChannelCapacity,
     channel: VecDeque<T>,
-    recv_waiters: Option<LinkedList<WaiterAdapter>>,
-    send_waiters: Option<LinkedList<WaiterAdapter>>,
+    recv_waiters: Option<Waiters>,
+    send_waiters: Option<Waiters>,
 }
 
 impl<T> State<T> {
+    fn waiters(&mut self, kind: WaiterKind) -> &mut Option<Waiters> {
+        match kind {
+            WaiterKind::Sender => &mut self.send_waiters,
+            WaiterKind::Receiver => &mut self.recv_waiters,
+        }
+    }
+
     fn push(&mut self, item: T) -> Result<Option<Waker>, GlommioError<T>> {
         if self.recv_waiters.is_none() {
             Err(GlommioError::Closed(ResourceType::Channel(item)))
@@ -416,8 +296,8 @@ impl<T> LocalChannel<T> {
             state: Rc::new(RefCell::new(State {
                 capacity,
                 channel,
-                send_waiters: Some(LinkedList::new(WaiterAdapter::NEW)),
-                recv_waiters: Some(LinkedList::new(WaiterAdapter::NEW)),
+                send_waiters: Some(WaitQueue::new()),
+                recv_waiters: Some(WaitQueue::new()),
             })),
         };
 
@@ -592,10 +472,8 @@ impl<T> LocalSender<T> {
 }
 
 /// Unlinks the first waiter, marks it woken and returns its waker.
-fn wake_first(ws: &mut Option<LinkedList<WaiterAdapter>>) -> Option<Waker> {
-    let node = unsafe { ws.as_mut()?.pop_front()?.as_ref() };
-    node.woken.set(true);
-    node.waker.borrow_mut().take()
+fn wake_first(ws: &mut Option<Waiters>) -> Option<Waker> {
+    ws.as_mut()?.wake_first()
 }
 
 /// Wakes every waiter in the list `waiters` picks out of the state, one at a
@@ -606,22 +484,18 @@ fn wake_first(ws: &mut Option<LinkedList<WaiterAdapter>>) -> Option<Waker> {
 /// A waker that panics does not stop the drain: the first panic is passed on
 /// once the list is empty, so no waiter is left linked to a channel that is
 /// going away.
-fn wake_up_all<T>(
-    state: &RefCell<State<T>>,
-    waiters: fn(&mut State<T>) -> &mut Option<LinkedList<WaiterAdapter>>,
-) {
+fn wake_up_all<T>(state: &RefCell<State<T>>, waiters: fn(&mut State<T>) -> &mut Option<Waiters>) {
     let mut panicked = None;
     loop {
         let waker = {
             let mut state = state.borrow_mut();
-            let Some(node) = waiters(&mut state).as_mut().and_then(|ws| ws.pop_front()) else {
-                break;
-            };
-            let node = unsafe { node.as_ref() };
-            node.waker
-                .borrow_mut()
-                .take()
-                .expect("Future can not be queued without waker")
+            match waiters(&mut state).as_mut() {
+                Some(waiters) if !waiters.is_empty() => waiters.wake_first(),
+                _ => break,
+            }
+        };
+        let Some(waker) = waker else {
+            continue;
         };
         if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
             panicked.get_or_insert(payload);
@@ -659,14 +533,7 @@ impl<'a, T> ChannelStream<'a, T> {
     fn new(channel: &'a LocalChannel<T>) -> Self {
         ChannelStream {
             channel,
-            node: Box::pin(WaiterNode {
-                waker: RefCell::new(None),
-                link: LinkedListLink::new(),
-                kind: RefCell::new(None),
-                woken: Cell::new(false),
-
-                _p: PhantomPinned,
-            }),
+            node: Box::pin(WaitNode::new(Cell::new(None))),
         }
     }
 }
@@ -676,26 +543,25 @@ impl<T> Stream for ChannelStream<'_, T> {
 
     #[inline]
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.node.woken.set(false);
+        self.node.take_woken();
         let result = self.channel.state.borrow_mut().recv_one();
 
         let this = self.get_mut();
 
         match result {
             PollResult::Pending(kind) => {
-                *this.node.waker.borrow_mut() = Some(cx.waker().clone());
-                *this.node.kind.borrow_mut() = Some(kind);
-
+                this.node.tag().set(Some(kind));
                 register_into_waiting_queue(
-                    this.node.as_mut(),
+                    this.node.as_ref(),
                     &mut this.channel.state.borrow_mut(),
+                    cx.waker(),
                 );
 
                 Poll::Pending
             }
             PollResult::Ready(result) => {
                 remove_from_the_waiting_queue(
-                    this.node.as_mut(),
+                    this.node.as_ref(),
                     &mut this.channel.state.borrow_mut(),
                 );
 
@@ -714,14 +580,14 @@ impl<T> Stream for ChannelStream<'_, T> {
 impl<T> Drop for ChannelStream<'_, T> {
     fn drop(&mut self) {
         let mut state = self.channel.state.borrow_mut();
-        if self.node.woken.get() {
+        if self.node.is_woken() {
             let waker = state.pass_on_wakeup(WaiterKind::Receiver);
             drop(state);
             if let Some(waker) = waker {
                 waker.wake();
             }
         } else {
-            remove_from_the_waiting_queue(self.node.as_mut(), &mut state);
+            remove_from_the_waiting_queue(self.node.as_ref(), &mut state);
         }
     }
 }

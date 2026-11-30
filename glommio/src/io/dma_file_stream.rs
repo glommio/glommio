@@ -5,7 +5,7 @@
 //!
 use crate::{
     io::{read_result::ReadResult, DmaFile, ScheduledSource},
-    sys::DmaBuffer,
+    sys::{DmaBuffer, MAX_RW_COUNT},
     task, ByteSliceMutExt,
 };
 use core::task::Waker;
@@ -27,6 +27,16 @@ use std::{
 };
 
 use crate::Result;
+
+/// Rounds `buffer_size` up to `file`'s Direct I/O alignment, clamped to the
+/// largest aligned size Linux accepts in a single read or write so `align_up`
+/// cannot overflow and full-buffer operations are never cut short by
+/// `MAX_RW_COUNT`.
+fn clamp_buffer_size(file: &DmaFile, buffer_size: usize) -> usize {
+    let max = file.align_down(MAX_RW_COUNT as u64) as usize;
+    let clamped = buffer_size.clamp(1, max);
+    file.align_up(clamped as u64) as usize
+}
 
 #[derive(Debug, Clone)]
 /// Builds a DmaStreamReader, allowing linear access to a Direct I/O [`DmaFile`]
@@ -153,11 +163,13 @@ impl DmaStreamReaderBuilder {
 
     /// Define the buffer size that will be used by the [`DmaStreamReader`]
     ///
+    /// The size is rounded up to the file's Direct I/O alignment and clamped
+    /// to the maximum single-operation size supported by Linux.
+    ///
     /// [`DmaStreamReader`]: struct.DmaStreamReader.html
     #[must_use = "The builder must be built to be useful"]
     pub fn with_buffer_size(mut self, buffer_size: usize) -> Self {
-        let buffer_size = std::cmp::max(buffer_size, 1);
-        self.buffer_size = self.file.align_up(buffer_size as _) as usize;
+        self.buffer_size = clamp_buffer_size(&self.file, buffer_size);
         self
     }
 
@@ -612,11 +624,13 @@ impl DmaStreamWriterBuilder {
 
     /// Define the buffer size that will be used by the [`DmaStreamWriter`]
     ///
+    /// The size is rounded up to the file's Direct I/O alignment and clamped
+    /// to the maximum single-operation size supported by Linux.
+    ///
     /// [`DmaStreamWriter`]: struct.DmaStreamWriter.html
     #[must_use = "The builder must be built to be useful"]
     pub fn with_buffer_size(mut self, buffer_size: usize) -> Self {
-        let buffer_size = std::cmp::max(buffer_size, 1);
-        self.buffer_size = self.file.align_up(buffer_size as _) as usize;
+        self.buffer_size = clamp_buffer_size(&self.file, buffer_size);
         self
     }
 
@@ -3385,6 +3399,36 @@ mod test {
             let written_bytes = crate::executor().io_stats().all_rings().file_writes().1 - before;
             assert_eq!(written_bytes, expected_write);
             assert_eq!(std::fs::read(&filename).unwrap(), data);
+        }
+    );
+
+    file_stream_write_test!(
+        builder_buffer_size_is_clamped_to_max_rw_count,
+        path,
+        _k,
+        filename,
+        file,
+        {
+            let max = file.align_down(MAX_RW_COUNT as u64) as usize;
+            let min = file.align_up(1) as usize;
+            let file = Rc::new(file);
+
+            let reader = DmaStreamReaderBuilder::from_rc(file.clone()).with_buffer_size(usize::MAX);
+            assert_eq!(reader.buffer_size, max);
+            let reader = reader.with_buffer_size(MAX_RW_COUNT + 4096);
+            assert_eq!(reader.buffer_size, max);
+            let reader = reader.with_buffer_size(0);
+            assert_eq!(reader.buffer_size, min);
+
+            drop(reader);
+            let file = Rc::try_unwrap(file).unwrap();
+            let writer = DmaStreamWriterBuilder::new(file).with_buffer_size(usize::MAX);
+            assert_eq!(writer.buffer_size, max);
+            let writer = writer.with_buffer_size(MAX_RW_COUNT + 4096);
+            assert_eq!(writer.buffer_size, max);
+            let writer = writer.with_buffer_size(0);
+            assert_eq!(writer.buffer_size, min);
+            writer.file.close_rc().await.unwrap();
         }
     );
 

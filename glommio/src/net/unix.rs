@@ -441,12 +441,16 @@ impl<B: RxBuf> UnixStream<B> {
     /// indefinitely. An [`Err`] is returned if the zero [`Duration`] is
     /// passed to this method.
     ///
-    /// Changing or clearing an already-armed timeout cancels the current timer
-    /// (including one that has already expired but has not been polled yet) and
-    /// wakes the parked reader so the next poll arms a fresh full duration from
-    /// that poll or continues without a timer. Transitioning from [`None`] to
-    /// `Some(_)` applies to subsequent reads and does not retroactively wake a
-    /// reader that is already parked without a timer. Avoid calling
+    /// Changing or clearing an already-armed timeout cancels the stream's
+    /// current read timer (including one that has already expired but has not
+    /// been polled yet) and wakes the parked reader so the next poll arms a
+    /// fresh full duration from that poll or continues without a timer.
+    /// Transitioning from [`None`] to `Some(_)` applies to subsequent reads and
+    /// does not retroactively wake a reader that is already parked without a
+    /// timer. Live timeout updates affect reads and subsequent
+    /// [`peek`](Self::peek) calls, whereas an already-pending `peek()` keeps
+    /// the duration captured when it was first polled: changing or clearing the
+    /// read timeout does not cancel an in-flight `peek()` timer. Avoid calling
     /// `set_read_timeout` with a changing duration on every poll inside a poll
     /// loop, as each change cancels the armed timer and re-wakes the task.
     ///

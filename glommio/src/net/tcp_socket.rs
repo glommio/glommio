@@ -337,10 +337,15 @@ impl TcpListener {
 
     /// Poll version of [`shared_accept`].
     ///
-    /// Unlike [`shared_accept`], a pending accept operation stays attached to
-    /// the listener until polled to completion, taken over by [`shared_accept`],
-    /// or dropped with the listener. Prefer [`shared_accept`] or [`accept`] when
-    /// cancelling an in-flight accept.
+    /// Unlike a fresh [`shared_accept`] or [`accept`] call (which cancels its
+    /// request when the future is dropped), a pending accept operation started
+    /// by `poll_shared_accept` stays attached to the listener until polled to
+    /// completion, adopted by [`shared_accept`], or dropped with the listener.
+    /// If [`shared_accept`] or [`accept`] adopts a pending `poll_shared_accept`
+    /// request and is dropped while the listener slot is still empty, that
+    /// adopted request is restored to the listener and remains active. Prefer a
+    /// fresh [`shared_accept`] or [`accept`] call when cancelling an in-flight
+    /// accept.
     ///
     /// [`shared_accept`]: TcpListener::shared_accept
     /// [`accept`]: TcpListener::accept
@@ -762,12 +767,16 @@ impl<B: RxBuf> TcpStream<B> {
     /// indefinitely. An [`Err`] is returned if the zero [`Duration`] is
     /// passed to this method.
     ///
-    /// Changing or clearing an already-armed timeout cancels the current timer
-    /// (including one that has already expired but has not been polled yet) and
-    /// wakes the parked reader so the next poll arms a fresh full duration from
-    /// that poll or continues without a timer. Transitioning from [`None`] to
-    /// `Some(_)` applies to subsequent reads and does not retroactively wake a
-    /// reader that is already parked without a timer. Avoid calling
+    /// Changing or clearing an already-armed timeout cancels the stream's
+    /// current read timer (including one that has already expired but has not
+    /// been polled yet) and wakes the parked reader so the next poll arms a
+    /// fresh full duration from that poll or continues without a timer.
+    /// Transitioning from [`None`] to `Some(_)` applies to subsequent reads and
+    /// does not retroactively wake a reader that is already parked without a
+    /// timer. Live timeout updates affect reads and subsequent
+    /// [`peek`](Self::peek) calls, whereas an already-pending `peek()` keeps
+    /// the duration captured when it was first polled: changing or clearing the
+    /// read timeout does not cancel an in-flight `peek()` timer. Avoid calling
     /// `set_read_timeout` with a changing duration on every poll inside a poll
     /// loop, as each change cancels the armed timer and re-wakes the task.
     ///
@@ -3273,16 +3282,34 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(40)))
             .unwrap();
         let s = stream.clone();
+        let polls = Rc::new(Cell::new(0usize));
+        let reader_polls = polls.clone();
         let reader = crate::spawn_local(async move {
             let mut buf = [0u8; 2];
-            let n = poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf))
-                .await
-                .unwrap();
+            let n = poll_fn(|cx| {
+                let poll = Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf);
+                if poll.is_pending() {
+                    reader_polls.set(reader_polls.get() + 1);
+                }
+                poll
+            })
+            .await
+            .unwrap();
             (n, buf)
         });
         Timer::new(Duration::from_millis(10)).await;
+        let before = polls.get();
+        assert!(
+            before >= 1,
+            "reader did not park pending before clearing read_timeout"
+        );
         stream.borrow().set_read_timeout(None).unwrap();
-        Timer::new(Duration::from_millis(80)).await;
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(
+            polls.get() > before,
+            "clearing read_timeout did not wake and re-poll the pending reader"
+        );
+        Timer::new(Duration::from_millis(60)).await;
         peer.write_all(b"ok").await.unwrap();
         let (n, buf) = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
             .await

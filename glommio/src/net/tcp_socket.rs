@@ -295,8 +295,36 @@ impl TcpListener {
     /// [`Send`]: https://doc.rust-lang.org/std/marker/trait.Send.html
     pub async fn shared_accept(&self) -> Result<AcceptedTcpStream> {
         if let Some(source) = self.current_source.take() {
-            let fd = poll_fn(|cx| source.poll_collect_fd_unique(cx)).await?;
-            return Ok(AcceptedTcpStream { fd });
+            /// Restores an adopted `poll_shared_accept` source to the listener
+            /// if this future is dropped before completion, or wakes its
+            /// waiters before dropping it if another source replaced it.
+            struct AdoptedAcceptGuard<'a> {
+                slot: &'a RefCell<Option<Source>>,
+                source: Option<Source>,
+            }
+
+            impl Drop for AdoptedAcceptGuard<'_> {
+                fn drop(&mut self) {
+                    let Some(source) = self.source.take() else {
+                        return;
+                    };
+                    let mut slot = self.slot.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(source);
+                        return;
+                    }
+                    drop(slot);
+                    source.wake_waiters();
+                }
+            }
+
+            let mut guard = AdoptedAcceptGuard {
+                slot: &self.current_source,
+                source: Some(source),
+            };
+            let res = poll_fn(|cx| guard.source.as_ref().unwrap().poll_collect_fd_unique(cx)).await;
+            guard.source = None;
+            return Ok(AcceptedTcpStream { fd: res? });
         }
         let reactor = self.reactor.upgrade().unwrap();
         if let Some(fd) = self.immediate.accept(&reactor, self.listener.as_fd()) {
@@ -734,6 +762,15 @@ impl<B: RxBuf> TcpStream<B> {
     /// indefinitely. An [`Err`] is returned if the zero [`Duration`] is
     /// passed to this method.
     ///
+    /// Changing or clearing an already-armed timeout cancels the current timer
+    /// (including one that has already expired but has not been polled yet) and
+    /// wakes the parked reader so the next poll arms a fresh full duration from
+    /// that poll or continues without a timer. Transitioning from [`None`] to
+    /// `Some(_)` applies to subsequent reads and does not retroactively wake a
+    /// reader that is already parked without a timer. Avoid calling
+    /// `set_read_timeout` with a changing duration on every poll inside a poll
+    /// loop, as each change cancels the armed timer and re-wakes the task.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -756,6 +793,15 @@ impl<B: RxBuf> TcpStream<B> {
     /// If the value specified is [`None`], then write calls will block
     /// indefinitely. An [`Err`] is returned if the zero [`Duration`] is
     /// passed to this method.
+    ///
+    /// Changing or clearing an already-armed timeout cancels the current timer
+    /// (including one that has already expired but has not been polled yet) and
+    /// wakes the parked writer so the next poll arms a fresh full duration from
+    /// that poll or continues without a timer. Transitioning from [`None`] to
+    /// `Some(_)` applies to subsequent writes and does not retroactively wake a
+    /// writer that is already parked without a timer. Avoid calling
+    /// `set_write_timeout` with a changing duration on every poll inside a poll
+    /// loop, as each change cancels the armed timer and re-wakes the task.
     ///
     /// ```no_run
     /// # use glommio::{net::TcpStream, LocalExecutor};
@@ -1222,6 +1268,7 @@ mod tests {
     use rusty_fork::rusty_fork_test;
     use std::{
         cell::Cell,
+        future::Future,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -2994,6 +3041,256 @@ mod tests {
         });
     }
 
+    /// Cancelling an `accept` that adopted an unsubmitted (`Enqueued`) source
+    /// from `poll_shared_accept` restores it to the listener so the waiting
+    /// `poll_shared_accept` task still wakes and accepts the next client.
+    #[test]
+    fn cancelled_adopting_accept_preserves_enqueued_poll_shared_accept_waiter() {
+        test_executor!(async move {
+            let listener = Rc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+            let addr = listener.local_addr().unwrap();
+            let ready = Rc::new(Cell::new(false));
+
+            let l = listener.clone();
+            let ready_b = ready.clone();
+            let task_b = crate::spawn_local(async move {
+                let mut adopted = false;
+                let accepted = poll_fn(|cx| {
+                    let poll = l.poll_shared_accept(cx);
+                    if !adopted {
+                        adopted = true;
+                        assert!(poll.is_pending());
+                        assert!(matches!(
+                            l.current_source
+                                .borrow()
+                                .as_ref()
+                                .unwrap()
+                                .inner
+                                .borrow()
+                                .enqueued
+                                .as_ref()
+                                .map(|e| e.status),
+                            Some(crate::sys::source::EnqueuedStatus::Enqueued)
+                        ));
+                        {
+                            let mut noop_cx = Context::from_waker(std::task::Waker::noop());
+                            let mut adopt =
+                                std::pin::pin!(futures_lite::future::poll_once(l.accept()));
+                            assert!(matches!(
+                                adopt.as_mut().poll(&mut noop_cx),
+                                Poll::Ready(None)
+                            ));
+                        }
+                        assert!(l.current_source.borrow().is_some());
+                        ready_b.set(true);
+                    }
+                    poll
+                })
+                .await
+                .unwrap();
+                let mut stream = accepted.bind_to_executor();
+                let mut buf = [0u8; 2];
+                stream.read_exact(&mut buf).await.unwrap();
+                buf
+            });
+
+            while !ready.get() {
+                futures_lite::future::yield_now().await;
+            }
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(b"ok").await.unwrap();
+
+            let got = crate::timer::timeout(Duration::from_secs(1), async { Ok(task_b.await) })
+                .await
+                .expect("poll_shared_accept task hung after cancelled adopting accept");
+            assert_eq!(&got, b"ok");
+        });
+    }
+
+    /// When `accept` adopts a `poll_shared_accept` source (`S1`), another
+    /// `poll_shared_accept` caller installs a replacement source (`S2`), and
+    /// the adopting `accept` is then dropped, `S1`'s prior waiter is woken so
+    /// both callers accept incoming clients cleanly.
+    #[test]
+    fn cancelled_adopting_accept_with_occupied_slot_wakes_prior_waiter() {
+        LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .preempt_timer(Duration::from_secs(60))
+            .make()
+            .unwrap()
+            .run(async move {
+                let listener = Rc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+                let addr = listener.local_addr().unwrap();
+
+                let b_polled = Rc::new(Cell::new(false));
+                let l_b = listener.clone();
+                let b_flag = b_polled.clone();
+                let task_b = crate::spawn_local(async move {
+                    let accepted = poll_fn(|cx| {
+                        let poll = l_b.poll_shared_accept(cx);
+                        if !b_flag.get() {
+                            assert!(poll.is_pending());
+                            b_flag.set(true);
+                        }
+                        poll
+                    })
+                    .await
+                    .unwrap();
+                    let mut stream = accepted.bind_to_executor();
+                    let mut buf = [0u8; 2];
+                    stream.read_exact(&mut buf).await.unwrap();
+                    buf
+                });
+
+                while !b_polled.get() {
+                    futures_lite::future::yield_now().await;
+                }
+                assert!(matches!(
+                    listener
+                        .current_source
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .inner
+                        .borrow()
+                        .enqueued
+                        .as_ref()
+                        .map(|e| e.status),
+                    Some(crate::sys::source::EnqueuedStatus::Enqueued)
+                ));
+
+                let mut accept_fut = Box::pin(listener.accept());
+                assert!(futures_lite::future::poll_once(&mut accept_fut)
+                    .await
+                    .is_none());
+                assert!(listener.current_source.borrow().is_none());
+
+                let c_polled = Rc::new(Cell::new(false));
+                let l_c = listener.clone();
+                let c_flag = c_polled.clone();
+                let task_c = crate::spawn_local(async move {
+                    let accepted = poll_fn(|cx| {
+                        let poll = l_c.poll_shared_accept(cx);
+                        if !c_flag.get() {
+                            assert!(poll.is_pending());
+                            c_flag.set(true);
+                        }
+                        poll
+                    })
+                    .await
+                    .unwrap();
+                    let mut stream = accepted.bind_to_executor();
+                    let mut buf = [0u8; 2];
+                    stream.read_exact(&mut buf).await.unwrap();
+                    buf
+                });
+
+                while !c_polled.get() {
+                    futures_lite::future::yield_now().await;
+                }
+                assert!(listener.current_source.borrow().is_some());
+
+                drop(accept_fut);
+
+                let mut c1 = TcpStream::connect(addr).await.unwrap();
+                c1.write_all(b"c1").await.unwrap();
+                let mut c2 = TcpStream::connect(addr).await.unwrap();
+                c2.write_all(b"c2").await.unwrap();
+
+                let got_b =
+                    crate::timer::timeout(Duration::from_secs(1), async { Ok(task_b.await) })
+                        .await
+                        .expect("prior poll_shared_accept task hung after occupied-slot drop");
+                let got_c =
+                    crate::timer::timeout(Duration::from_secs(1), async { Ok(task_c.await) })
+                        .await
+                        .expect(
+                            "replacement poll_shared_accept task hung after occupied-slot drop",
+                        );
+                let mut results = [got_b, got_c];
+                results.sort();
+                assert_eq!(results, [*b"c1", *b"c2"]);
+            });
+    }
+
+    /// Exercises shortening, lengthening, and clearing `read_timeout` while a
+    /// read is already pending on `stream`.
+    async fn assert_changing_read_timeout_while_pending_rearms<B: RxBuf + Unpin + 'static>(
+        stream: Rc<RefCell<TcpStream<B>>>,
+        peer: &mut TcpStream,
+    ) {
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let s = stream.clone();
+        let reader = crate::spawn_local(async move {
+            let mut buf = [0u8; 8];
+            poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf)).await
+        });
+        Timer::new(Duration::from_millis(10)).await;
+        let t0 = Instant::now();
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+            .await
+            .expect("pending read hung after shortening read_timeout");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "shortened read_timeout did not fire promptly: {:?}",
+            t0.elapsed()
+        );
+
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .unwrap();
+        let s = stream.clone();
+        let reader = crate::spawn_local(async move {
+            let mut buf = [0u8; 8];
+            poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf)).await
+        });
+        Timer::new(Duration::from_millis(10)).await;
+        let t0 = Instant::now();
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+            .await
+            .expect("pending read hung after lengthening read_timeout");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(100),
+            "lengthened read_timeout fired on old 40ms deadline: {:?}",
+            t0.elapsed()
+        );
+
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .unwrap();
+        let s = stream.clone();
+        let reader = crate::spawn_local(async move {
+            let mut buf = [0u8; 2];
+            let n = poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf))
+                .await
+                .unwrap();
+            (n, buf)
+        });
+        Timer::new(Duration::from_millis(10)).await;
+        stream.borrow().set_read_timeout(None).unwrap();
+        Timer::new(Duration::from_millis(80)).await;
+        peer.write_all(b"ok").await.unwrap();
+        let (n, buf) = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+            .await
+            .expect("cleared read_timeout did not receive late data");
+        assert_eq!(n, 2);
+        assert_eq!(&buf, b"ok");
+    }
+
     /// Changing or clearing `read_timeout` while a read is already pending
     /// wakes the reader so it re-arms with the new deadline or waits without
     /// one, rather than dropping the deadline and hanging silently.
@@ -3004,80 +3301,43 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let mut peer = TcpStream::connect(addr).await.unwrap();
             let stream = Rc::new(RefCell::new(listener.accept().await.unwrap()));
-
-            stream
-                .borrow()
-                .set_read_timeout(Some(Duration::from_millis(300)))
-                .unwrap();
-            let s = stream.clone();
-            let reader = crate::spawn_local(async move {
-                let mut buf = [0u8; 8];
-                poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf)).await
-            });
-            Timer::new(Duration::from_millis(10)).await;
-            let t0 = Instant::now();
-            stream
-                .borrow()
-                .set_read_timeout(Some(Duration::from_millis(30)))
-                .unwrap();
-            let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
-                .await
-                .expect("pending read hung after shortening read_timeout");
-            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert!(
-                t0.elapsed() < Duration::from_millis(200),
-                "shortened read_timeout did not fire promptly: {:?}",
-                t0.elapsed()
-            );
-
-            stream
-                .borrow()
-                .set_read_timeout(Some(Duration::from_millis(40)))
-                .unwrap();
-            let s = stream.clone();
-            let reader = crate::spawn_local(async move {
-                let mut buf = [0u8; 8];
-                poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf)).await
-            });
-            Timer::new(Duration::from_millis(10)).await;
-            let t0 = Instant::now();
-            stream
-                .borrow()
-                .set_read_timeout(Some(Duration::from_millis(150)))
-                .unwrap();
-            let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
-                .await
-                .expect("pending read hung after lengthening read_timeout");
-            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert!(
-                t0.elapsed() >= Duration::from_millis(100),
-                "lengthened read_timeout fired on old 40ms deadline: {:?}",
-                t0.elapsed()
-            );
-
-            stream
-                .borrow()
-                .set_read_timeout(Some(Duration::from_millis(40)))
-                .unwrap();
-            let s = stream.clone();
-            let reader = crate::spawn_local(async move {
-                let mut buf = [0u8; 2];
-                let n = poll_fn(|cx| Pin::new(&mut *s.borrow_mut()).poll_read(cx, &mut buf))
-                    .await
-                    .unwrap();
-                (n, buf)
-            });
-            Timer::new(Duration::from_millis(10)).await;
-            stream.borrow().set_read_timeout(None).unwrap();
-            Timer::new(Duration::from_millis(80)).await;
-            peer.write_all(b"ok").await.unwrap();
-            let (n, buf) =
-                crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
-                    .await
-                    .expect("cleared read_timeout did not receive late data");
-            assert_eq!(n, 2);
-            assert_eq!(&buf, b"ok");
+            assert_changing_read_timeout_while_pending_rearms(stream, &mut peer).await;
         });
+    }
+
+    /// Changing or clearing `read_timeout` while a buffered completion read
+    /// (`rx_source`) is pending wakes the reader to re-arm or clear its timer.
+    #[test]
+    fn changing_read_timeout_while_buffered_read_is_pending_rearms_deadline() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = TcpStream::connect(addr).await.unwrap();
+            let server = listener.accept().await.unwrap().buffered();
+            assert!(!server.multishot_armed());
+            let stream = Rc::new(RefCell::new(server));
+            assert_changing_read_timeout_while_pending_rearms(stream, &mut peer).await;
+        });
+    }
+
+    /// Changing or clearing `read_timeout` while a multishot receive
+    /// (`rx_multi`) is pending wakes the reader to re-arm or clear its timer.
+    #[test]
+    fn changing_read_timeout_while_multishot_read_is_pending_rearms_deadline() {
+        LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut peer = TcpStream::connect(addr).await.unwrap();
+                let server = listener.accept().await.unwrap().buffered();
+                assert!(server.multishot_armed());
+                let stream = Rc::new(RefCell::new(server));
+                assert_changing_read_timeout_while_pending_rearms(stream.clone(), &mut peer).await;
+                assert!(stream.borrow().multishot_armed());
+            });
     }
 
     /// Changing `write_timeout` while a write is already pending wakes the

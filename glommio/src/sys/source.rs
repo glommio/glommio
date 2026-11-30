@@ -475,6 +475,13 @@ impl Source {
         self.inner.borrow_mut().wakers.waiters.push(waker)
     }
 
+    /// Takes all registered waiters from this source and wakes them after
+    /// releasing the inner borrow.
+    pub(crate) fn wake_waiters(&self) {
+        let waiters = self.inner.borrow_mut().wakers.take_waiters();
+        super::wake_all(waiters);
+    }
+
     pub(super) fn is_installed(&self) -> Option<bool> {
         match &self.inner.borrow().source_type {
             SourceType::ForeignNotifier(_, installed) => Some(*installed),

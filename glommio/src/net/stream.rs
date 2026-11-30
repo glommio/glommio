@@ -342,6 +342,17 @@ impl Timeout {
         self.timeout.get()
     }
 
+    /// Updates the configured timeout duration.
+    ///
+    /// When the duration changes, any armed timer handle is taken and cancelled
+    /// (including one that already fired before the task polled again), and if
+    /// the timer was still live its waiter is woken so the next poll arms a
+    /// fresh full duration from that poll or continues without a timer.
+    /// Transitioning `None -> Some(_)` leaves no armed timer to cancel, so it
+    /// applies to subsequent operations and does not retroactively wake a
+    /// waiter parked without a timer. Callers should not invoke this with a
+    /// changing duration on every poll inside a poll loop, as cancelling and
+    /// waking the armed timer on every poll causes a busy spin.
     fn set(&self, dur: Option<Duration>) -> Result<()> {
         if let Some(dur) = dur.as_ref() {
             if dur.as_nanos() == 0 {

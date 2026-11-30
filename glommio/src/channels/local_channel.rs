@@ -10,13 +10,12 @@ use crate::{
 use futures_lite::{stream::Stream, Future};
 use std::{
     cell::RefCell,
-    panic::AssertUnwindSafe,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, Waker},
 };
 
-use crate::sync::wait_queue::{WaitNode, WaitQueue};
+use crate::sync::wait_queue::{wake_each, WaitNode, WaitQueue};
 use pin_project::{pin_project, pinned_drop};
 use std::collections::VecDeque;
 
@@ -391,7 +390,8 @@ impl<T> LocalSender<T> {
     /// [`Other`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.Other
     /// [`io::Error`]: https://doc.rust-lang.org/std/io/struct.Error.html
     pub fn try_send(&self, item: T) -> Result<(), GlommioError<T>> {
-        if let Some(w) = self.channel.state.borrow_mut().push(item)? {
+        let waker = self.channel.state.borrow_mut().push(item)?;
+        if let Some(w) = waker {
             w.wake();
         }
         Ok(())
@@ -483,29 +483,20 @@ fn wake_first(ws: &mut Option<Waiters>) -> Option<Waker> {
 /// is no longer borrowed, so a waker that polls its future on the spot finds
 /// the channel usable and its waiter out of the list.
 ///
-/// A waker that panics does not stop the drain: the first panic is passed on
-/// once the list is empty, so no waiter is left linked to a channel that is
-/// going away.
+/// Delegates to [`wake_each`] so a panicking waker neither stops the drain nor
+/// aborts the process when called while already unwinding.
 fn wake_up_all<T>(state: &RefCell<State<T>>, waiters: fn(&mut State<T>) -> &mut Option<Waiters>) {
-    let mut panicked = None;
-    loop {
-        let waker = {
-            let mut state = state.borrow_mut();
-            match waiters(&mut state).as_mut() {
-                Some(waiters) if !waiters.is_empty() => waiters.dismiss_first(),
-                _ => break,
+    wake_each(|| loop {
+        let mut state = state.borrow_mut();
+        match waiters(&mut state).as_mut() {
+            Some(waiters) if !waiters.is_empty() => {
+                if let Some(waker) = waiters.dismiss_first() {
+                    return Some(waker);
+                }
             }
-        };
-        let Some(waker) = waker else {
-            continue;
-        };
-        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
-            panicked.get_or_insert(payload);
+            _ => return None,
         }
-    }
-    if let Some(payload) = panicked {
-        std::panic::resume_unwind(payload);
-    }
+    });
 }
 
 impl<T> Drop for LocalSender<T> {
@@ -1167,6 +1158,23 @@ mod test {
         );
     }
 
+    /// Guards against `try_send` holding its `RefMut` borrow across `wake()`,
+    /// which made an inline waker polling the receiver panic with
+    /// `BorrowMutError`.
+    #[test]
+    fn a_receiver_polled_inside_try_send_wake_receives_the_item() {
+        let (sender, receiver) = new_bounded(1);
+        let got = Rc::new(Cell::new(None));
+        crate::test_utils::poll_on_wake(enclose! { (got) async move {
+            got.set(Some(receiver.recv().await));
+        }});
+        assert_eq!(got.get(), None);
+
+        sender.try_send(42).unwrap();
+
+        assert_eq!(got.get(), Some(Some(42)));
+    }
+
     rusty_fork_test! {
         /// A waker that polls its receiver on the spot when the sender goes
         /// finds the channel closed, and the waiter behind it is woken too.
@@ -1234,6 +1242,37 @@ mod test {
             let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sender)));
 
             assert!(dropped.is_err(), "the waker's panic was swallowed");
+            assert!(woken.0.load(Ordering::Relaxed), "the second receiver was never woken");
+            let mut cx = Context::from_waker(&waker);
+            assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(None));
+            assert_eq!(behind.as_mut().poll(&mut cx), Poll::Ready(None));
+        }
+
+        /// Guards against a panicking receiver waker aborting the process when
+        /// `LocalSender::drop` runs during stack unwinding.
+        #[test]
+        fn a_panicking_waker_during_unwinding_wakes_waiters_without_aborting() {
+            struct Panics;
+            impl Wake for Panics {
+                fn wake(self: Arc<Self>) {
+                    panic!("this waker panics");
+                }
+            }
+            let (sender, receiver) = new_unbounded::<u32>();
+            let panics = Waker::from(Arc::new(Panics));
+            let (woken, waker) = flagged();
+            let mut first = Box::pin(receiver.recv());
+            let mut behind = Box::pin(receiver.recv());
+            assert!(first.as_mut().poll(&mut Context::from_waker(&panics)).is_pending());
+            assert!(behind.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _held = sender;
+                panic!("outer panic");
+            }))
+            .expect_err("the outer panic was swallowed");
+
+            assert_eq!(err.downcast_ref::<&'static str>().copied(), Some("outer panic"));
             assert!(woken.0.load(Ordering::Relaxed), "the second receiver was never woken");
             let mut cx = Context::from_waker(&waker);
             assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(None));

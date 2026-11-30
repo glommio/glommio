@@ -40,16 +40,10 @@ use std::{
 };
 
 use crate::{
-    sync::wait_queue::{Pick, WaitNode, WaitQueue, Wakers},
+    sync::wait_queue::{wake_all, Pick, WaitNode, WaitQueue, Wakers},
     GlommioError, ResourceType,
 };
 use pin_project::{pin_project, pinned_drop};
-
-fn wake_all(wakers: Wakers) {
-    for waker in wakers {
-        waker.wake();
-    }
-}
 
 /// A type alias for the result of a lock method which can be suspended.
 pub type LockResult<T> = Result<T, GlommioError<()>>;
@@ -261,19 +255,23 @@ impl State {
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockReadGuard<'a, T> {
     rw: &'a RwLock<T>,
-    value_ref: Ref<'a, Option<T>>,
+    value_ref: Option<Ref<'a, Option<T>>>,
 }
 
 impl<T> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.value_ref.as_ref().unwrap()
+        self.value_ref.as_deref().and_then(Option::as_ref).unwrap()
     }
 }
 
 impl<T> Drop for RwLockReadGuard<'_, T> {
+    /// Releases the borrow on the protected value before waking waiters so an
+    /// inline waker that polls a waiting writer can borrow the value without
+    /// panicking.
     fn drop(&mut self) {
+        self.value_ref = None;
         let mut state = self.rw.state.borrow_mut();
         debug_assert!(!state.closed && state.readers > 0);
         state.readers -= 1;
@@ -296,25 +294,32 @@ impl<T> Drop for RwLockReadGuard<'_, T> {
 #[derive(Debug)]
 pub struct RwLockWriteGuard<'a, T> {
     rw: &'a RwLock<T>,
-    value_ref: RefMut<'a, Option<T>>,
+    value_ref: Option<RefMut<'a, Option<T>>>,
 }
 
 impl<T> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.value_ref.as_ref().unwrap()
+        self.value_ref.as_deref().and_then(Option::as_ref).unwrap()
     }
 }
 
 impl<T> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.value_ref.as_mut().unwrap()
+        self.value_ref
+            .as_deref_mut()
+            .and_then(Option::as_mut)
+            .unwrap()
     }
 }
 
 impl<T> Drop for RwLockWriteGuard<'_, T> {
+    /// Releases the mutable borrow on the protected value before waking
+    /// waiters so an inline waker that polls a waiting reader or writer can
+    /// borrow the value without panicking.
     fn drop(&mut self) {
+        self.value_ref = None;
         let mut state = self.rw.state.borrow_mut();
         debug_assert!(!state.closed && state.writers > 0);
         state.writers -= 1;
@@ -422,7 +427,7 @@ impl<T> RwLock<T> {
             if try_result {
                 return Ok(RwLockReadGuard {
                     rw: self,
-                    value_ref: self.value.borrow(),
+                    value_ref: Some(self.value.borrow()),
                 });
             }
 
@@ -431,7 +436,7 @@ impl<T> RwLock<T> {
 
         waiter.await.map(|_| RwLockReadGuard {
             rw: self,
-            value_ref: self.value.borrow(),
+            value_ref: Some(self.value.borrow()),
         })
     }
 
@@ -471,7 +476,7 @@ impl<T> RwLock<T> {
             if try_result {
                 return Ok(RwLockWriteGuard {
                     rw: self,
-                    value_ref: self.value.borrow_mut(),
+                    value_ref: Some(self.value.borrow_mut()),
                 });
             }
 
@@ -481,7 +486,7 @@ impl<T> RwLock<T> {
 
         Ok(RwLockWriteGuard {
             rw: self,
-            value_ref: self.value.borrow_mut(),
+            value_ref: Some(self.value.borrow_mut()),
         })
     }
 
@@ -516,7 +521,7 @@ impl<T> RwLock<T> {
         if try_result {
             return Ok(RwLockReadGuard {
                 rw: self,
-                value_ref: self.value.borrow(),
+                value_ref: Some(self.value.borrow()),
             });
         }
 
@@ -557,7 +562,7 @@ impl<T> RwLock<T> {
         if try_result {
             return Ok(RwLockWriteGuard {
                 rw: self,
-                value_ref: self.value.borrow_mut(),
+                value_ref: Some(self.value.borrow_mut()),
             });
         }
 
@@ -744,9 +749,9 @@ mod test {
     use crate::{sync::rwlock::RwLock, timer::Timer, LocalExecutor};
     use std::time::Duration;
 
-    use crate::sync::Semaphore;
+    use crate::{enclose, sync::Semaphore};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         rc::Rc,
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -1002,6 +1007,117 @@ mod test {
         );
     }
 
+    /// Guards against a panicking reader waker stranding the remaining readers
+    /// already unlinked from the queue when a write guard is dropped.
+    #[test]
+    fn a_panicking_waker_still_wakes_the_remaining_readers() {
+        let rw = RwLock::new(7);
+        let held = rw.try_write().unwrap();
+        let mut first = Box::pin(rw.read());
+        let mut second = Box::pin(rw.read());
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(held)));
+        assert!(released.is_err());
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the second reader was stranded after the first waker panicked"
+        );
+        let Poll::Ready(Ok(guard)) = second.as_mut().poll(&mut Context::from_waker(&waker)) else {
+            panic!("the second reader could not acquire the lock");
+        };
+        assert_eq!(*guard, 7);
+        drop(guard);
+        drop(first);
+    }
+
+    /// Guards against `close` stranding remaining waiters when an earlier
+    /// waiter's waker panics.
+    #[test]
+    fn close_still_wakes_remaining_waiters_when_one_panics() {
+        let rw = RwLock::new(());
+        let guard = rw.try_write().unwrap();
+        let mut first = Box::pin(rw.write());
+        let mut second = Box::pin(rw.write());
+        let mut third = Box::pin(rw.write());
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(third
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        drop(guard);
+        let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rw.close()));
+        assert!(closed.is_err());
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the third waiter was never woken by close"
+        );
+        assert!(matches!(
+            third.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(GlommioError::Closed(ResourceType::RwLock)))
+        ));
+    }
+
+    /// Guards against a panicking reader waker aborting the process when a
+    /// write guard drops during stack unwinding.
+    #[test]
+    fn a_panicking_waker_during_unwinding_wakes_waiters_without_aborting() {
+        let rw = RwLock::new(11u32);
+        let held = rw.try_write().unwrap();
+        let mut first = Box::pin(rw.read());
+        let mut second = Box::pin(rw.read());
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = held;
+            panic!("outer panic");
+        }))
+        .expect_err("the outer panic was swallowed");
+        assert_eq!(
+            err.downcast_ref::<&'static str>().copied(),
+            Some("outer panic")
+        );
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the second reader was never woken during unwinding"
+        );
+        let Poll::Ready(Ok(guard)) = second.as_mut().poll(&mut Context::from_waker(&waker)) else {
+            panic!("the second reader could not acquire the lock");
+        };
+        assert_eq!(*guard, 11);
+        drop(guard);
+        drop(first);
+        rw.close().unwrap();
+    }
+
     thread_local! {
         static WATCHED: RefCell<Option<Rc<RwLock<()>>>> = const { RefCell::new(None) };
     }
@@ -1038,6 +1154,71 @@ mod test {
         drop(writer);
 
         WATCHED.with(|l| l.borrow_mut().take());
+    }
+
+    /// Guards against `RwLockReadGuard::drop` holding its `Ref` on the value
+    /// across `wake_all`, which made an inline waker polling a waiting writer
+    /// panic with `BorrowMutError` and leak the writer count.
+    #[test]
+    fn a_writer_polled_inside_read_guard_drop_acquires_the_lock() {
+        let rw = Rc::new(RwLock::new(1u32));
+        let reading = rw.try_read().unwrap();
+        let done = Rc::new(Cell::new(false));
+        crate::test_utils::poll_on_wake(enclose! { (rw, done) async move {
+            let mut writing = rw.write().await.unwrap();
+            *writing = 2;
+            done.set(true);
+        }});
+        assert!(!done.get());
+
+        drop(reading);
+
+        assert!(done.get());
+        assert_eq!(*rw.try_read().unwrap(), 2);
+        rw.close().unwrap();
+    }
+
+    /// Guards against `RwLockWriteGuard::drop` holding its `RefMut` on the
+    /// value across `wake_all`, which made an inline waker polling a waiting
+    /// reader panic with `BorrowError` and leak the reader count.
+    #[test]
+    fn a_reader_polled_inside_write_guard_drop_acquires_the_lock() {
+        let rw = Rc::new(RwLock::new(1u32));
+        let mut writing = rw.try_write().unwrap();
+        *writing = 9;
+        let seen = Rc::new(Cell::new(None));
+        crate::test_utils::poll_on_wake(enclose! { (rw, seen) async move {
+            let reading = rw.read().await.unwrap();
+            seen.set(Some(*reading));
+        }});
+        assert_eq!(seen.get(), None);
+
+        drop(writing);
+
+        assert_eq!(seen.get(), Some(9));
+        rw.close().unwrap();
+    }
+
+    /// Guards against `RwLockWriteGuard::drop` holding its `RefMut` on the
+    /// value across `wake_all`, which made an inline waker polling a waiting
+    /// writer panic with `BorrowMutError` and leak the writer count.
+    #[test]
+    fn a_writer_polled_inside_write_guard_drop_acquires_the_lock() {
+        let rw = Rc::new(RwLock::new(1u32));
+        let writing = rw.try_write().unwrap();
+        let done = Rc::new(Cell::new(false));
+        crate::test_utils::poll_on_wake(enclose! { (rw, done) async move {
+            let mut next = rw.write().await.unwrap();
+            *next = 5;
+            done.set(true);
+        }});
+        assert!(!done.get());
+
+        drop(writing);
+
+        assert!(done.get());
+        assert_eq!(*rw.try_read().unwrap(), 5);
+        rw.close().unwrap();
     }
 
     #[test]

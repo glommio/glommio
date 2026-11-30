@@ -5,7 +5,7 @@
 //!
 use crate::{
     error::{GlommioError, ResourceType},
-    sync::wait_queue::{Pick, WaitNode, WaitQueue, Wakers},
+    sync::wait_queue::{wake_all, Pick, WaitNode, WaitQueue, Wakers},
 };
 use std::{
     cell::RefCell,
@@ -216,9 +216,7 @@ fn process_wakes(sem: &Semaphore, units: u64) {
             &mut wakers,
         );
     }
-    for waker in wakers {
-        waker.wake();
-    }
+    wake_all(wakers);
 }
 
 /// An implementation of semaphore that doesn't use helper threads,
@@ -558,9 +556,7 @@ impl Semaphore {
     /// ```
     pub fn close(&self) {
         let wakers = self.state.borrow_mut().close();
-        for waker in wakers {
-            waker.wake();
-        }
+        wake_all(wakers);
     }
 
     /// Whether the semaphore has been closed, by [`close`] or by
@@ -1046,6 +1042,68 @@ mod test {
             sem.state.borrow().waiters.is_empty(),
             "a dropped waiter is still linked"
         );
+    }
+
+    /// Guards against a panicking waker stranding the remaining waiters
+    /// already unlinked by `signal`.
+    #[test]
+    fn a_panicking_waker_still_wakes_remaining_signalled_waiters() {
+        let sem = Semaphore::new(0);
+        let mut first = Box::pin(sem.acquire(1));
+        let mut second = Box::pin(sem.acquire(1));
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let signalled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sem.signal(2)));
+        assert!(signalled.is_err());
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the second waiter was stranded after the first waker panicked"
+        );
+        assert!(matches!(
+            second.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(()))
+        ));
+        drop(first);
+    }
+
+    /// Guards against `close` stranding remaining waiters when an earlier
+    /// waiter's waker panics.
+    #[test]
+    fn close_still_wakes_remaining_waiters_when_one_panics() {
+        let sem = Semaphore::new(0);
+        let mut first = Box::pin(sem.acquire(1));
+        let mut second = Box::pin(sem.acquire(1));
+        let panics = Waker::from(Arc::new(Panics));
+        let (woken, waker) = flagged();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sem.close()));
+        assert!(closed.is_err());
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the second waiter was never woken by close"
+        );
+        assert!(matches!(
+            second.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(GlommioError::Closed(ResourceType::Semaphore { .. })))
+        ));
+        drop(first);
     }
 
     thread_local! {

@@ -122,6 +122,7 @@ impl SemaphoreState {
 
     /// Unlinks every waiter and returns their wakers, to be woken once the
     /// state is no longer borrowed.
+    #[must_use = "the waiters are unlinked but not woken until these are called"]
     fn close(&mut self) -> Wakers {
         self.closed = true;
 

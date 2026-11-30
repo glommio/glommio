@@ -36,7 +36,7 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
 use crate::{
@@ -135,9 +135,6 @@ struct State {
     // Number of granted read accesses
     readers: u32,
 
-    // Number of queued requests to get write access
-    queued_writers: u32,
-
     waiters_queue: WaitQueue<WaiterKind>,
     /// Set only by `close`, which refuses while any guard is live, so no
     /// guard ever sees it set.
@@ -155,16 +152,7 @@ impl<'a, T> Waiter<'a, T> {
     /// Takes a waiter that is still waiting out of the queue. A waiter only
     /// ever parks in its own lock's queue, which is what this relies on.
     fn remove_from_waiting_queue(node: Pin<&WaitNode<WaiterKind>>, rw: &mut State) {
-        if unsafe { rw.waiters_queue.cancel(node) } && *node.tag() == WaiterKind::Writer {
-            rw.queued_writers -= 1;
-        }
-    }
-
-    fn register_in_waiting_queue(node: Pin<&WaitNode<WaiterKind>>, rw: &mut State, waker: &Waker) {
-        if !node.is_parked() && *node.tag() == WaiterKind::Writer {
-            rw.queued_writers += 1;
-        }
-        rw.waiters_queue.park(node, waker);
+        unsafe { rw.waiters_queue.cancel(node) };
     }
 }
 
@@ -185,7 +173,7 @@ impl<T> Future for Waiter<'_, T> {
             Self::remove_from_waiting_queue(pinned_node, &mut rw);
             Poll::Ready(Ok(()))
         } else {
-            Self::register_in_waiting_queue(pinned_node, &mut rw, cx.waker());
+            rw.waiters_queue.park(pinned_node, cx.waker());
             Poll::Pending
         };
         if was_woken && polled.is_pending() {
@@ -222,7 +210,6 @@ impl State {
         State {
             writers: 0,
             readers: 0,
-            queued_writers: 0,
             closed: false,
 
             waiters_queue: WaitQueue::new(),
@@ -643,7 +630,7 @@ impl<T> RwLock<T> {
         state.closed = true;
 
         let mut wakers = Wakers::new();
-        Self::wake_up_all_fibers(&mut state, &mut wakers);
+        state.waiters_queue.wake_all(&mut wakers);
         drop(state);
         wake_all(wakers);
         Ok(())
@@ -690,41 +677,22 @@ impl<T> RwLock<T> {
     /// Unlinks the waiters to wake and returns their wakers, to be woken once
     /// the state is no longer borrowed: a waker can then neither leave its
     /// waiter linked nor find the lock borrowed.
+    ///
+    /// Waiters are woken in the order they asked for the lock. With the lock
+    /// free, that is every reader up to the first writer and that writer.
+    /// With readers holding it, only the readers before the first writer.
+    /// With a writer holding it, nobody.
+    #[must_use = "the waiters are unlinked but not woken until these are called"]
     fn wake_up_fibers(rw: &mut State) -> Wakers {
         let mut wakers = Wakers::new();
-        if rw.waiters_queue.is_empty() {
+        if rw.waiters_queue.is_empty() || rw.writers > 0 {
             return wakers;
         }
-        // Created with assumption in mind that waker will trigger delayed execution of
-        // fibers such behaviour supports users intuition about tasks.
-
-        // All tasks waked up in the fair order (in the order of acquiring of the lock)
-        // if that matters. That allows to avoid lock starvation as much as
-        // possible.
-        if rw.readers == 0 && rw.writers == 0 {
-            if rw.queued_writers == 0 {
-                // Only readers are waiting in the queue and no one holding a lock
-                // wake up all of them
-                Self::wake_up_all_fibers(rw, &mut wakers);
-            } else {
-                // There are some writers waiting into the queue so wake up all readers and
-                // single writer no one holding the lock, so likely they will be
-                // executed in order so all will have a chance to proceed
-                Self::wake_up_readers_and_first_writer(rw, &mut wakers);
-            }
-        } else if rw.writers == 0 {
-            if rw.queued_writers == 0 {
-                // Only readers in the waiting queue and some readers holding the lock
-                // wake up all of them
-                Self::wake_up_all_fibers(rw, &mut wakers);
-            } else {
-                // There are both readers and writers in the queue
-                // so only readers are awakened
-                Self::wake_up_all_readers_till_first_writer(rw, &mut wakers);
-            }
+        if rw.readers == 0 {
+            Self::wake_up_readers_and_first_writer(rw, &mut wakers);
+        } else {
+            Self::wake_up_all_readers_till_first_writer(rw, &mut wakers);
         }
-        // The only option left that some writers still holding the lock
-        // so no reason to try to wake up anyone.
         wakers
     }
 
@@ -750,14 +718,6 @@ impl<T> RwLock<T> {
             },
             wakers,
         );
-        if writer_woken {
-            rw.queued_writers -= 1;
-        }
-    }
-
-    fn wake_up_all_fibers(rw: &mut State, wakers: &mut Wakers) {
-        rw.waiters_queue.wake_all(wakers);
-        rw.queued_writers = 0;
     }
 }
 
@@ -790,7 +750,7 @@ mod test {
             atomic::{AtomicBool, Ordering},
             Arc,
         },
-        task::Wake,
+        task::{Wake, Waker},
     };
 
     #[derive(Eq, PartialEq, Debug)]
@@ -853,6 +813,53 @@ mod test {
 
     fn ready<F: Future>(f: Pin<&mut F>) -> bool {
         f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+    }
+
+    #[test]
+    fn a_writer_is_not_woken_while_a_reader_still_holds_the_lock() {
+        let rw = RwLock::new(());
+        let first = rw.try_read().unwrap();
+        let second = rw.try_read().unwrap();
+        let mut writer = Box::pin(rw.write());
+        let (woken, waker) = flagged();
+        assert!(writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        drop(first);
+        assert!(
+            !woken.0.load(Ordering::Relaxed),
+            "the writer was woken for a lock a reader still holds"
+        );
+        drop(second);
+        assert!(woken.0.load(Ordering::Relaxed));
+        drop(writer);
+    }
+
+    #[test]
+    fn a_woken_writer_that_finds_a_writer_holding_the_lock_wakes_nobody() {
+        let rw = RwLock::new(());
+        let held = rw.try_write().unwrap();
+        let mut writer = Box::pin(rw.write());
+        let mut reader = Box::pin(rw.read());
+        let (woken, waker) = flagged();
+        assert!(!ready(writer.as_mut()));
+        assert!(reader
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        drop(held);
+        let barged = rw.try_write().unwrap();
+        assert!(!ready(writer.as_mut()));
+        assert!(
+            !woken.0.load(Ordering::Relaxed),
+            "the reader was woken for a lock a writer holds"
+        );
+        drop(reader);
+        drop(writer);
+        drop(barged);
     }
 
     #[test]
@@ -1033,83 +1040,6 @@ mod test {
                 "a waiter was never woken by close"
             );
         }
-    }
-
-    /// The writer count the lock keeps, beside the number of writers
-    /// actually linked in its queue. The two must agree.
-    fn queued_writers<T>(rw: &RwLock<T>) -> (u32, u32) {
-        let state = rw.state.borrow();
-        let linked = state
-            .waiters_queue
-            .tags()
-            .filter(|kind| **kind == WaiterKind::Writer)
-            .count();
-        (state.queued_writers, linked as u32)
-    }
-
-    /// Guards against a writer dropped while queued still being counted
-    /// as queued.
-    #[test]
-    fn a_cancelled_queued_writer_is_no_longer_counted() {
-        let rw = RwLock::new(());
-        let _reading = rw.try_read().unwrap();
-        let mut writer = Box::pin(rw.write());
-        assert!(!ready(writer.as_mut()));
-        assert_eq!(queued_writers(&rw), (1, 1));
-        drop(writer);
-        assert_eq!(queued_writers(&rw), (0, 0));
-    }
-
-    /// Guards against a queued writer that takes the lock before it is
-    /// woken, as a spurious poll from `select!` or `join!` lets it, still
-    /// being counted as queued.
-    #[test]
-    fn a_queued_writer_that_takes_the_lock_unwoken_is_no_longer_counted() {
-        let rw = RwLock::new(());
-        let writing = rw.try_write().unwrap();
-        let mut first = Box::pin(rw.write());
-        let mut second = Box::pin(rw.write());
-        assert!(!ready(first.as_mut()));
-        assert!(!ready(second.as_mut()));
-        drop(writing);
-        assert_eq!(queued_writers(&rw), (1, 1));
-        assert!(ready(second.as_mut()));
-        drop(first);
-        assert_eq!(queued_writers(&rw), (0, 0));
-    }
-
-    /// Guards against the writers a close unlinks still being counted as
-    /// queued.
-    #[test]
-    fn a_writer_queued_at_close_is_no_longer_counted() {
-        let rw = RwLock::new(());
-        let writing = rw.try_write().unwrap();
-        let mut first = Box::pin(rw.write());
-        let mut second = Box::pin(rw.write());
-        assert!(!ready(first.as_mut()));
-        assert!(!ready(second.as_mut()));
-        drop(writing);
-        rw.close().unwrap();
-        assert_eq!(queued_writers(&rw), (0, 0));
-    }
-
-    /// Guards against counting a writer out twice: once when a release
-    /// wakes and unlinks it, and again when it is dropped before it runs.
-    #[test]
-    fn a_woken_writer_dropped_before_it_runs_is_counted_out_once() {
-        let rw = RwLock::new(());
-        let reading = rw.try_read().unwrap();
-        let mut first = Box::pin(rw.write());
-        let mut second = Box::pin(rw.write());
-        assert!(!ready(first.as_mut()));
-        assert!(!ready(second.as_mut()));
-        assert_eq!(queued_writers(&rw), (2, 2));
-        drop(reading);
-        assert_eq!(queued_writers(&rw), (1, 1));
-        drop(first);
-        assert_eq!(queued_writers(&rw), (0, 0));
-        drop(second);
-        assert_eq!(queued_writers(&rw), (0, 0));
     }
 
     #[test]

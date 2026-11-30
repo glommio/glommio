@@ -11,7 +11,13 @@
 //! that future is free to park again or to wake others.
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
 use smallvec::SmallVec;
-use std::{cell::Cell, fmt, marker::PhantomPinned, pin::Pin, task::Waker};
+use std::{
+    cell::Cell,
+    fmt,
+    marker::{PhantomData, PhantomPinned},
+    pin::Pin,
+    task::Waker,
+};
 
 /// The wakers of the waiters one operation woke.
 pub(crate) type Wakers = SmallVec<[Waker; 4]>;
@@ -28,12 +34,16 @@ pub(crate) enum Pick {
 
 /// One future's place in a [`WaitQueue`], with what the queue's owner needs
 /// to know about the waiter in `T`.
+///
+/// A node stays on the thread of its queue, which writes to it while it is
+/// parked, so it is not `Send` whatever `T` is.
 pub(crate) struct WaitNode<T = ()> {
     link: LinkedListLink,
     waker: Cell<Option<Waker>>,
     woken: Cell<bool>,
     tag: T,
     _pin: PhantomPinned,
+    _not_send: PhantomData<*const ()>,
 }
 
 intrusive_adapter!(NodeAdapter<T> = UnsafeRef<WaitNode<T>>: WaitNode<T> { link => LinkedListLink });
@@ -46,6 +56,7 @@ impl<T> WaitNode<T> {
             woken: Cell::new(false),
             tag,
             _pin: PhantomPinned,
+            _not_send: PhantomData,
         }
     }
 
@@ -64,14 +75,17 @@ impl<T> WaitNode<T> {
     }
 
     /// Takes `waker` in place of the one a waiting node holds, unless that
-    /// one wakes the same task already.
+    /// one wakes the same task already. The node holds a waker throughout:
+    /// the old one goes only once the new one is cloned, so a clone that
+    /// panics leaves the node as it was.
     #[inline(never)]
     fn keep_waiting(&self, waker: &Waker) {
-        let waker = match self.waker.take() {
-            Some(old) if old.will_wake(waker) => old,
-            _ => waker.clone(),
-        };
-        self.waker.set(Some(waker));
+        let old = self.waker.take();
+        let same = matches!(&old, Some(old) if old.will_wake(waker));
+        self.waker.set(old);
+        if !same {
+            self.waker.set(Some(waker.clone()));
+        }
     }
 
     /// Whether the node was woken since this was last asked.
@@ -126,11 +140,15 @@ impl<T> WaitQueue<T> {
     /// Makes `node` wait at the back of the queue, to be woken through
     /// `waker`. A node already waiting keeps its place and takes the waker.
     ///
+    /// A node that was woken says so, through [`WaitNode::take_woken`],
+    /// before it waits again.
+    ///
     /// The queue keeps a pointer to the node. That is sound because a pinned
-    /// node stays where it is until it is dropped, and a node refuses to be
-    /// dropped while parked.
+    /// node stays where it is until it is dropped, a node refuses to be
+    /// dropped while parked, and a node cannot leave the queue's thread.
     pub(crate) fn park(&mut self, node: Pin<&WaitNode<T>>, waker: &Waker) {
         let node = node.get_ref();
+        debug_assert!(!node.woken.get(), "a woken node parked again unasked");
         if node.link.is_linked() {
             return node.keep_waiting(waker);
         }
@@ -309,6 +327,38 @@ mod test {
         assert_eq!((woken(&first), woken(&second)), (1, 1));
     }
 
+    trait AmbiguousIfSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    /// Does not compile if a node of a `Send` tag is `Send`.
+    #[test]
+    fn a_node_is_never_send() {
+        <WaitNode<u64> as AmbiguousIfSend<_>>::check();
+    }
+
+    #[test]
+    fn a_waker_that_cannot_be_cloned_leaves_a_waiting_node_its_old_one() {
+        use std::task::{RawWaker, RawWakerVTable};
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|_| panic!("no clone"), |_| {}, |_| {}, |_| {});
+        let unclonable = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+
+        let (c, waker) = counter();
+        let a = pin!(WaitNode::new(()));
+        let mut queue = WaitQueue::new();
+        queue.park(a.as_ref(), &waker);
+        let parked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue.park(a.as_ref(), &unclonable)
+        }));
+        assert!(parked.is_err());
+
+        queue.wake_first().expect("the node lost its waker").wake();
+        assert_eq!(woken(&c), 1);
+    }
+
     thread_local! {
         static CLONES: Cell<usize> = const { Cell::new(0) };
     }
@@ -349,6 +399,7 @@ mod test {
         queue.park(a.as_ref(), &waker);
         queue.park(b.as_ref(), &waker);
         let _ = queue.wake_first();
+        assert!(a.take_woken());
         queue.park(a.as_ref(), &waker);
         assert_eq!(tags(&queue), [2, 1]);
         let mut wakers = Wakers::new();

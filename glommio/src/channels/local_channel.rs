@@ -9,7 +9,7 @@ use crate::{
 };
 use futures_lite::{stream::Stream, Future};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     panic::AssertUnwindSafe,
     pin::Pin,
     rc::Rc,
@@ -68,9 +68,9 @@ enum WaiterKind {
 }
 
 /// A waiter's place in one of the channel's two queues. Which of the two is
-/// known from the first time it has to wait.
-type WaiterNode = WaitNode<Cell<Option<WaiterKind>>>;
-type Waiters = WaitQueue<Cell<Option<WaiterKind>>>;
+/// settled when the waiter is made, so it only ever parks in that one.
+type WaiterNode = WaitNode<WaiterKind>;
+type Waiters = WaitQueue<WaiterKind>;
 
 #[pin_project(PinnedDrop)]
 #[derive(Debug)]
@@ -84,7 +84,7 @@ struct Waiter<'a, T, F> {
 
 #[derive(Debug)]
 enum PollResult<T> {
-    Pending(WaiterKind),
+    Pending,
     Ready(T),
 }
 
@@ -92,12 +92,12 @@ impl<'a, T, F, R> Waiter<'a, T, F>
 where
     F: FnMut() -> PollResult<R>,
 {
-    fn new(poll_fn: F, channel: &'a LocalChannel<T>) -> Self {
+    fn new(kind: WaiterKind, poll_fn: F, channel: &'a LocalChannel<T>) -> Self {
         Waiter {
             poll_fn,
             channel,
 
-            node: WaitNode::new(Cell::new(None)),
+            node: WaitNode::new(kind),
         }
     }
 }
@@ -115,8 +115,7 @@ where
         pinned_node.take_woken();
         let result = (this.poll_fn)();
         match result {
-            PollResult::Pending(kind) => {
-                pinned_node.tag().set(Some(kind));
+            PollResult::Pending => {
                 register_into_waiting_queue(
                     pinned_node,
                     &mut this.channel.state.borrow_mut(),
@@ -125,7 +124,7 @@ where
                 Poll::Pending
             }
             PollResult::Ready(result) => {
-                remove_from_the_waiting_queue(pinned_node, &mut this.channel.state.borrow_mut());
+                remove_from_the_waiting_queue(pinned_node, &this.channel.state);
                 Poll::Ready(result)
             }
         }
@@ -133,25 +132,24 @@ where
 }
 
 fn register_into_waiting_queue<T>(node: Pin<&WaiterNode>, state: &mut State<T>, waker: &Waker) {
-    let kind = node.tag().get().expect("Unknown part of the channel");
     state
-        .waiters(kind)
+        .waiters(*node.tag())
         .as_mut()
         .expect("There should be an active instance of that part of the channel")
         .park(node, waker);
 }
 
-/// Takes a waiter that is still waiting out of its queue. A waiter parks in
-/// the queue of its kind and its kind never changes, which is what this
-/// relies on.
-fn remove_from_the_waiting_queue<T>(node: Pin<&WaiterNode>, state: &mut State<T>) {
+/// Takes a waiter that is still waiting out of its queue, and leaves the
+/// state alone if it is not waiting. A waiter parks in the queue of its
+/// kind, which is what this relies on.
+fn remove_from_the_waiting_queue<T>(node: Pin<&WaiterNode>, state: &RefCell<State<T>>) {
     if !node.is_parked() {
         return;
     }
 
-    let kind = node.tag().get().expect("Unknown part of the channel");
+    let mut state = state.borrow_mut();
     let waiters = state
-        .waiters(kind)
+        .waiters(*node.tag())
         .as_mut()
         .expect("There should be an active instance of that part of the channel");
     unsafe { waiters.cancel(node) };
@@ -162,17 +160,13 @@ impl<T, F> PinnedDrop for Waiter<'_, T, F> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         if this.node.is_woken() {
-            let kind = this
-                .node
-                .tag()
-                .get()
-                .expect("A woken Future has a known kind");
+            let kind = *this.node.tag();
             let waker = this.channel.state.borrow_mut().pass_on_wakeup(kind);
             if let Some(waker) = waker {
                 waker.wake();
             }
         } else {
-            remove_from_the_waiting_queue(this.node.as_ref(), &mut this.channel.state.borrow_mut());
+            remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
         }
     }
 }
@@ -228,7 +222,7 @@ impl<T> State<T> {
         if !self.is_full() || self.recv_waiters.is_none() {
             PollResult::Ready(())
         } else {
-            PollResult::Pending(WaiterKind::Sender)
+            PollResult::Pending
         }
     }
 
@@ -237,7 +231,7 @@ impl<T> State<T> {
             Some(item) => PollResult::Ready(Some((item, wake_first(&mut self.send_waiters)))),
             None => {
                 if self.send_waiters.is_some() {
-                    PollResult::Pending(WaiterKind::Receiver)
+                    PollResult::Pending
                 } else {
                     PollResult::Ready(None)
                 }
@@ -417,7 +411,7 @@ impl<T> LocalSender<T> {
     ///
     /// [`try_send`]: struct.LocalSender.html#method.try_send
     pub async fn send(&self, item: T) -> Result<(), GlommioError<T>> {
-        Waiter::new(|| self.wait_for_room(), &self.channel).await;
+        Waiter::new(WaiterKind::Sender, || self.wait_for_room(), &self.channel).await;
         self.try_send(item)
     }
 
@@ -533,7 +527,7 @@ impl<'a, T> ChannelStream<'a, T> {
     fn new(channel: &'a LocalChannel<T>) -> Self {
         ChannelStream {
             channel,
-            node: Box::pin(WaitNode::new(Cell::new(None))),
+            node: Box::pin(WaitNode::new(WaiterKind::Receiver)),
         }
     }
 }
@@ -549,8 +543,7 @@ impl<T> Stream for ChannelStream<'_, T> {
         let this = self.get_mut();
 
         match result {
-            PollResult::Pending(kind) => {
-                this.node.tag().set(Some(kind));
+            PollResult::Pending => {
                 register_into_waiting_queue(
                     this.node.as_ref(),
                     &mut this.channel.state.borrow_mut(),
@@ -560,10 +553,7 @@ impl<T> Stream for ChannelStream<'_, T> {
                 Poll::Pending
             }
             PollResult::Ready(result) => {
-                remove_from_the_waiting_queue(
-                    this.node.as_ref(),
-                    &mut this.channel.state.borrow_mut(),
-                );
+                remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
 
                 Poll::Ready(result.map(|(ret, mw)| {
                     if let Some(waker) = mw {
@@ -579,15 +569,17 @@ impl<T> Stream for ChannelStream<'_, T> {
 
 impl<T> Drop for ChannelStream<'_, T> {
     fn drop(&mut self) {
-        let mut state = self.channel.state.borrow_mut();
         if self.node.is_woken() {
-            let waker = state.pass_on_wakeup(WaiterKind::Receiver);
-            drop(state);
+            let waker = self
+                .channel
+                .state
+                .borrow_mut()
+                .pass_on_wakeup(WaiterKind::Receiver);
             if let Some(waker) = waker {
                 waker.wake();
             }
         } else {
-            remove_from_the_waiting_queue(self.node.as_ref(), &mut state);
+            remove_from_the_waiting_queue(self.node.as_ref(), &self.channel.state);
         }
     }
 }
@@ -623,7 +615,7 @@ impl<T> LocalReceiver<T> {
     /// [`next`]: https://docs.rs/futures-lite/2.6.0/futures_lite/stream/trait.StreamExt.html#method.next
     /// [`Rc`]: https://doc.rust-lang.org/std/rc/struct.Rc.html
     pub async fn recv(&self) -> Option<T> {
-        Waiter::new(|| self.recv_one(), &self.channel).await
+        Waiter::new(WaiterKind::Receiver, || self.recv_one(), &self.channel).await
     }
 
     /// Converts receiver into the ['Stream'] instance.
@@ -664,14 +656,14 @@ impl<T> LocalReceiver<T> {
         match self.recv_one() {
             PollResult::Ready(Some(item)) => Ok(item),
             PollResult::Ready(None) => Err(TryRecvError::Closed),
-            PollResult::Pending(_) => Err(TryRecvError::Empty),
+            PollResult::Pending => Err(TryRecvError::Empty),
         }
     }
 
     fn recv_one(&self) -> PollResult<Option<T>> {
         let result = self.channel.state.borrow_mut().recv_one();
         match result {
-            PollResult::Pending(kind) => PollResult::Pending(kind),
+            PollResult::Pending => PollResult::Pending,
             PollResult::Ready(opt) => PollResult::Ready(opt.map(|(ret, mw)| {
                 if let Some(w) = mw {
                     w.wake();
@@ -690,6 +682,7 @@ mod test {
     use futures_lite::stream::{self, StreamExt};
     use rusty_fork::rusty_fork_test;
     use std::{
+        cell::Cell,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -904,6 +897,19 @@ mod test {
         assert!(is_closed(
             send.as_mut().poll(&mut Context::from_waker(&waker))
         ));
+    }
+
+    #[test]
+    fn a_waiter_that_is_not_waiting_goes_without_touching_the_state() {
+        let (_sender, receiver) = new_unbounded::<u8>();
+        let waiter = Waiter::new(
+            WaiterKind::Receiver,
+            || PollResult::Ready(()),
+            &receiver.channel,
+        );
+        let borrowed = receiver.channel.state.borrow_mut();
+        drop(waiter);
+        drop(borrowed);
     }
 
     #[test]

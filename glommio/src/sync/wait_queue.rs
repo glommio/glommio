@@ -238,10 +238,10 @@ mod test {
     #[test]
     fn waiters_are_woken_in_the_order_they_parked() {
         let (_c, waker) = counter();
-        let mut queue = WaitQueue::new();
         let a = pin!(WaitNode::new(1));
         let b = pin!(WaitNode::new(2));
         let c = pin!(WaitNode::new(3));
+        let mut queue = WaitQueue::new();
         queue.park(a.as_ref(), &waker);
         queue.park(b.as_ref(), &waker);
         queue.park(c.as_ref(), &waker);
@@ -273,10 +273,10 @@ mod test {
     #[test]
     fn a_waiter_leaves_from_anywhere_in_the_queue() {
         let (_c, waker) = counter();
-        let mut queue = WaitQueue::new();
         let a = pin!(WaitNode::new(1));
         let b = pin!(WaitNode::new(2));
         let c = pin!(WaitNode::new(3));
+        let mut queue = WaitQueue::new();
         queue.park(a.as_ref(), &waker);
         queue.park(b.as_ref(), &waker);
         queue.park(c.as_ref(), &waker);
@@ -295,9 +295,9 @@ mod test {
     fn parking_again_keeps_the_place_and_takes_the_new_waker() {
         let (first, first_waker) = counter();
         let (second, second_waker) = counter();
-        let mut queue = WaitQueue::new();
         let a = pin!(WaitNode::new(1));
         let b = pin!(WaitNode::new(2));
+        let mut queue = WaitQueue::new();
         queue.park(a.as_ref(), &first_waker);
         queue.park(b.as_ref(), &first_waker);
         queue.park(a.as_ref(), &second_waker);
@@ -309,24 +309,43 @@ mod test {
         assert_eq!((woken(&first), woken(&second)), (1, 1));
     }
 
+    thread_local! {
+        static CLONES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A waker that does nothing but count how often it is cloned.
+    fn counting_clones() -> Waker {
+        use std::task::{RawWaker, RawWakerVTable};
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |data| {
+                CLONES.with(|clones| clones.set(clones.get() + 1));
+                RawWaker::new(data, &VTABLE)
+            },
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
     #[test]
     fn parking_again_with_the_same_waker_does_not_clone_it() {
-        let (c, waker) = counter();
-        let mut queue = WaitQueue::new();
+        let waker = counting_clones();
         let a = pin!(WaitNode::new(()));
+        let mut queue = WaitQueue::new();
+        CLONES.with(|clones| clones.set(0));
         queue.park(a.as_ref(), &waker);
-        let held = Arc::strong_count(&c);
+        assert_eq!(CLONES.with(Cell::get), 1);
         queue.park(a.as_ref(), &waker);
-        assert_eq!(Arc::strong_count(&c), held);
-        unsafe { queue.cancel(a.as_ref()) };
+        assert_eq!(CLONES.with(Cell::get), 1);
     }
 
     #[test]
     fn a_woken_waiter_can_park_again_at_the_back() {
         let (_c, waker) = counter();
-        let mut queue = WaitQueue::new();
         let a = pin!(WaitNode::new(1));
         let b = pin!(WaitNode::new(2));
+        let mut queue = WaitQueue::new();
         queue.park(a.as_ref(), &waker);
         queue.park(b.as_ref(), &waker);
         let _ = queue.wake_first();
@@ -339,7 +358,6 @@ mod test {
     #[test]
     fn wake_while_wakes_skips_and_stops_as_told() {
         let (c, waker) = counter();
-        let mut queue = WaitQueue::new();
         let nodes = [
             pin!(WaitNode::new(1)),
             pin!(WaitNode::new(2)),
@@ -347,6 +365,7 @@ mod test {
             pin!(WaitNode::new(4)),
             pin!(WaitNode::new(5)),
         ];
+        let mut queue = WaitQueue::new();
         for node in &nodes {
             queue.park(node.as_ref(), &waker);
         }

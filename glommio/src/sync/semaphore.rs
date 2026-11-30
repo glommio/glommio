@@ -888,6 +888,56 @@ mod test {
         (flag.clone(), Waker::from(flag))
     }
 
+    fn was_woken(flag: &WakeFlag) -> bool {
+        flag.0.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_signal_wakes_no_more_waiters_than_it_has_units_for() {
+        let sem = Semaphore::new(0);
+        let (first, first_waker) = flagged();
+        let (second, second_waker) = flagged();
+        let mut one = Box::pin(sem.acquire(1));
+        let mut two = Box::pin(sem.acquire(1));
+        assert!(one
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        assert!(two
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+
+        sem.signal(1);
+        assert!(was_woken(&first));
+        assert!(!was_woken(&second), "woken for a unit the first was given");
+        drop(one);
+        drop(two);
+    }
+
+    #[test]
+    fn a_waiter_wanting_more_than_there_is_does_not_hold_up_a_smaller_one() {
+        let sem = Semaphore::new(0);
+        let (large, large_waker) = flagged();
+        let (small, small_waker) = flagged();
+        let mut three = Box::pin(sem.acquire(3));
+        let mut one = Box::pin(sem.acquire(1));
+        assert!(three
+            .as_mut()
+            .poll(&mut Context::from_waker(&large_waker))
+            .is_pending());
+        assert!(one
+            .as_mut()
+            .poll(&mut Context::from_waker(&small_waker))
+            .is_pending());
+
+        sem.signal(1);
+        assert!(!was_woken(&large));
+        assert!(was_woken(&small), "the smaller waiter was left waiting");
+        drop(one);
+        drop(three);
+    }
+
     /// Guards against a woken waiter that cannot take its units going back
     /// to sleep with the wakeup, while a waiter it could have handed it to
     /// sleeps on.

@@ -855,6 +855,34 @@ mod test {
         f.poll(&mut Context::from_waker(Waker::noop())).is_ready()
     }
 
+    #[test]
+    fn a_reader_queued_behind_a_writer_is_not_woken_past_it() {
+        let rw = RwLock::new(());
+        let held = rw.try_write().unwrap();
+        let mut w1 = Box::pin(rw.write());
+        let mut w2 = Box::pin(rw.write());
+        let mut r1 = Box::pin(rw.read());
+        let (reader, reader_waker) = flagged();
+        assert!(!ready(w1.as_mut()));
+        assert!(!ready(w2.as_mut()));
+        assert!(r1
+            .as_mut()
+            .poll(&mut Context::from_waker(&reader_waker))
+            .is_pending());
+
+        drop(held);
+        let reading = rw.try_read().unwrap();
+        assert!(!ready(w1.as_mut()));
+        assert!(
+            !reader.0.load(Ordering::Relaxed),
+            "the reader was woken past the writer queued before it"
+        );
+        drop(r1);
+        drop(w2);
+        drop(w1);
+        drop(reading);
+    }
+
     /// Guards against a woken writer that cannot take the lock going back
     /// to sleep with the wakeup, while a reader that could take it sleeps on.
     #[test]

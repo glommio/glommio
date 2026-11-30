@@ -2918,4 +2918,195 @@ mod tests {
             );
         });
     }
+
+    /// Peeking into a zero-length slice returns `Ok(0)` immediately even when
+    /// a buffered completion read (`rx_source`) is still pending.
+    #[test]
+    fn peek_empty_buffer_with_pending_completion_read_returns_immediately() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap().buffered();
+
+            let mut small = [0u8; 4];
+            assert!(futures_lite::future::poll_once(server.read(&mut small))
+                .await
+                .is_none());
+
+            let peeked = futures_lite::future::poll_once(server.peek(&mut [])).await;
+            assert_eq!(
+                peeked
+                    .expect("peek(&mut []) blocked on pending rx_source")
+                    .unwrap(),
+                0
+            );
+        });
+    }
+
+    /// `peek` on a non-buffered stream honors `read_timeout`.
+    #[test]
+    fn peek_honors_read_timeout_unbuffered() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = TcpStream::connect(addr).await.unwrap();
+            let server = listener.accept().await.unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+
+            let mut buf = [0u8; 8];
+            let res = crate::timer::timeout(Duration::from_secs(1), async {
+                Ok(server.peek(&mut buf).await)
+            })
+            .await
+            .expect("unbuffered peek ignored read_timeout");
+            let err: io::Error = res.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    /// `peek` waiting on a pending completion read (`rx_source`) honors
+    /// `read_timeout` without discarding the in-flight read.
+    #[test]
+    fn peek_honors_read_timeout_with_pending_completion_read() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap().buffered();
+            assert!(!server.multishot_armed());
+
+            let mut small = [0u8; 4];
+            assert!(futures_lite::future::poll_once(server.read(&mut small))
+                .await
+                .is_none());
+
+            server
+                .set_read_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+            let mut peek_buf = [0u8; 4];
+            let res = crate::timer::timeout(Duration::from_secs(1), async {
+                Ok(server.peek(&mut peek_buf).await)
+            })
+            .await
+            .expect("completion-read peek ignored read_timeout");
+            let err: io::Error = res.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+            server.set_read_timeout(None).unwrap();
+            peer.write_all(b"late").await.unwrap();
+            server.read_exact(&mut small).await.unwrap();
+            assert_eq!(&small, b"late");
+        });
+    }
+
+    /// `peek` on a multishot-armed buffered stream honors `read_timeout` and
+    /// delivers subsequent arrivals cleanly.
+    #[test]
+    fn peek_honors_read_timeout_multishot() {
+        crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut peer = TcpStream::connect(addr).await.unwrap();
+                let mut server = listener.accept().await.unwrap().buffered();
+                assert!(server.multishot_armed());
+
+                server
+                    .set_read_timeout(Some(Duration::from_millis(30)))
+                    .unwrap();
+                let mut peek_buf = [0u8; 4];
+                let res = crate::timer::timeout(Duration::from_secs(1), async {
+                    Ok(server.peek(&mut peek_buf).await)
+                })
+                .await
+                .expect("multishot peek ignored read_timeout");
+                let err: io::Error = res.unwrap_err().into();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+                server.set_read_timeout(None).unwrap();
+                peer.write_all(b"late").await.unwrap();
+                let n = server.peek(&mut peek_buf).await.unwrap();
+                assert_eq!(&peek_buf[..n], b"late");
+                let mut got = [0u8; 4];
+                server.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"late");
+            });
+    }
+
+    /// Cancelling a timed `peek` cleans up its own timer without touching the
+    /// stream's `read_timeout` state or causing a later `read` to time out
+    /// early.
+    #[test]
+    fn cancelled_peek_with_read_timeout_does_not_poison_read() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_millis(40)))
+                .unwrap();
+
+            let mut buf = [0u8; 8];
+            assert!(futures_lite::future::poll_once(server.peek(&mut buf))
+                .await
+                .is_none());
+            assert!(
+                server.stream.read_timeout_handle().is_none(),
+                "peek must not mutate stream.read_timeout"
+            );
+
+            Timer::new(Duration::from_millis(70)).await;
+            assert!(
+                futures_lite::future::poll_once(server.read(&mut buf))
+                    .await
+                    .is_none(),
+                "later read timed out on cancelled peek's deadline"
+            );
+        });
+    }
+
+    /// Two tasks concurrently peeking the same stream with `read_timeout` set
+    /// each maintain an independent timer and both observe `TimedOut`.
+    #[test]
+    fn two_tasks_peeking_with_read_timeout_both_time_out() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap().buffered();
+            let mut small = [0u8; 4];
+            assert!(futures_lite::future::poll_once(server.read(&mut small))
+                .await
+                .is_none());
+            server
+                .set_read_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+
+            let stream = Rc::new(server);
+            let peekers: Vec<_> = (0..2)
+                .map(|_| {
+                    let stream = stream.clone();
+                    crate::spawn_local(async move {
+                        let mut p = [0u8; 4];
+                        stream.peek(&mut p).await
+                    })
+                })
+                .collect();
+
+            for peeker in peekers {
+                let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(peeker.await) })
+                    .await
+                    .expect("concurrent timed peek hung");
+                let err: io::Error = res.unwrap_err().into();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+        });
+    }
 }

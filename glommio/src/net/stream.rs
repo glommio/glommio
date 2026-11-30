@@ -327,10 +327,14 @@ impl Drop for Timeout {
 
 impl Timeout {
     fn new(reactor: Weak<Reactor>) -> Self {
+        Self::with_duration(reactor, None)
+    }
+
+    fn with_duration(reactor: Weak<Reactor>, timeout: Option<Duration>) -> Self {
         Self {
             reactor,
             handle: Cell::new(None),
-            timeout: Cell::new(None),
+            timeout: Cell::new(timeout),
         }
     }
 
@@ -417,14 +421,24 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         super::yolo_peek(self.stream.as_raw_fd(), buf)
     }
 
-    pub(crate) async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let source = self.reactor.upgrade().unwrap().recv(
-            self.stream.as_raw_fd(),
-            buf.len(),
-            MsgFlags::MSG_PEEK,
-        );
+    async fn peek_with_timeout(&self, buf: &mut [u8], timeout: &Timeout) -> io::Result<usize> {
+        let reactor = self.reactor.upgrade().unwrap();
+        timeout.check(&reactor)?;
+        let source = reactor.recv(self.stream.as_raw_fd(), buf.len(), MsgFlags::MSG_PEEK);
 
-        let sz = source.collect_rw().await?;
+        let sz = std::future::poll_fn(|cx| {
+            if let Some(result) = source.result() {
+                timeout.cancel_timer_on(&reactor);
+                return Poll::Ready(result);
+            }
+            if let Err(err) = timeout.check(&reactor) {
+                return Poll::Ready(Err(err));
+            }
+            source.add_waiter_single(cx.waker());
+            timeout.maybe_set_timer(&reactor, cx.waker());
+            Poll::Pending
+        })
+        .await?;
         match source.extract_source_type() {
             SourceType::SockRecv(mut src) => {
                 buf[0..sz].copy_from_slice(&src.take().unwrap().as_bytes()[0..sz]);
@@ -652,13 +666,24 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// error that belongs to the read after them, which would then see a
     /// clean end of file.
     pub(crate) async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let timeout =
+            Timeout::with_duration(self.stream.reactor.clone(), self.stream.read_timeout.get());
         if let Some(source) = self.rx_source.as_ref() {
-            let read = std::future::poll_fn(|cx| match source.result() {
-                Some(result) => Poll::Ready(result),
-                None => {
-                    source.add_waiter_unique(cx.waker());
-                    Poll::Pending
+            let read = std::future::poll_fn(|cx| {
+                if let Some(result) = source.result() {
+                    timeout.cancel_timer();
+                    return Poll::Ready(result);
                 }
+                let reactor = self.stream.reactor.upgrade().unwrap();
+                if let Err(err) = timeout.check(&reactor) {
+                    return Poll::Ready(Err(err));
+                }
+                source.add_waiter_unique(cx.waker());
+                timeout.maybe_set_timer(&reactor, cx.waker());
+                Poll::Pending
             })
             .await?;
             let len = read.min(buf.len());
@@ -672,6 +697,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
         if let Some(multi) = self.rx_multi.as_ref() {
             let reactor = self.stream.reactor.upgrade().unwrap();
+            let mut reaped = false;
             loop {
                 let (pos, armed) = {
                     let mut pos = self.rx_buf.peek(buf);
@@ -687,17 +713,22 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                     }
                     (pos, state.armed)
                 };
-                if pos > 0 || buf.is_empty() {
+                if pos > 0 {
+                    timeout.cancel_timer_on(&reactor);
                     return Ok(pos);
                 }
                 if !armed {
                     if let Some(ended) = Self::final_result(multi) {
+                        timeout.cancel_timer_on(&reactor);
                         return ended;
                     }
                     break;
                 }
-                if reactor.reap_socket_completions()? > 0 {
-                    continue;
+                if !reaped {
+                    reaped = true;
+                    if reactor.reap_socket_completions()? > 0 {
+                        continue;
+                    }
                 }
                 std::future::poll_fn(|cx| {
                     let settled = match &*multi.source_type() {
@@ -705,16 +736,21 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                         _ => unreachable!("rx_multi holds a multishot receive"),
                     };
                     if settled {
-                        return Poll::Ready(());
+                        return Poll::Ready(Ok(()));
+                    }
+                    if let Err(err) = timeout.check(&reactor) {
+                        return Poll::Ready(Err(err));
                     }
                     multi.add_waiter_unique(cx.waker());
+                    timeout.maybe_set_timer(&reactor, cx.waker());
                     Poll::Pending
                 })
-                .await;
+                .await?;
+                reaped = false;
             }
         }
         let pos = self.rx_buf.peek(buf);
-        if pos > 0 || buf.is_empty() || self.rx_done.get() {
+        if pos > 0 || self.rx_done.get() {
             return Ok(pos);
         }
         if let Some(result) = self.stream.try_peek(buf) {
@@ -724,7 +760,11 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             }
             return Ok(len);
         }
-        self.stream.peek(buf).await
+        let len = self.stream.peek_with_timeout(buf, &timeout).await?;
+        if len == 0 {
+            self.rx_done.set(true);
+        }
+        Ok(len)
     }
 
     /// How an ended multishot receive left the stream, when that is final:

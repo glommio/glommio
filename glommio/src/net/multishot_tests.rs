@@ -687,8 +687,8 @@ fn direct_drain_partial_bundle_interleaved_with_peek_recycles_bids_monotonically
 fn drop_mid_drain_after_recycling_does_not_corrupt_another_connection() {
     use std::mem::MaybeUninit;
     executor(6, 64).run(async {
-        let (mut writer_a, mut reader_a) = pair(Preallocated::new(512)).await;
-        let (mut writer_b, mut reader_b) = pair(Preallocated::new(512)).await;
+        let (mut writer_a, mut reader_a) = pair(Preallocated::new(128)).await;
+        let (mut writer_b, mut reader_b) = pair(Preallocated::new(128)).await;
 
         let msg_a: Vec<u8> = (0..320usize).map(|i| (i % 199) as u8).collect();
         writer_a.write_all(&msg_a).await.unwrap();
@@ -704,8 +704,8 @@ fn drop_mid_drain_after_recycling_does_not_corrupt_another_connection() {
         }
         let held_after_partial = buffers_held();
         assert!(
-            held_after_partial <= 3,
-            "first two 64B buffers should have been recycled, still holding {held_after_partial}"
+            held_after_partial > 0 && held_after_partial <= 3,
+            "first two 64B buffers should have been recycled while the remaining tail stays held, got {held_after_partial}"
         );
 
         let msg_b: Vec<u8> = (0..192usize).map(|i| ((i + 77) % 233) as u8).collect();
@@ -907,6 +907,77 @@ fn inline_waker_draining_terminal_bundle_does_not_reenter_socket_ring() {
         reader.read_exact(&mut after).await.unwrap();
         assert_eq!(&after, b"more!");
         assert!(reader.multishot_armed());
+        assert_eq!(buffers_held(), 0);
+    });
+}
+
+/// Small reads (`buf.len() < rx_buf.buffer_size()`) on a buffered multishot
+/// stream stage arrivals into `rx_buf`, releasing provided buffers immediately
+/// and preserving exact byte ordering across mixed small and large reads.
+#[test]
+fn small_reads_stage_into_rx_buf_and_preserve_order_across_mixed_sizes() {
+    use futures_lite::io::AsyncBufReadExt;
+    use std::mem::MaybeUninit;
+
+    executor(16, 128).run(async {
+        let (mut writer, mut reader) = pair(Preallocated::new(512)).await;
+
+        let first_msg: Vec<u8> = (0..132usize).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&first_msg).await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(
+            buffers_held() >= 2,
+            "132 bytes should occupy at least two 128B provided buffers before reading"
+        );
+
+        let mut hdr = [0u8; 4];
+        reader.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(&hdr, &first_msg[..4]);
+        assert_eq!(
+            buffers_held(),
+            0,
+            "staging the 132B arrival into 512B rx_buf must release all provided buffers immediately"
+        );
+
+        let mut body = Vec::with_capacity(128);
+        for _ in 0..128 {
+            let mut b = [0u8; 1];
+            assert_eq!(reader.read(&mut b).await.unwrap(), 1);
+            body.push(b[0]);
+        }
+        assert_eq!(body, first_msg[4..]);
+
+        let mixed: Vec<u8> = (0..1800usize).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+        writer.write_all(&mixed).await.unwrap();
+        writer.close().await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+
+        let mut got = Vec::with_capacity(mixed.len());
+        let mut small = [0u8; 37];
+        reader.read_exact(&mut small).await.unwrap();
+        got.extend_from_slice(&small);
+
+        let fill = reader.fill_buf().await.unwrap();
+        let take = fill.len().min(100);
+        got.extend_from_slice(&fill[..take]);
+        reader.consume(take);
+
+        let mut small_uninit = [MaybeUninit::<u8>::uninit(); 64];
+        while got.len() < 512 {
+            let want = (512 - got.len()).min(small_uninit.len());
+            let slice = reader.read_uninit(&mut small_uninit[..want]).await.unwrap();
+            assert!(!slice.is_empty());
+            got.extend_from_slice(slice);
+        }
+
+        let mut large_uninit = [MaybeUninit::<u8>::uninit(); 600];
+        let slice = reader.read_uninit(&mut large_uninit).await.unwrap();
+        assert!(!slice.is_empty());
+        got.extend_from_slice(slice);
+
+        while reader.read_vec(&mut got).await.unwrap() > 0 {}
+
+        assert_eq!(got, mixed);
         assert_eq!(buffers_held(), 0);
     });
 }

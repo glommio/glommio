@@ -90,7 +90,19 @@ impl OwnedRxBuf {
 pub trait RxBuf {
     /// Moves up to `buf.len()` buffered bytes into `buf` and forgets them,
     /// returning how many.
-    fn read(&mut self, buf: &mut [u8]) -> usize;
+    ///
+    /// [`TcpStream`](crate::net::TcpStream) and
+    /// [`UnixStream`](crate::net::UnixStream) read through
+    /// [`as_bytes`](Self::as_bytes) and [`consume`](Self::consume) rather than
+    /// calling this method, so overriding `read` is optional and is not
+    /// invoked by streams.
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        let avail = self.as_bytes();
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        n
+    }
 
     /// Copies up to `buf.len()` buffered bytes into `buf`, leaving them
     /// buffered, and returns how many.
@@ -924,18 +936,20 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// Reads bytes directly into `buf`'s spare capacity, advancing its length
     /// without zero-initializing the spare region first.
     ///
-    /// Returns `Poll::Ready(Ok(0))` immediately when `buf` has no spare
-    /// capacity so callers control buffer growth via `Vec::reserve`.
+    /// If `buf` has no spare capacity (`buf.len() == buf.capacity()`), reserves
+    /// room for at least 64 additional bytes before reading so that
+    /// `Poll::Ready(Ok(0))` unconditionally means end of stream. Pre-reserving
+    /// capacity with [`Vec::reserve`] avoids reallocation on the hot path.
     pub(crate) fn poll_read_vec(
         &mut self,
         cx: &Context<'_>,
         buf: &mut Vec<u8>,
     ) -> Poll<io::Result<usize>> {
+        if buf.len() == buf.capacity() {
+            buf.reserve(64);
+        }
         let spare = buf.spare_capacity_mut();
         let spare_len = spare.len();
-        if spare_len == 0 {
-            return Poll::Ready(Ok(0));
-        }
         let n = ready!(self.poll_read_uninit(cx, spare))?;
         assert!(n <= spare_len);
         let new_len = buf.len() + n;
@@ -952,7 +966,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// when no writable capacity remains, and advances only after `poll_read_uninit`
     /// initializes `n <= chunk_len` bytes.
     #[cfg(feature = "bytes")]
-    pub(crate) fn poll_read_buf<T: bytes::BufMut>(
+    pub(crate) fn poll_read_buf<T: bytes::BufMut + ?Sized>(
         &mut self,
         cx: &Context<'_>,
         buf: &mut T,
@@ -1035,9 +1049,10 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
     }
 
-    /// Drains queued multishot arrivals directly into `buf` without copying
-    /// through `self.rx_buf`, reaping the socket ring inline or waiting when
-    /// nothing is queued yet.
+    /// Serves queued multishot arrivals into `buf` (staging through
+    /// `self.rx_buf` when `buf` is smaller than `self.rx_buf`, or draining
+    /// directly into `buf` otherwise), reaping the socket ring inline or
+    /// waiting when nothing is queued yet.
     ///
     /// A request that ran out of buffers is counted for the IO stats. A
     /// plain multishot says so with `ENOBUFS`; a bundled one ends, without
@@ -1069,14 +1084,34 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         polled
     }
 
+    /// Serves queued multishot arrivals into `buf`, staging through
+    /// `self.rx_buf` when `buf` is smaller than the receive buffer so
+    /// subsequent small reads stay in `self.rx_buf` without touching the
+    /// arrival queue or recycling buffers on every read, and draining directly
+    /// into `buf` when `buf` is at least as large as `self.rx_buf`.
+    fn take_or_drain_multishot_uninit(&mut self, buf: &mut [MaybeUninit<u8>]) -> Option<usize> {
+        if buf.len() < self.rx_buf.buffer_size() {
+            let (taken, returned_any) = self.take_arrivals();
+            if taken > 0 {
+                self.maybe_proactive_rearm_multishot(returned_any);
+                return Some(self.read_from_rx_buf_uninit(buf));
+            }
+            return None;
+        }
+        let (taken, returned_any) = self.drain_arrivals_uninit(buf);
+        if taken > 0 {
+            self.maybe_proactive_rearm_multishot(returned_any);
+            return Some(taken);
+        }
+        None
+    }
+
     fn poll_read_multishot_uninit_inner(
         &mut self,
         cx: &Context<'_>,
         buf: &mut [MaybeUninit<u8>],
     ) -> Poll<io::Result<usize>> {
-        let (taken, returned_any) = self.drain_arrivals_uninit(buf);
-        if taken > 0 {
-            self.maybe_proactive_rearm_multishot(returned_any);
+        if let Some(taken) = self.take_or_drain_multishot_uninit(buf) {
             return Poll::Ready(Ok(taken));
         }
         let reactor = self.stream.reactor.upgrade().unwrap();
@@ -1086,11 +1121,8 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             let Some(result) = multi.result() else {
                 if !reaped {
                     reaped = true;
-                    let exempt = multi.enqueued_id();
-                    if poll_err!(reactor.reap_socket_completions_for(exempt)) > 0 {
-                        let (taken, returned_any) = self.drain_arrivals_uninit(buf);
-                        if taken > 0 {
-                            self.maybe_proactive_rearm_multishot(returned_any);
+                    if poll_err!(reactor.reap_socket_completions()) > 0 {
+                        if let Some(taken) = self.take_or_drain_multishot_uninit(buf) {
                             return Poll::Ready(Ok(taken));
                         }
                         continue;
@@ -1105,7 +1137,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             };
             let (was_bundled, was_throttled) = match &*multi.source_type() {
                 SourceType::RecvMulti(state) => {
-                    debug_assert!(
+                    assert!(
                         state.ready.is_empty(),
                         "dropping rx_multi with unread arrivals queued"
                     );
@@ -1440,8 +1472,12 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         self.stream.poll_write_vectored(cx, bufs)
     }
 
-    /// Writes every byte of `bufs` in order, advancing slice cursors in place
-    /// until all buffers are sent or an error occurs.
+    /// Writes every byte of `bufs` in order until all buffers are sent or an
+    /// error occurs.
+    ///
+    /// The contents of `bufs` are unspecified after this method returns. On
+    /// error or cancellation, an unknown prefix of the bytes may have been
+    /// written; this method is not cancel-safe.
     pub(crate) async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         write_all_vectored_with(bufs, |cx, slices| self.poll_write_vectored(cx, slices)).await
     }
@@ -1611,8 +1647,7 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
             let Some(result) = multi.result() else {
                 if !reaped {
                     reaped = true;
-                    let exempt = multi.enqueued_id();
-                    if poll_err!(reactor.reap_socket_completions_for(exempt)) > 0 {
+                    if poll_err!(reactor.reap_socket_completions()) > 0 {
                         if let Some(action) = self.try_prepare_fill_buf_multishot() {
                             return Poll::Ready(Ok(action));
                         }
@@ -1628,7 +1663,7 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
             };
             let (was_bundled, was_throttled) = match &*multi.source_type() {
                 SourceType::RecvMulti(state) => {
-                    debug_assert!(
+                    assert!(
                         state.ready.is_empty(),
                         "dropping rx_multi with unread arrivals queued"
                     );
@@ -2135,5 +2170,290 @@ mod tests {
             }
             assert_eq!(&bm[..], src3);
         }
+    }
+}
+
+#[cfg(test)]
+mod miri_probes {
+    use super::*;
+    use crate::sys::{Arrival, ProvidedBuffers, RecvMultiState, Source, SourceType};
+    use std::{cell::RefCell, rc::Rc, task::Waker};
+
+    struct FakeFd;
+    impl AsRawFd for FakeFd {
+        fn as_raw_fd(&self) -> RawFd {
+            -1
+        }
+    }
+
+    type Pool = Rc<RefCell<ProvidedBuffers>>;
+
+    fn pool(count: usize, size: usize) -> Pool {
+        Rc::new(RefCell::new(ProvidedBuffers::unregistered(count, size)))
+    }
+
+    /// Simulates the kernel filling `len` bytes into the next ring buffers and
+    /// the reactor queueing the arrival onto `multi`.
+    fn arrive(multi: &Source, pool: &Pool, len: usize, seed: u8) {
+        let bids = {
+            let mut b = pool.borrow_mut();
+            let (first, len) = b.kernel_fill(len, seed);
+            b.lend_for_probe(first, len)
+        };
+        let mut st = multi.source_type_mut();
+        let SourceType::RecvMulti(state) = &mut *st else {
+            unreachable!()
+        };
+        state.ready.push_back(Arrival {
+            bids,
+            len,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        });
+        state.queued_bytes += len;
+    }
+
+    fn expected(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    fn multi_source(pool: &Pool) -> Source {
+        Source::new(
+            crate::IoRequirements::default(),
+            -1,
+            SourceType::RecvMulti(RecvMultiState::new(pool.clone(), true, usize::MAX)),
+            None,
+            None,
+        )
+    }
+
+    fn stream(pool: &Pool, rx: usize) -> GlommioStream<FakeFd, Preallocated> {
+        GlommioStream {
+            stream: NonBufferedStream {
+                reactor: Weak::new(),
+                stream: FakeFd,
+                source_tx: None,
+                source_rx: None,
+                write_timeout: Timeout::new(Weak::new()),
+                read_timeout: Timeout::new(Weak::new()),
+            },
+            rx_buf: Preallocated::new(rx),
+            rx_done: Cell::new(false),
+            rx_source: None,
+            rx_multi: Some(multi_source(pool)),
+            rx_multi_parked: false,
+        }
+    }
+
+    /// Exercises `GlommioStream::drain_multi_into_uninit` across multi-buffer,
+    /// short, and zero-byte arrivals while scribbling unlent buffers between
+    /// reads to verify incremental recycling under Miri.
+    #[test]
+    fn drain_into_uninit_recycles_incrementally() {
+        let p = pool(8, 16);
+        let multi = multi_source(&p);
+        arrive(&multi, &p, 40, 1);
+        arrive(&multi, &p, 5, 100);
+        arrive(&multi, &p, 0, 0);
+        let mut got = Vec::new();
+        for chunk in [10usize, 20, 100] {
+            let mut out = vec![MaybeUninit::<u8>::uninit(); chunk];
+            let (n, _) =
+                GlommioStream::<FakeFd, Preallocated>::drain_multi_into_uninit(&multi, &mut out);
+            got.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), n)
+            });
+            p.borrow_mut().kernel_scribble_unlent();
+        }
+        let mut want = expected(40, 1);
+        want.extend(expected(5, 100));
+        assert_eq!(got, want);
+        assert_eq!(p.borrow().held(), 0);
+    }
+
+    /// Exercises zero-copy `GlommioStream::poll_fill_buf` while concurrent
+    /// kernel receives scribble unlent buffers in the same `ProvidedBuffers`
+    /// allocation, verifying provenance and borrow validity across `consume`.
+    #[test]
+    fn poll_fill_buf_zero_copy_survives_kernel_activity() {
+        let p = pool(8, 16);
+        let mut s = stream(&p, 16);
+        let multi = s.rx_multi.as_ref().unwrap();
+        arrive(multi, &p, 40, 7);
+        let cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(slice)) = s.poll_fill_buf(&cx) else {
+            panic!()
+        };
+        assert_eq!(
+            slice.as_ptr() as usize,
+            p.borrow().address(0),
+            "zero-copy path taken"
+        );
+        p.borrow_mut().kernel_scribble_unlent();
+        assert_eq!(slice, &expected(40, 7)[..]);
+        s.consume(20);
+        p.borrow_mut().kernel_scribble_unlent();
+        let Poll::Ready(Ok(slice)) = s.poll_fill_buf(&cx) else {
+            panic!()
+        };
+        p.borrow_mut().kernel_scribble_unlent();
+        assert_eq!(slice, &expected(40, 7)[20..]);
+        s.consume(20);
+        assert_eq!(p.borrow().held(), 0);
+    }
+
+    /// Rotates the buffer ring so a bundle wraps across non-adjacent buffer
+    /// IDs `[7, 0, 1]` and verifies `poll_fill_buf` / `consume` splits at the
+    /// discontinuity and preserves exact bytes under Miri.
+    #[test]
+    fn poll_fill_buf_non_adjacent_bids_and_wrap() {
+        let p = pool(8, 16);
+        let mut s = stream(&p, 16);
+        let cx = Context::from_waker(Waker::noop());
+        for _ in 0..7 {
+            arrive(s.rx_multi.as_ref().unwrap(), &p, 16, 3);
+            let mut out = [MaybeUninit::<u8>::uninit(); 16];
+            assert!(matches!(
+                s.poll_read_uninit(&cx, &mut out),
+                Poll::Ready(Ok(16))
+            ));
+        }
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 40, 9);
+        let mut seen = Vec::new();
+        loop {
+            let Poll::Ready(Ok(slice)) = s.poll_fill_buf(&cx) else {
+                panic!()
+            };
+            if slice.is_empty() {
+                break;
+            }
+            let n = slice.len().min(13);
+            seen.extend_from_slice(&slice[..n]);
+            p.borrow_mut().kernel_scribble_unlent();
+            s.consume(n);
+            p.borrow_mut().kernel_scribble_unlent();
+            if seen.len() == 40 {
+                break;
+            }
+        }
+        assert_eq!(seen, expected(40, 9));
+        assert_eq!(p.borrow().held(), 0);
+    }
+
+    /// Exercises `poll_read_vec` (both pre-reserved and 0-capacity growing),
+    /// `poll_read` through the `&mut [u8]` -> `&mut [MaybeUninit<u8>]` cast,
+    /// and small-read staging into `rx_buf` from multishot arrivals under Miri.
+    #[test]
+    fn read_vec_and_uninit_from_multishot() {
+        let p = pool(8, 16);
+        let mut s = stream(&p, 16);
+        let cx = Context::from_waker(Waker::noop());
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 33, 50);
+        let mut v: Vec<u8> = Vec::with_capacity(20);
+        let Poll::Ready(Ok(n)) = s.poll_read_vec(&cx, &mut v) else {
+            panic!()
+        };
+        assert_eq!(n, 20);
+        p.borrow_mut().kernel_scribble_unlent();
+        v.reserve(100);
+        let Poll::Ready(Ok(n)) = s.poll_read_vec(&cx, &mut v) else {
+            panic!()
+        };
+        assert_eq!(n, 13);
+        assert_eq!(v, expected(33, 50));
+
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 10, 77);
+        let mut grown: Vec<u8> = Vec::new();
+        let Poll::Ready(Ok(n)) = s.poll_read_vec(&cx, &mut grown) else {
+            panic!()
+        };
+        assert_eq!(n, 10);
+        assert_eq!(grown, expected(10, 77));
+
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 3, 1);
+        let mut init = [0u8; 8];
+        assert!(matches!(s.poll_read(&cx, &mut init), Poll::Ready(Ok(3))));
+        assert_eq!(&init[..3], &[1, 2, 3]);
+        assert_eq!(p.borrow().held(), 0);
+    }
+
+    /// Drops a stream holding a partially consumed and partially returned
+    /// bundled arrival and verifies every remaining lent buffer is returned
+    /// exactly once without double-returning recycled front buffers.
+    #[test]
+    fn drop_with_partially_returned_arrival() {
+        let p = pool(8, 16);
+        let mut s = stream(&p, 16);
+        let cx = Context::from_waker(Waker::noop());
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 48, 0);
+        let mut out = [MaybeUninit::<u8>::uninit(); 20];
+        assert!(matches!(
+            s.poll_read_uninit(&cx, &mut out),
+            Poll::Ready(Ok(20))
+        ));
+        assert_eq!(p.borrow().held(), 2);
+        drop(s);
+        assert_eq!(p.borrow().held(), 0);
+        p.borrow_mut().kernel_scribble_unlent();
+    }
+
+    /// Exercises `Arrival::copy_to` and `poll_fill_buf` coalescing multiple
+    /// small and zero-byte arrivals into `rx_buf` via `take_arrivals`.
+    #[test]
+    fn fill_buf_coalesces_small_arrivals_through_take_arrivals() {
+        let p = pool(8, 16);
+        let mut s = stream(&p, 64);
+        let cx = Context::from_waker(Waker::noop());
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 5, 10);
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 7, 20);
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 0, 0);
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 20, 30);
+        {
+            let multi = s.rx_multi.as_ref().unwrap();
+            let st = multi.source_type();
+            let SourceType::RecvMulti(state) = &*st else {
+                unreachable!()
+            };
+            let mut init = [0u8; 9];
+            let n = state.ready[0].copy_to(&state.buffers.borrow(), 1, &mut init);
+            assert_eq!(&init[..n], &expected(5, 10)[1..]);
+        }
+        let Poll::Ready(Ok(slice)) = s.poll_fill_buf(&cx) else {
+            panic!()
+        };
+        let rx_start = slice.as_ptr() as usize;
+        let pool_lo = p.borrow().address(0);
+        assert!(
+            rx_start < pool_lo || rx_start >= pool_lo + 8 * 16,
+            "served from rx_buf"
+        );
+        let mut want = expected(5, 10);
+        want.extend(expected(7, 20));
+        want.extend(expected(20, 30));
+        assert_eq!(slice, &want[..]);
+        p.borrow_mut().kernel_scribble_unlent();
+        let n = slice.len();
+        s.consume(n);
+        assert_eq!(p.borrow().held(), 0);
+    }
+
+    /// Exercises `poll_read_buf` into `bytes::BytesMut` (and `&mut dyn BufMut`)
+    /// directly from multishot arrivals under Miri.
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn read_buf_bytesmut_from_multishot() {
+        let p = pool(8, 16);
+        let mut s = stream(&p, 16);
+        let cx = Context::from_waker(Waker::noop());
+        arrive(s.rx_multi.as_ref().unwrap(), &p, 30, 5);
+        let mut bm = bytes::BytesMut::new();
+        let dyn_bm: &mut dyn bytes::BufMut = &mut bm;
+        let Poll::Ready(Ok(n)) = s.poll_read_buf(&cx, dyn_bm) else {
+            panic!()
+        };
+        assert_eq!(n, 30);
+        assert_eq!(&bm[..], &expected(30, 5)[..]);
+        assert_eq!(p.borrow().held(), 0);
     }
 }

@@ -166,21 +166,23 @@ fn yolo_recvmsg<T: SockaddrLike>(
 /// The vectored counterpart of [`yolo_send`].
 ///
 /// Leading and trailing empty slices are skipped; if no non-empty slice
-/// remains, this returns `Some(Ok(0))` without issuing a syscall. When only a
-/// single non-empty slice remains (including after a partial vectored write
-/// drains a frame header), this dispatches directly to [`yolo_send`] to avoid
-/// kernel `msghdr` and `iovec` copying. Anything beyond `UIO_MAXIOV` slices is
-/// truncated, which the caller already handles: a prefix write is a short
-/// write.
+/// remains, this delegates to `yolo_send(fd, &[])` so pending socket errors
+/// (such as `BrokenPipe` after `Shutdown::Write`) are reported consistently
+/// with scalar zero-length writes. When only a single non-empty slice remains
+/// (including after a partial vectored write drains a frame header), this
+/// dispatches directly to [`yolo_send`] to avoid kernel `msghdr` and `iovec`
+/// copying. Anything beyond `UIO_MAXIOV` slices is truncated, which the caller
+/// already handles: a prefix write is a short write.
 fn yolo_sendv(fd: RawFd, bufs: &[IoSlice<'_>]) -> Option<io::Result<usize>> {
     let Some(first) = bufs.iter().position(|b| !b.is_empty()) else {
-        return Some(Ok(0));
+        return yolo_send(fd, &[]);
     };
     let bufs = &bufs[first..];
     let bufs = &bufs[..std::cmp::min(bufs.len(), libc::UIO_MAXIOV as usize)];
-    let Some(last) = bufs.iter().rposition(|b| !b.is_empty()) else {
-        return Some(Ok(0));
-    };
+    let last = bufs
+        .iter()
+        .rposition(|b| !b.is_empty())
+        .expect("bufs[0] is non-empty");
     let bufs = &bufs[..=last];
     if bufs.len() == 1 {
         return yolo_send(fd, &bufs[0]);

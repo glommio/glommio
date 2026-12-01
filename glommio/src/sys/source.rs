@@ -219,7 +219,7 @@ impl Arrival {
     fn contiguous_run_end(&mut self, start: usize, last_which: usize) -> usize {
         if start < self.contig_run_end {
             let end = self.contig_run_end - 1;
-            debug_assert!(end <= last_which);
+            assert!(end <= last_which);
             return end;
         }
         let mut end = start;
@@ -241,16 +241,16 @@ impl Arrival {
         &mut self,
         buffers: &crate::sys::ProvidedBuffers,
     ) -> (*const u8, usize) {
-        debug_assert!(self.taken < self.len);
+        assert!(self.taken < self.len);
         let size = buffers.size();
         let start = self.taken / size;
         let offset = self.taken % size;
         let last_which = (self.len - 1) / size;
-        debug_assert!(
+        assert!(
             start >= self.returned_bids,
             "slicing a buffer already returned to the kernel"
         );
-        debug_assert!(last_which < self.bids.len());
+        assert!(last_which < self.bids.len());
 
         let end = self.contiguous_run_end(start, last_which);
         let end_offset_in_arrival = if end == last_which {
@@ -296,6 +296,15 @@ impl Arrival {
 /// picked from the executor's ring and is queued here as the buffer's id and
 /// the byte count. The owner takes them in order and gives each buffer back.
 /// Anything still queued when the state is dropped goes back by itself.
+///
+/// # Safety invariant
+///
+/// Nothing outside the owning stream may give back buffers held in `ready`
+/// while this source is live (only the owning stream drains/consumes `ready`
+/// or drops this state). Zero-copy `poll_fill_buf` slices outlive the
+/// `RefCell` borrows of this state and `buffers`, relying on `&mut self` of
+/// the owning stream to prevent any buffer in `ready` from being returned to
+/// the kernel while a slice is borrowed.
 #[derive(Debug)]
 pub(crate) struct RecvMultiState {
     pub(crate) ready: std::collections::VecDeque<Arrival>,
@@ -660,13 +669,6 @@ impl Source {
 
     pub(super) fn raw(&self) -> RawFd {
         self.inner.borrow().raw
-    }
-
-    /// The `SourceMap` slot of this source while it is still queued or in
-    /// flight in a ring. Releases the inner borrow before returning so the
-    /// caller can safely invoke reactor methods that borrow the same source.
-    pub(crate) fn enqueued_id(&self) -> Option<SourceId> {
-        self.inner.borrow().enqueued.as_ref().map(|e| e.id)
     }
 
     pub(crate) fn task_queue(&self) -> Option<TaskQueueHandle> {

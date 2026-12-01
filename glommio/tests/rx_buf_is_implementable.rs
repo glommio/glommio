@@ -225,3 +225,103 @@ fn a_foreign_rx_buf_can_lend_its_buffer_to_the_kernel() {
 fn lending_an_empty_buffer_is_refused() {
     let _ = OwnedRxBuf::new(Vec::with_capacity(4096));
 }
+
+/// A foreign `RxBuf` that omits `RxBuf::read` entirely, relying on the
+/// default body implemented in terms of `as_bytes` and `consume`.
+struct MinimalBuffer {
+    bytes: Vec<u8>,
+    head: usize,
+    tail: usize,
+}
+
+impl Default for MinimalBuffer {
+    fn default() -> Self {
+        Self {
+            bytes: vec![0; 256],
+            head: 0,
+            tail: 0,
+        }
+    }
+}
+
+impl RxBuf for MinimalBuffer {
+    fn peek(&self, buf: &mut [u8]) -> usize {
+        let taken = (self.tail - self.head).min(buf.len());
+        buf[..taken].copy_from_slice(&self.bytes[self.head..self.head + taken]);
+        taken
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head >= self.tail
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[self.head..self.tail]
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.head = (self.head + amt).min(self.tail);
+    }
+
+    fn buffer_size(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn handle_result(&mut self, result: usize) {
+        self.tail += result;
+    }
+
+    fn unfilled(&mut self) -> &mut [u8] {
+        if self.is_empty() {
+            self.head = 0;
+            self.tail = 0;
+        }
+        &mut self.bytes[self.tail..]
+    }
+}
+
+impl Buffered for MinimalBuffer {}
+
+#[test]
+fn a_foreign_rx_buf_works_without_implementing_read() {
+    let mut direct = MinimalBuffer::default();
+    direct.unfilled()[..7].copy_from_slice(b"default");
+    direct.handle_result(7);
+    let mut tmp = [0u8; 4];
+    assert_eq!(RxBuf::read(&mut direct, &mut tmp), 4);
+    assert_eq!(&tmp, b"defa");
+    assert_eq!(direct.as_bytes(), b"ult");
+
+    LocalExecutor::default().run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reader = glommio::spawn_local(async move {
+            let mut stream = listener
+                .accept()
+                .await
+                .unwrap()
+                .buffered_with(MinimalBuffer::default());
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 6];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            out
+        })
+        .detach();
+
+        let mut writer = TcpStream::connect(addr).await.unwrap();
+        writer
+            .write_all(b"served without custom read")
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        assert_eq!(reader.await.unwrap(), b"served without custom read");
+    });
+}

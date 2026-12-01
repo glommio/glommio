@@ -605,14 +605,6 @@ impl Reactor {
         self.sys.reap_socket_completions()
     }
 
-    /// See [`sys::Reactor::reap_socket_completions_for`].
-    pub(crate) fn reap_socket_completions_for(
-        &self,
-        exempt: Option<sys::SourceId>,
-    ) -> io::Result<usize> {
-        self.sys.reap_socket_completions_for(exempt)
-    }
-
     /// See [`sys::Reactor::socket_ring_busy`].
     pub(crate) fn socket_ring_busy(&self) -> bool {
         self.sys.socket_ring_busy()

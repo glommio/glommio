@@ -33,6 +33,14 @@ sudo -E \
         nextest_status=0
         cargo "${args[@]}" || nextest_status=$?
 
+        # Exercise `#[cfg(feature = "bytes")]` integration and unit tests that
+        # are skipped under the default feature set above.
+        echo cargo "${args[@]}" -p glommio --features bytes --test stream_datapath
+        bytes_status=0
+        cargo "${args[@]}" -p glommio --features bytes --test stream_datapath || bytes_status=$?
+        echo cargo "${args[@]}" -p glommio --features bytes --lib -E '\''test(/bytes|read_buf|maybe_uninit_rx_buf|read_uninit_and_read_vec_unix/)'\''
+        cargo "${args[@]}" -p glommio --features bytes --lib -E '\''test(/bytes|read_buf|maybe_uninit_rx_buf|read_uninit_and_read_vec_unix/)'\'' || bytes_status=$?
+
         # The filesystem operations go to io_uring wherever the kernel has
         # them, which is every runner, so their blocking-pool fallback runs
         # only when forced. The same tests, forced.
@@ -48,16 +56,16 @@ sudo -E \
         # running them cross-compiled needs a runner we do not have.
         doc_status=0
         if [[ -z "${TEST_TARGET}" ]]; then
-            echo cargo test --doc --locked
-            cargo test --doc --locked || doc_status=$?
+            echo cargo test --doc --features glommio/bytes --locked
+            cargo test --doc --features glommio/bytes --locked || doc_status=$?
         else
             echo "skipping doc tests: they run on the host target only"
         fi
 
-        # Report both verdicts rather than stopping at the first failure, so
-        # one flaky unit test cannot hide a doc test regression.
-        echo "nextest exited ${nextest_status}, the forced fallback ${fallback_status}, doc tests exited ${doc_status}"
-        if [[ "${nextest_status}" -ne 0 || "${fallback_status}" -ne 0 || "${doc_status}" -ne 0 ]]; then
+        # Report all verdicts rather than stopping at the first failure, so
+        # one flaky unit test cannot hide another regression.
+        echo "nextest exited ${nextest_status}, bytes tests exited ${bytes_status}, the forced fallback ${fallback_status}, doc tests exited ${doc_status}"
+        if [[ "${nextest_status}" -ne 0 || "${bytes_status}" -ne 0 || "${fallback_status}" -ne 0 || "${doc_status}" -ne 0 ]]; then
             exit 1
         fi
     '

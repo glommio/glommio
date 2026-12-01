@@ -842,15 +842,23 @@ impl<B: RxBuf> TcpStream<B> {
     /// or an error occurs.
     ///
     /// Unlike [`AsyncWrite::poll_write_vectored`], which may perform a short
-    /// write, this method advances `bufs` in place until every non-empty
-    /// [`IoSlice`] has been written. Empty slices anywhere in `bufs` are
-    /// skipped, and an input with no bytes returns `Ok(())` immediately without
-    /// issuing a syscall.
+    /// write, this method loops until every non-empty [`IoSlice`] has been
+    /// written. Empty slices anywhere in `bufs` are skipped, and an input with
+    /// no bytes returns `Ok(())` immediately without issuing a syscall.
     ///
-    /// The contents of `bufs` may be modified in place as slices are consumed.
-    /// Respects any timeout configured with [`set_write_timeout`](Self::set_write_timeout)
-    /// and returns [`io::ErrorKind::WriteZero`] if the underlying write reports
-    /// `Ok(0)` while bytes remain.
+    /// The contents of `bufs` are unspecified after this method returns;
+    /// callers must not assume `bufs` can be re-passed to resume after an
+    /// error. On error or cancellation, an unknown prefix of the bytes may
+    /// have been written. Respects any timeout configured with
+    /// [`set_write_timeout`](Self::set_write_timeout) and returns
+    /// [`io::ErrorKind::WriteZero`] if the underlying write reports `Ok(0)`
+    /// while bytes remain.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not cancel-safe: if the future is dropped before
+    /// completion, an unknown prefix of `bufs` may already have been written
+    /// to the socket.
     ///
     /// # Examples
     ///
@@ -1000,12 +1008,37 @@ impl<B: RxBuf> TcpStream<B> {
     /// Reads bytes directly into an uninitialized slice and returns the
     /// initialized prefix `&mut [u8]`.
     ///
+    /// This is an inherent method on `TcpStream` (not part of [`AsyncRead`]).
     /// An empty returned slice indicates end of stream (unless `buf` itself
     /// was empty).
     ///
     /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
     /// the returned prefix before exposing it as `&mut [u8]` under the
     /// caller's exclusive borrow of `buf`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::{future::zip, io::AsyncWriteExt};
+    /// use glommio::{
+    ///     net::{TcpListener, TcpStream},
+    ///     LocalExecutor,
+    /// };
+    /// use std::mem::MaybeUninit;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (server, client) = zip(listener.accept(), TcpStream::connect(addr)).await;
+    ///     let (mut server, mut client) = (server.unwrap(), client.unwrap());
+    ///     client.write_all(b"hello").await.unwrap();
+    ///
+    ///     let mut buf = [MaybeUninit::uninit(); 16];
+    ///     let got = server.read_uninit(&mut buf).await.unwrap();
+    ///     assert!(!got.is_empty());
+    ///     assert!(b"hello".starts_with(got));
+    /// });
+    /// ```
     pub async fn read_uninit<'a>(
         &mut self,
         buf: &'a mut [MaybeUninit<u8>],
@@ -1016,8 +1049,11 @@ impl<B: RxBuf> TcpStream<B> {
     /// Polls for reading bytes directly into `buf`'s spare capacity without
     /// zero-initializing it, advancing `buf.len()` on completion.
     ///
-    /// Returns `Poll::Ready(Ok(0))` immediately if `buf` has no spare
-    /// capacity; reserve capacity up front with [`Vec::reserve`].
+    /// This is an inherent method on `TcpStream` (not part of [`AsyncRead`]).
+    /// If `buf` has no spare capacity (`buf.len() == buf.capacity()`), reserves
+    /// room for at least 64 additional bytes before reading so that
+    /// `Poll::Ready(Ok(0))` unconditionally means end of stream. Pre-reserving
+    /// capacity with [`Vec::reserve`] avoids reallocation on the hot path.
     pub fn poll_read_vec(
         &mut self,
         cx: &mut Context<'_>,
@@ -1029,8 +1065,34 @@ impl<B: RxBuf> TcpStream<B> {
     /// Reads bytes directly into `buf`'s spare capacity without
     /// zero-initializing it, advancing `buf.len()` on completion.
     ///
-    /// Returns `Ok(0)` immediately if `buf` has no spare capacity (or at end
-    /// of stream); reserve capacity up front with [`Vec::reserve`].
+    /// This is an inherent method on `TcpStream` (not part of [`AsyncRead`]).
+    /// If `buf` has no spare capacity (`buf.len() == buf.capacity()`), reserves
+    /// room for at least 64 additional bytes before reading so that `Ok(0)`
+    /// unconditionally means end of stream. Pre-reserving capacity with
+    /// [`Vec::reserve`] avoids reallocation on the hot path.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::{future::zip, io::AsyncWriteExt};
+    /// use glommio::{
+    ///     net::{TcpListener, TcpStream},
+    ///     LocalExecutor,
+    /// };
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (server, client) = zip(listener.accept(), TcpStream::connect(addr)).await;
+    ///     let (mut server, mut client) = (server.unwrap(), client.unwrap());
+    ///     client.write_all(b"hello").await.unwrap();
+    ///     client.close().await.unwrap();
+    ///
+    ///     let mut out = Vec::new();
+    ///     while server.read_vec(&mut out).await.unwrap() > 0 {}
+    ///     assert_eq!(out, b"hello");
+    /// });
+    /// ```
     pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         poll_fn(|cx| self.poll_read_vec(cx, buf)).await
     }
@@ -1038,10 +1100,11 @@ impl<B: RxBuf> TcpStream<B> {
     /// Polls for reading bytes directly into `buf`'s next uninitialized
     /// writable chunk, advancing `buf` on completion.
     ///
+    /// This is an inherent method on `TcpStream` (not part of [`AsyncRead`]).
     /// Returns `Poll::Ready(Ok(0))` immediately when `buf` has no remaining
     /// writable capacity.
     #[cfg(feature = "bytes")]
-    pub fn poll_read_buf<T: bytes::BufMut>(
+    pub fn poll_read_buf<T: bytes::BufMut + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut T,
@@ -1052,10 +1115,35 @@ impl<B: RxBuf> TcpStream<B> {
     /// Reads bytes directly into `buf`'s next uninitialized writable chunk,
     /// advancing `buf` on completion.
     ///
+    /// This is an inherent method on `TcpStream` (not part of [`AsyncRead`]).
     /// Returns `Ok(0)` immediately when `buf` has no remaining writable
     /// capacity (or at end of stream).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytes::BytesMut;
+    /// use futures_lite::{future::zip, io::AsyncWriteExt};
+    /// use glommio::{
+    ///     net::{TcpListener, TcpStream},
+    ///     LocalExecutor,
+    /// };
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (server, client) = zip(listener.accept(), TcpStream::connect(addr)).await;
+    ///     let (mut server, mut client) = (server.unwrap(), client.unwrap());
+    ///     client.write_all(b"hello").await.unwrap();
+    ///     client.close().await.unwrap();
+    ///
+    ///     let mut out = BytesMut::new();
+    ///     while server.read_buf(&mut out).await.unwrap() > 0 {}
+    ///     assert_eq!(&out[..], b"hello");
+    /// });
+    /// ```
     #[cfg(feature = "bytes")]
-    pub async fn read_buf<T: bytes::BufMut>(&mut self, buf: &mut T) -> io::Result<usize> {
+    pub async fn read_buf<T: bytes::BufMut + ?Sized>(&mut self, buf: &mut T) -> io::Result<usize> {
         poll_fn(|cx| self.poll_read_buf(cx, buf)).await
     }
 
@@ -1227,7 +1315,8 @@ impl<B: RxBuf> TcpReadHalf<B> {
     }
 
     /// Reads bytes directly into an uninitialized slice, as
-    /// [`TcpStream::read_uninit`] does.
+    /// [`TcpStream::read_uninit`] does. This is an inherent method (not part
+    /// of [`AsyncRead`]).
     ///
     /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
     /// the returned prefix before exposing it as `&mut [u8]` under the
@@ -1239,8 +1328,10 @@ impl<B: RxBuf> TcpReadHalf<B> {
         self.stream.read_uninit(buf).await
     }
 
-    /// Polls for reading bytes directly into `buf`'s spare capacity, as
-    /// [`TcpStream::poll_read_vec`] does.
+    /// Polls for reading bytes directly into `buf`'s spare capacity (reserving
+    /// at least 64 bytes when full so `Poll::Ready(Ok(0))` unconditionally
+    /// means end of stream), as [`TcpStream::poll_read_vec`] does. This is an
+    /// inherent method (not part of [`AsyncRead`]).
     pub fn poll_read_vec(
         &mut self,
         cx: &mut Context<'_>,
@@ -1249,16 +1340,19 @@ impl<B: RxBuf> TcpReadHalf<B> {
         self.stream.poll_read_vec(cx, buf)
     }
 
-    /// Reads bytes directly into `buf`'s spare capacity, as
-    /// [`TcpStream::read_vec`] does.
+    /// Reads bytes directly into `buf`'s spare capacity (reserving at least 64
+    /// bytes when full so `Ok(0)` unconditionally means end of stream), as
+    /// [`TcpStream::read_vec`] does. This is an inherent method (not part of
+    /// [`AsyncRead`]).
     pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         poll_fn(|cx| self.poll_read_vec(cx, buf)).await
     }
 
     /// Polls for reading bytes directly into `buf`'s next writable chunk, as
-    /// [`TcpStream::poll_read_buf`] does.
+    /// [`TcpStream::poll_read_buf`] does. This is an inherent method (not part
+    /// of [`AsyncRead`]).
     #[cfg(feature = "bytes")]
-    pub fn poll_read_buf<T: bytes::BufMut>(
+    pub fn poll_read_buf<T: bytes::BufMut + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut T,
@@ -1267,9 +1361,10 @@ impl<B: RxBuf> TcpReadHalf<B> {
     }
 
     /// Reads bytes directly into `buf`'s next writable chunk, as
-    /// [`TcpStream::read_buf`] does.
+    /// [`TcpStream::read_buf`] does. This is an inherent method (not part of
+    /// [`AsyncRead`]).
     #[cfg(feature = "bytes")]
-    pub async fn read_buf<T: bytes::BufMut>(&mut self, buf: &mut T) -> io::Result<usize> {
+    pub async fn read_buf<T: bytes::BufMut + ?Sized>(&mut self, buf: &mut T) -> io::Result<usize> {
         poll_fn(|cx| self.poll_read_buf(cx, buf)).await
     }
 
@@ -1297,6 +1392,10 @@ impl TcpWriteHalf {
 
     /// Writes every slice in `bufs` in order, as
     /// [`TcpStream::write_all_vectored`] does.
+    ///
+    /// The contents of `bufs` are unspecified after this method returns. On
+    /// error or cancellation, an unknown prefix of the bytes may have been
+    /// written; this method is not cancel-safe.
     pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         self.stream.write_all_vectored(bufs).await
     }
@@ -3810,12 +3909,19 @@ mod tests {
             }
 
             let mut v = Vec::new();
-            assert_eq!(server.read_vec(&mut v).await.unwrap(), 0);
-            v.reserve(32);
             client.write_all(b"world!").await.unwrap();
-            let n = server.read_vec(&mut v).await.unwrap();
-            assert_eq!(n, 6);
+            while v.len() < 6 {
+                let n = server.read_vec(&mut v).await.unwrap();
+                assert!(n > 0);
+            }
             assert_eq!(&v, b"world!");
+            v.reserve(32);
+            client.write_all(b"-more").await.unwrap();
+            while v.len() < 11 {
+                let n = server.read_vec(&mut v).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(&v, b"world!-more");
 
             server
                 .set_read_timeout(Some(Duration::from_millis(20)))

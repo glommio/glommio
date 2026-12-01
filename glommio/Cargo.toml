@@ -196,9 +196,8 @@ name              = "shared_channel_registry"
 required-features = ["bench"]
 
 [[bench]]
-harness           = false
-name              = "tcp_datapath"
-required-features = ["bench"]
+harness = false
+name    = "tcp_datapath"
 
 [[example]]
 name = "pingpong_ladder"

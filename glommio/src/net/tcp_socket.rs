@@ -4068,4 +4068,457 @@ mod tests {
             assert!(saw_broken_pipe, "closed peer was never reported");
         });
     }
+
+    /// Exercises shortening, lengthening, and clearing `read_timeout` while
+    /// `poll_read_uninit` is already pending via `Rc<RefCell<TcpStream<B>>>`,
+    /// confirming re-arming and untouched poison tail on late delivery.
+    async fn assert_changing_read_timeout_while_read_uninit_pending_rearms<B: RxBuf + 'static>(
+        stream: Rc<RefCell<TcpStream<B>>>,
+        peer: &mut TcpStream,
+    ) {
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let s = stream.clone();
+        let reader = crate::spawn_local(async move {
+            let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+            poll_fn(|cx| s.borrow_mut().poll_read_uninit(cx, &mut buf)).await
+        });
+        Timer::new(Duration::from_millis(10)).await;
+        let t0 = Instant::now();
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+            .await
+            .expect("pending read_uninit hung after shortening read_timeout");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "shortened read_timeout on read_uninit did not fire promptly: {:?}",
+            t0.elapsed()
+        );
+
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .unwrap();
+        let s = stream.clone();
+        let reader = crate::spawn_local(async move {
+            let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+            poll_fn(|cx| s.borrow_mut().poll_read_uninit(cx, &mut buf)).await
+        });
+        Timer::new(Duration::from_millis(10)).await;
+        let t0 = Instant::now();
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let res = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+            .await
+            .expect("pending read_uninit hung after lengthening read_timeout");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(100),
+            "lengthened read_timeout on read_uninit fired on old deadline: {:?}",
+            t0.elapsed()
+        );
+
+        stream
+            .borrow()
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .unwrap();
+        let s = stream.clone();
+        let polls = Rc::new(Cell::new(0usize));
+        let reader_polls = polls.clone();
+        let reader = crate::spawn_local(async move {
+            let mut buf = [MaybeUninit::new(0xCCu8); 8];
+            let n = poll_fn(|cx| {
+                let poll = s.borrow_mut().poll_read_uninit(cx, &mut buf);
+                if poll.is_pending() {
+                    reader_polls.set(reader_polls.get() + 1);
+                }
+                poll
+            })
+            .await
+            .unwrap();
+            (n, buf)
+        });
+        Timer::new(Duration::from_millis(10)).await;
+        let before = polls.get();
+        assert!(before >= 1, "read_uninit did not park before clearing");
+        stream.borrow().set_read_timeout(None).unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(
+            polls.get() > before,
+            "clearing read_timeout did not wake pending read_uninit"
+        );
+        Timer::new(Duration::from_millis(60)).await;
+        peer.write_all(b"ok").await.unwrap();
+        let (n, buf) = crate::timer::timeout(Duration::from_secs(1), async { Ok(reader.await) })
+            .await
+            .expect("cleared read_timeout on read_uninit did not receive late data");
+        assert_eq!(n, 2);
+        let init = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        assert_eq!(init, b"ok");
+        for tail in &buf[n..] {
+            assert_eq!(unsafe { tail.assume_init() }, 0xCC);
+        }
+    }
+
+    /// Live `set_read_timeout` mid-wait updates on `read_uninit` work across
+    /// `NonBuffered`, buffered completion (`rx_source`), and multishot
+    /// (`rx_multi`) streams.
+    #[test]
+    fn changing_read_timeout_while_read_uninit_is_pending_rearms_across_modes() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = TcpStream::connect(addr).await.unwrap();
+            let stream = Rc::new(RefCell::new(listener.accept().await.unwrap()));
+            assert_changing_read_timeout_while_read_uninit_pending_rearms(stream, &mut peer).await;
+
+            let mut peer_buf = TcpStream::connect(addr).await.unwrap();
+            let buffered = listener.accept().await.unwrap().buffered();
+            assert!(!buffered.multishot_armed());
+            let stream_buf = Rc::new(RefCell::new(buffered));
+            assert_changing_read_timeout_while_read_uninit_pending_rearms(
+                stream_buf,
+                &mut peer_buf,
+            )
+            .await;
+        });
+
+        LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut peer = TcpStream::connect(addr).await.unwrap();
+                let server = listener.accept().await.unwrap().buffered();
+                assert!(server.multishot_armed());
+                let stream = Rc::new(RefCell::new(server));
+                assert_changing_read_timeout_while_read_uninit_pending_rearms(
+                    stream.clone(),
+                    &mut peer,
+                )
+                .await;
+                assert!(stream.borrow().multishot_armed());
+            });
+    }
+
+    /// Polls `read_uninit` once against a stack-local `[MaybeUninit<u8>; 32]`,
+    /// drops the future while pending, and overwrites the stack buffer before
+    /// returning so no caller pointer could safely have escaped to the kernel.
+    #[inline(never)]
+    async fn poll_once_and_clobber_stack_uninit<B: RxBuf>(stream: &mut TcpStream<B>) {
+        let mut stack_buf = [MaybeUninit::new(0xEEu8); 32];
+        assert!(
+            futures_lite::future::poll_once(stream.read_uninit(&mut stack_buf))
+                .await
+                .is_none()
+        );
+        stack_buf.fill(MaybeUninit::new(0xDDu8));
+        std::hint::black_box(&stack_buf);
+    }
+
+    /// Dropping a `read_uninit` future backed by a stack `[MaybeUninit<u8>; N]`
+    /// mid-flight across `NonBuffered`, `Preallocated` (`rx_source`), and
+    /// `RecvBuffers` (`rx_multi`) never leaves a dangling pointer in the ring
+    /// and delivers exact bytes into a fresh replacement buffer.
+    #[test]
+    fn read_uninit_stack_buffer_cancelled_mid_flight_and_replaced_across_modes() {
+        let payload = b"stack-safe-payload";
+
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            poll_once_and_clobber_stack_uninit(&mut server).await;
+            Timer::new(Duration::from_millis(10)).await;
+            client.write_all(payload).await.unwrap();
+            let mut fresh = [MaybeUninit::new(0xAAu8); 64];
+            let mut got = Vec::new();
+            while got.len() < payload.len() {
+                let slice = server.read_uninit(&mut fresh).await.unwrap();
+                let n = slice.len();
+                assert!(n > 0);
+                got.extend_from_slice(slice);
+                for tail in &fresh[n..] {
+                    assert_eq!(unsafe { tail.assume_init() }, 0xAA);
+                }
+            }
+            assert_eq!(&got, payload);
+
+            let mut client_buf = TcpStream::connect(addr).await.unwrap();
+            let mut server_buf = listener
+                .accept()
+                .await
+                .unwrap()
+                .buffered_with(Preallocated::new(32));
+            assert!(!server_buf.multishot_armed());
+            poll_once_and_clobber_stack_uninit(&mut server_buf).await;
+            Timer::new(Duration::from_millis(10)).await;
+            client_buf.write_all(payload).await.unwrap();
+            let mut fresh_buf = [MaybeUninit::new(0xAAu8); 64];
+            let mut got_buf = Vec::new();
+            while got_buf.len() < payload.len() {
+                let slice = server_buf.read_uninit(&mut fresh_buf).await.unwrap();
+                let n = slice.len();
+                assert!(n > 0);
+                got_buf.extend_from_slice(slice);
+                for tail in &fresh_buf[n..] {
+                    assert_eq!(unsafe { tail.assume_init() }, 0xAA);
+                }
+            }
+            assert_eq!(&got_buf, payload);
+        });
+
+        LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                let mut server = listener
+                    .accept()
+                    .await
+                    .unwrap()
+                    .buffered_with(Preallocated::new(32));
+                assert!(server.multishot_armed());
+
+                poll_once_and_clobber_stack_uninit(&mut server).await;
+                Timer::new(Duration::from_millis(10)).await;
+                client.write_all(payload).await.unwrap();
+
+                let mut fresh = [MaybeUninit::new(0xAAu8); 64];
+                let mut got = Vec::new();
+                while got.len() < payload.len() {
+                    let slice = server.read_uninit(&mut fresh).await.unwrap();
+                    let n = slice.len();
+                    assert!(n > 0);
+                    got.extend_from_slice(slice);
+                    for tail in &fresh[n..] {
+                        assert_eq!(unsafe { tail.assume_init() }, 0xAA);
+                    }
+                }
+                assert_eq!(&got, payload);
+                let held = crate::executor()
+                    .reactor()
+                    .sys
+                    .recv_buffers()
+                    .map(|b| b.borrow().held())
+                    .unwrap_or(0);
+                assert_eq!(held, 0);
+            });
+    }
+
+    /// Stress-tests dropping and cancelling `rx_multi` streams across every
+    /// lifecycle and error transition (`Enqueued`, `Dispatched`, `ENOBUFS`,
+    /// throttled `ECANCELED`, `EINVAL` bundled/plain downgrade, and
+    /// `rx_multi_parked`), asserting zero leaked provided buffers and healthy
+    /// sibling reads afterward.
+    #[test]
+    fn rx_multi_drop_and_cancel_stress_across_all_terminal_states() {
+        let buffers_held = || {
+            crate::executor()
+                .reactor()
+                .sys
+                .recv_buffers()
+                .map(|b| b.borrow().held())
+                .unwrap_or(0)
+        };
+
+        LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+
+                let (_w_enq, r_enq) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener.accept().await.unwrap().buffered(),
+                );
+                assert!(r_enq.multishot_armed());
+                drop(r_enq);
+
+                let (mut w_disp, mut r_disp) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener
+                        .accept()
+                        .await
+                        .unwrap()
+                        .buffered_with(Preallocated::new(256)),
+                );
+                Timer::new(Duration::from_millis(10)).await;
+                w_disp.write_all(&[0x33u8; 160]).await.unwrap();
+                Timer::new(Duration::from_millis(10)).await;
+                let mut partial = [MaybeUninit::<u8>::uninit(); 40];
+                let got = r_disp.read_uninit(&mut partial).await.unwrap();
+                assert_eq!(got.len(), 40);
+                drop(r_disp);
+                drop(w_disp);
+
+                let (mut w_thr, mut r_thr) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener.accept().await.unwrap().buffered(),
+                );
+                r_thr.stream.throttle_multishot();
+                r_thr
+                    .stream
+                    .end_multishot_with(io::Error::from_raw_os_error(libc::ECANCELED), false);
+                w_thr.write_all(b"after-throttle").await.unwrap();
+                let mut tbuf = [MaybeUninit::<u8>::uninit(); 32];
+                let got = r_thr.read_uninit(&mut tbuf).await.unwrap();
+                assert_eq!(got, b"after-throttle");
+                assert!(r_thr.multishot_armed());
+                r_thr.stream.throttle_multishot();
+                r_thr
+                    .stream
+                    .end_multishot_with(io::Error::from_raw_os_error(libc::ECANCELED), false);
+                drop(r_thr);
+                drop(w_thr);
+
+                let (w_einv_drop, r_einv_drop) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener.accept().await.unwrap().buffered(),
+                );
+                r_einv_drop
+                    .stream
+                    .end_multishot_with(io::Error::from_raw_os_error(libc::EINVAL), true);
+                drop(r_einv_drop);
+                w_einv_drop.shutdown(Shutdown::Both).await.ok();
+
+                let (mut w_park, mut r_park) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener
+                        .accept()
+                        .await
+                        .unwrap()
+                        .buffered_with(Preallocated::new(32)),
+                );
+                r_park.park_multishot();
+                let big_payload = vec![0x77u8; 128];
+                w_park.write_all(&big_payload).await.unwrap();
+                let mut big_buf = [MaybeUninit::<u8>::uninit(); 256];
+                let mut got_park = Vec::new();
+                while got_park.len() < big_payload.len() {
+                    let s = r_park.read_uninit(&mut big_buf).await.unwrap();
+                    assert!(!s.is_empty());
+                    got_park.extend_from_slice(s);
+                }
+                assert_eq!(got_park, big_payload);
+                assert!(r_park.multishot_armed() && !r_park.multishot_parked());
+                r_park.park_multishot();
+                poll_once_and_clobber_stack_uninit(&mut r_park).await;
+                drop(r_park);
+                drop(w_park);
+
+                Timer::new(Duration::from_millis(20)).await;
+                assert_eq!(buffers_held(), 0, "leaked provided buffers after drops");
+
+                let (mut w_sib, mut r_sib) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener.accept().await.unwrap().buffered(),
+                );
+                w_sib.write_all(b"sibling-intact").await.unwrap();
+                let mut sbuf = [MaybeUninit::<u8>::uninit(); 32];
+                let got = r_sib.read_uninit(&mut sbuf).await.unwrap();
+                assert_eq!(got, b"sibling-intact");
+                assert_eq!(buffers_held(), 0);
+                drop(r_sib);
+                drop(w_sib);
+
+                let (mut w_einv, mut r_einv) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener.accept().await.unwrap().buffered(),
+                );
+                r_einv
+                    .stream
+                    .end_multishot_with(io::Error::from_raw_os_error(libc::EINVAL), true);
+                w_einv.write_all(b"plain-ok").await.unwrap();
+                let mut ebuf = [MaybeUninit::<u8>::uninit(); 16];
+                let got = r_einv.read_uninit(&mut ebuf).await.unwrap();
+                assert_eq!(got, b"plain-ok");
+                assert!(r_einv.multishot_armed());
+                r_einv
+                    .stream
+                    .end_multishot_with(io::Error::from_raw_os_error(libc::EINVAL), false);
+                w_einv.write_all(b"fallback-ok").await.unwrap();
+                let got = r_einv.read_uninit(&mut ebuf).await.unwrap();
+                assert_eq!(got, b"fallback-ok");
+                assert!(!r_einv.multishot_armed());
+                drop(r_einv);
+                drop(w_einv);
+                Timer::new(Duration::from_millis(20)).await;
+                assert_eq!(buffers_held(), 0, "leaked provided buffers after EINVAL");
+            });
+
+        LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(4, 32))
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+
+                let _ = crate::executor().io_stats();
+                let (mut w_enobufs, mut r_enobufs) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener
+                        .accept()
+                        .await
+                        .unwrap()
+                        .buffered_with(Preallocated::new(512)),
+                );
+                let payload: Vec<u8> = (0..512usize).map(|i| (i % 251) as u8).collect();
+                w_enobufs.write_all(&payload).await.unwrap();
+                Timer::new(Duration::from_millis(20)).await;
+
+                let mut got = Vec::with_capacity(payload.len());
+                let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+                while got.len() < payload.len() {
+                    let s = r_enobufs.read_uninit(&mut buf).await.unwrap();
+                    assert!(!s.is_empty());
+                    got.extend_from_slice(s);
+                }
+                assert_eq!(got, payload);
+                assert!(
+                    crate::executor()
+                        .io_stats()
+                        .all_rings()
+                        .recv_buffers_exhausted()
+                        > 0
+                );
+
+                let (mut w_drop, r_drop) = (
+                    TcpStream::connect(addr).await.unwrap(),
+                    listener
+                        .accept()
+                        .await
+                        .unwrap()
+                        .buffered_with(Preallocated::new(512)),
+                );
+                w_drop.write_all(&payload).await.unwrap();
+                Timer::new(Duration::from_millis(20)).await;
+                drop(r_drop);
+                drop(w_drop);
+                Timer::new(Duration::from_millis(20)).await;
+                assert_eq!(
+                    buffers_held(),
+                    0,
+                    "leaked provided buffers after ENOBUFS drop"
+                );
+            });
+    }
 }

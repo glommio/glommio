@@ -1986,4 +1986,102 @@ mod tests {
             assert_eq!(step, 4);
         });
     }
+
+    /// Exercises the exact `MaybeUninit<u8>` copy, slice provenance, `Vec`
+    /// spare-capacity advancement, initialized-slice delegation, and optional
+    /// `bytes::BufMut` patterns across zero-length, partial, full, and
+    /// uninitialized-tail buffers (runnable under Miri).
+    #[test]
+    fn maybe_uninit_rx_buf_copy_and_slice_provenance() {
+        use super::{Preallocated, RxBuf};
+        use std::mem::MaybeUninit;
+
+        fn drain_into_uninit(rx: &mut Preallocated, dst: &mut [MaybeUninit<u8>]) -> usize {
+            if dst.is_empty() {
+                return 0;
+            }
+            let avail = rx.as_bytes();
+            let n = avail.len().min(dst.len());
+            if n > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(avail.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
+                }
+                rx.consume(n);
+            }
+            n
+        }
+
+        let mut rx = Preallocated::new(32);
+        let src = b"glommio-uninit-miri";
+        rx.unfilled()[..src.len()].copy_from_slice(src);
+        rx.handle_result(src.len());
+
+        let mut empty: [MaybeUninit<u8>; 0] = [];
+        assert_eq!(drain_into_uninit(&mut rx, &mut empty), 0);
+        assert_eq!(rx.as_bytes(), src);
+
+        let mut partial = [MaybeUninit::<u8>::uninit(); 7];
+        let n = drain_into_uninit(&mut rx, &mut partial);
+        assert_eq!(n, 7);
+        let init = unsafe { std::slice::from_raw_parts_mut(partial.as_mut_ptr().cast::<u8>(), n) };
+        assert_eq!(init, b"glommio");
+
+        let mut oversized = [MaybeUninit::<u8>::uninit(); 32];
+        let n = drain_into_uninit(&mut rx, &mut oversized[..8]);
+        assert_eq!(n, 8);
+        let init =
+            unsafe { std::slice::from_raw_parts_mut(oversized.as_mut_ptr().cast::<u8>(), n) };
+        assert_eq!(init, b"-uninit-");
+
+        let mut delegated = [0xAAu8; 8];
+        let uninit_delegated = unsafe {
+            std::slice::from_raw_parts_mut(
+                delegated.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                delegated.len(),
+            )
+        };
+        let n = drain_into_uninit(&mut rx, uninit_delegated);
+        assert_eq!(n, 4);
+        assert_eq!(&delegated[..4], b"miri");
+        assert_eq!(&delegated[4..], &[0xAA; 4]);
+        assert!(rx.is_empty());
+
+        let src2 = b"spare-vec";
+        rx.unfilled()[..src2.len()].copy_from_slice(src2);
+        rx.handle_result(src2.len());
+        let mut v = Vec::with_capacity(16);
+        let spare = v.spare_capacity_mut();
+        let spare_len = spare.len();
+        let n = drain_into_uninit(&mut rx, spare);
+        assert!(n <= spare_len);
+        let new_len = v.len() + n;
+        unsafe {
+            v.set_len(new_len);
+        }
+        assert_eq!(&v, src2);
+
+        #[cfg(feature = "bytes")]
+        {
+            use bytes::{BufMut, BytesMut};
+
+            let src3 = b"bytes-mut";
+            rx.unfilled()[..src3.len()].copy_from_slice(src3);
+            rx.handle_result(src3.len());
+            let mut bm = BytesMut::with_capacity(16);
+            let dst = bm.chunk_mut();
+            let chunk_len = dst.len();
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                    chunk_len,
+                )
+            };
+            let n = drain_into_uninit(&mut rx, slice);
+            assert!(n <= chunk_len);
+            unsafe {
+                bm.advance_mut(n);
+            }
+            assert_eq!(&bm[..], src3);
+        }
+    }
 }

@@ -7,14 +7,16 @@
 //! 1. **128 B framed RPC ping-pong**: 4-byte big-endian length prefix + 128 B
 //!    payload comparing `NonBuffered` `AsyncRead` with per-read 64 KiB /
 //!    256 KiB zero-fill (simulating `BytesMut` spare-capacity zeroing) against
-//!    small and 64 KiB reused buffers (lower bound for `recv_uninit`).
+//!    small and 64 KiB reused buffers as well as `read_uninit` / `read_vec`.
 //! 2. **Framed TX (`16 KiB`, `128 KiB`, `1 MiB`)**: throughput (GiB/s) and
 //!    per-frame p50 / p99 latency via `AsyncWrite::write_all` (contiguous
-//!    frame) and `AsyncWrite::write_vectored` (4-byte header + payload).
+//!    frame), manual `AsyncWrite::write_vectored` (4-byte header + payload),
+//!    and `TcpStream::write_all_vectored`.
 //! 3. **10 MiB framed RX**: throughput (GiB/s), per-frame p50 / p99 latency,
 //!    `VmRSS` / `VmHWM`, and `recv_buffers_exhausted` across `NonBuffered`
-//!    zero-filled and reused variants as well as `Multishot Ring(512x8K)` +
-//!    `Preallocated(64K)` via both `AsyncRead` and `AsyncBufRead`.
+//!    zero-filled, reused, `read_uninit`, and `read_vec` variants as well as
+//!    `Multishot Ring(512x8K)` + `Preallocated(64K)` via `AsyncRead`,
+//!    `read_vec`, `AsyncBufRead -> Vec`, and true 0-copy `AsyncBufRead` scan.
 //!
 //! Run with:
 //! ```bash
@@ -26,6 +28,7 @@
 use std::{
     hint::black_box,
     io::{self, IoSlice},
+    mem::MaybeUninit,
     net::{Shutdown, SocketAddr},
     sync::mpsc,
     time::{Duration, Instant},
@@ -370,6 +373,12 @@ enum PingPongMode {
     Reused512B,
     /// Reuses a 64 KiB buffer with no per-read zero-fill.
     Reused64K,
+    /// Reads into an uninitialized 64 KiB `[MaybeUninit<u8>]` via `read_uninit`.
+    ReadUninit64K,
+    /// Reads into an uninitialized 256 KiB `[MaybeUninit<u8>]` via `read_uninit`.
+    ReadUninit256K,
+    /// Reads into a 64 KiB `Vec<u8>` spare capacity via `read_vec`.
+    ReadVec64K,
 }
 
 impl PingPongMode {
@@ -380,14 +389,19 @@ impl PingPongMode {
             Self::ZeroFill256K => "NonBuffered + zero-fill 256 KiB",
             Self::Reused512B => "NonBuffered + reused 512 B (no zero-fill)",
             Self::Reused64K => "NonBuffered + reused 64 KiB (no zero-fill)",
+            Self::ReadUninit64K => "NonBuffered + read_uninit (64 KiB)",
+            Self::ReadUninit256K => "NonBuffered + read_uninit (256 KiB)",
+            Self::ReadVec64K => "NonBuffered + read_vec (64 KiB)",
         }
     }
 
     /// Receive buffer capacity in bytes for this mode.
     fn buf_size(self) -> usize {
         match self {
-            Self::ZeroFill64K | Self::Reused64K => 64 * 1024,
-            Self::ZeroFill256K => 256 * 1024,
+            Self::ZeroFill64K | Self::Reused64K | Self::ReadUninit64K | Self::ReadVec64K => {
+                64 * 1024
+            }
+            Self::ZeroFill256K | Self::ReadUninit256K => 256 * 1024,
             Self::Reused512B => 512,
         }
     }
@@ -428,51 +442,148 @@ async fn run_rpc_client_loop(
     hist: &mut Histogram<u64>,
 ) -> (Duration, Duration) {
     let req = build_frame(RPC_PAYLOAD_BYTES);
-    let mut rx_buf = vec![0u8; mode.buf_size()];
-    let zero_fill = mode.zero_fill();
     let total_iters = warmup + measured;
     let mut bench_start = Instant::now();
     let mut cpu_start = thread_cpu();
 
-    for iter in 0..total_iters {
-        if iter == warmup {
-            bench_start = Instant::now();
-            cpu_start = thread_cpu();
-        }
+    match mode {
+        PingPongMode::ZeroFill64K
+        | PingPongMode::ZeroFill256K
+        | PingPongMode::Reused512B
+        | PingPongMode::Reused64K => {
+            let mut rx_buf = vec![0u8; mode.buf_size()];
+            let zero_fill = mode.zero_fill();
 
-        let iter_start = Instant::now();
-        stream.write_all(&req).await.expect("client write rpc");
+            for iter in 0..total_iters {
+                if iter == warmup {
+                    bench_start = Instant::now();
+                    cpu_start = thread_cpu();
+                }
 
-        let mut filled = 0usize;
-        let mut target_len = FRAME_HEADER_LEN;
-        let mut header_parsed = false;
+                let iter_start = Instant::now();
+                stream.write_all(&req).await.expect("client write rpc");
 
-        while filled < target_len {
-            if zero_fill {
-                rx_buf[filled..].fill(0);
-                black_box(rx_buf.as_ptr());
+                let mut filled = 0usize;
+                let mut target_len = FRAME_HEADER_LEN;
+                let mut header_parsed = false;
+
+                while filled < target_len {
+                    if zero_fill {
+                        rx_buf[filled..].fill(0);
+                        black_box(rx_buf.as_ptr());
+                    }
+                    let n = stream
+                        .read(&mut rx_buf[filled..])
+                        .await
+                        .expect("client read rpc");
+                    assert!(n > 0, "unexpected EOF during RPC ping-pong");
+                    filled += n;
+                    if !header_parsed && filled >= FRAME_HEADER_LEN {
+                        let len = u32::from_be_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]])
+                            as usize;
+                        assert_eq!(len, RPC_PAYLOAD_BYTES);
+                        target_len = FRAME_HEADER_LEN + len;
+                        header_parsed = true;
+                    }
+                }
+
+                assert_eq!(filled, RPC_WIRE_BYTES);
+                assert_eq!(rx_buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+                assert_eq!(rx_buf[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+                black_box((rx_buf[FRAME_HEADER_LEN], rx_buf[RPC_WIRE_BYTES - 1]));
+
+                if iter >= warmup {
+                    record_ns(hist, iter_start.elapsed());
+                }
             }
-            let n = stream
-                .read(&mut rx_buf[filled..])
-                .await
-                .expect("client read rpc");
-            assert!(n > 0, "unexpected EOF during RPC ping-pong");
-            filled += n;
-            if !header_parsed && filled >= FRAME_HEADER_LEN {
-                let len = u32::from_be_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]) as usize;
-                assert_eq!(len, RPC_PAYLOAD_BYTES);
-                target_len = FRAME_HEADER_LEN + len;
-                header_parsed = true;
+        }
+        PingPongMode::ReadUninit64K | PingPongMode::ReadUninit256K => {
+            let mut rx_buf = vec![MaybeUninit::<u8>::uninit(); mode.buf_size()];
+
+            for iter in 0..total_iters {
+                if iter == warmup {
+                    bench_start = Instant::now();
+                    cpu_start = thread_cpu();
+                }
+
+                let iter_start = Instant::now();
+                stream.write_all(&req).await.expect("client write rpc");
+
+                let mut filled = 0usize;
+                let mut target_len = FRAME_HEADER_LEN;
+                let mut header_parsed = false;
+
+                while filled < target_len {
+                    let got = stream
+                        .read_uninit(&mut rx_buf[filled..])
+                        .await
+                        .expect("client read_uninit rpc");
+                    let n = got.len();
+                    assert!(n > 0, "unexpected EOF during RPC read_uninit");
+                    filled += n;
+                    if !header_parsed && filled >= FRAME_HEADER_LEN {
+                        let init = unsafe {
+                            std::slice::from_raw_parts(rx_buf.as_ptr().cast::<u8>(), filled)
+                        };
+                        let len = u32::from_be_bytes([init[0], init[1], init[2], init[3]]) as usize;
+                        assert_eq!(len, RPC_PAYLOAD_BYTES);
+                        target_len = FRAME_HEADER_LEN + len;
+                        header_parsed = true;
+                    }
+                }
+
+                assert_eq!(filled, RPC_WIRE_BYTES);
+                let init =
+                    unsafe { std::slice::from_raw_parts(rx_buf.as_ptr().cast::<u8>(), filled) };
+                assert_eq!(init[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+                assert_eq!(init[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+                black_box((init[FRAME_HEADER_LEN], init[RPC_WIRE_BYTES - 1]));
+
+                if iter >= warmup {
+                    record_ns(hist, iter_start.elapsed());
+                }
             }
         }
+        PingPongMode::ReadVec64K => {
+            let mut rx_buf = Vec::with_capacity(mode.buf_size());
 
-        assert_eq!(filled, RPC_WIRE_BYTES);
-        assert_eq!(rx_buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
-        assert_eq!(rx_buf[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
-        black_box((rx_buf[FRAME_HEADER_LEN], rx_buf[RPC_WIRE_BYTES - 1]));
+            for iter in 0..total_iters {
+                if iter == warmup {
+                    bench_start = Instant::now();
+                    cpu_start = thread_cpu();
+                }
 
-        if iter >= warmup {
-            record_ns(hist, iter_start.elapsed());
+                let iter_start = Instant::now();
+                stream.write_all(&req).await.expect("client write rpc");
+
+                rx_buf.clear();
+                let mut target_len = FRAME_HEADER_LEN;
+                let mut header_parsed = false;
+
+                while rx_buf.len() < target_len {
+                    let n = stream
+                        .read_vec(&mut rx_buf)
+                        .await
+                        .expect("client read_vec rpc");
+                    assert!(n > 0, "unexpected EOF during RPC read_vec");
+                    if !header_parsed && rx_buf.len() >= FRAME_HEADER_LEN {
+                        let len = u32::from_be_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]])
+                            as usize;
+                        assert_eq!(len, RPC_PAYLOAD_BYTES);
+                        target_len = FRAME_HEADER_LEN + len;
+                        header_parsed = true;
+                    }
+                }
+
+                assert_eq!(rx_buf.len(), RPC_WIRE_BYTES);
+                assert_eq!(rx_buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+                assert_eq!(rx_buf[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+                black_box((rx_buf[FRAME_HEADER_LEN], rx_buf[RPC_WIRE_BYTES - 1]));
+
+                if iter >= warmup {
+                    record_ns(hist, iter_start.elapsed());
+                }
+            }
         }
     }
 
@@ -660,17 +771,20 @@ fn run_concurrent_ping_pong_case(cpus: &CpuPair, mode: PingPongMode) -> PingPong
 #[derive(Debug, Clone, Copy)]
 enum TxMode {
     /// Single contiguous `[4B hdr | payload]` buffer via `write_all`.
-    WriteAll,
-    /// Split 4-byte header + payload via `write_vectored`.
-    WriteVectored,
+    Contiguous,
+    /// Split 4-byte header + payload via manual `write_vectored` loop.
+    ManualVectored,
+    /// Split 4-byte header + payload via `TcpStream::write_all_vectored`.
+    AllVectored,
 }
 
 impl TxMode {
     /// Display name for the TX write method.
     fn label(self) -> &'static str {
         match self {
-            Self::WriteAll => "write_all (contiguous)",
-            Self::WriteVectored => "write_vectored (hdr+body)",
+            Self::Contiguous => "write_all (contiguous)",
+            Self::ManualVectored => "write_vectored (hdr+body)",
+            Self::AllVectored => "write_all_vectored (hdr+body)",
         }
     }
 }
@@ -785,10 +899,17 @@ fn run_tx_case(cpus: &CpuPair, payload_bytes: usize, mode: TxMode) -> TxResult {
 
             for _ in 0..warmup_frames {
                 match mode {
-                    TxMode::WriteAll => stream.write_all(&frame).await.expect("warmup write_all"),
-                    TxMode::WriteVectored => write_frame_vectored(&mut stream, &header, &payload)
+                    TxMode::Contiguous => stream.write_all(&frame).await.expect("warmup write_all"),
+                    TxMode::ManualVectored => write_frame_vectored(&mut stream, &header, &payload)
                         .await
                         .expect("warmup write_vectored"),
+                    TxMode::AllVectored => {
+                        let mut bufs = [IoSlice::new(&header), IoSlice::new(&payload)];
+                        stream
+                            .write_all_vectored(&mut bufs)
+                            .await
+                            .expect("warmup write_all_vectored");
+                    }
                 }
             }
 
@@ -803,10 +924,17 @@ fn run_tx_case(cpus: &CpuPair, payload_bytes: usize, mode: TxMode) -> TxResult {
             for _ in 0..measured_frames {
                 let frame_start = Instant::now();
                 match mode {
-                    TxMode::WriteAll => stream.write_all(&frame).await.expect("write_all"),
-                    TxMode::WriteVectored => write_frame_vectored(&mut stream, &header, &payload)
+                    TxMode::Contiguous => stream.write_all(&frame).await.expect("write_all"),
+                    TxMode::ManualVectored => write_frame_vectored(&mut stream, &header, &payload)
                         .await
                         .expect("write_vectored"),
+                    TxMode::AllVectored => {
+                        let mut bufs = [IoSlice::new(&header), IoSlice::new(&payload)];
+                        stream
+                            .write_all_vectored(&mut bufs)
+                            .await
+                            .expect("write_all_vectored");
+                    }
                 }
                 record_ns(&mut hist, frame_start.elapsed());
             }
@@ -851,6 +979,15 @@ enum RxMode {
     /// `NonBuffered` reading directly into a reused frame buffer in `chunk`
     /// slices with no zero-fill and no extra copy (`recv_uninit` lower bound).
     NonBufferedDirectReused(usize),
+    /// `NonBuffered` reading directly into a fresh `Vec<u8>` spare capacity in
+    /// `chunk`-sized `read_uninit` slices with zero zero-fill.
+    NonBufferedReadUninitChunked(usize),
+    /// `NonBuffered` reading directly into a fresh `Vec<u8>` via `read_vec`
+    /// (full uninitialized spare capacity, zero `unsafe`).
+    NonBufferedReadVecFreshVec,
+    /// `Multishot Ring(512x8K)` + `Preallocated(64K)` using `read_vec` directly
+    /// into a fresh `Vec<u8>` per frame (direct-drain, zero zero-fill).
+    MultishotReadVecFreshVec,
     /// `Multishot Ring(512x8K)` + `Preallocated(64K)` using `AsyncRead` into a
     /// fresh zero-initialized `Vec<u8>` per frame (`read_exact`).
     MultishotAsyncReadFreshVec,
@@ -860,6 +997,9 @@ enum RxMode {
     /// `Multishot Ring(512x8K)` + `Preallocated(64K)` using `AsyncBufRead`
     /// (`fill_buf` / `consume`) copying into a fresh `Vec<u8>` per frame.
     MultishotAsyncBufReadFreshVec,
+    /// `Multishot Ring(512x8K)` + `Preallocated(64K)` using `AsyncBufRead`
+    /// (`fill_buf` / `consume`) scanning bytes in place with zero copy.
+    MultishotAsyncBufReadScan,
 }
 
 impl RxMode {
@@ -890,6 +1030,16 @@ impl RxMode {
                     format_size_label(sz)
                 )
             }
+            Self::NonBufferedReadUninitChunked(sz) => {
+                format!(
+                    "NonBuffered + read_uninit {} (fresh Vec)",
+                    format_size_label(sz)
+                )
+            }
+            Self::NonBufferedReadVecFreshVec => "NonBuffered + read_vec (fresh Vec)".to_string(),
+            Self::MultishotReadVecFreshVec => {
+                "Multishot(512x8K) + Prealloc(64K) read_vec (fresh Vec)".to_string()
+            }
             Self::MultishotAsyncReadFreshVec => {
                 "Multishot(512x8K) + Prealloc(64K) AsyncRead (fresh Vec)".to_string()
             }
@@ -899,6 +1049,9 @@ impl RxMode {
             Self::MultishotAsyncBufReadFreshVec => {
                 "Multishot(512x8K) + Prealloc(64K) AsyncBufRead -> Vec".to_string()
             }
+            Self::MultishotAsyncBufReadScan => {
+                "Multishot(512x8K) + Prealloc(64K) AsyncBufRead scan".to_string()
+            }
         }
     }
 
@@ -906,9 +1059,11 @@ impl RxMode {
     fn uses_multishot(self) -> bool {
         matches!(
             self,
-            Self::MultishotAsyncReadFreshVec
+            Self::MultishotReadVecFreshVec
+                | Self::MultishotAsyncReadFreshVec
                 | Self::MultishotAsyncReadReusedVec
                 | Self::MultishotAsyncBufReadFreshVec
+                | Self::MultishotAsyncBufReadScan
         )
     }
 }
@@ -1287,6 +1442,212 @@ async fn rx_multishot_buf_read(
     )
 }
 
+/// Reads 10 MiB frames on a `NonBuffered` stream directly into a fresh `Vec`
+/// spare capacity using `chunk`-sized `read_uninit` calls with no zero-fill.
+async fn rx_nonbuffered_read_uninit_chunked(
+    stream: &mut TcpStream,
+    chunk: usize,
+    total_frames: usize,
+    hist: &mut Histogram<u64>,
+) -> (Duration, Duration) {
+    let mut carry: Vec<u8> = Vec::new();
+    let mut bench_start = Instant::now();
+    let mut cpu_start = thread_cpu();
+
+    for frame_idx in 0..total_frames {
+        if frame_idx == RX_WARMUP_FRAMES {
+            let _ = glommio::executor().io_stats();
+            bench_start = Instant::now();
+            cpu_start = thread_cpu();
+        }
+
+        let frame_start = Instant::now();
+        let mut buf = std::mem::take(&mut carry);
+
+        while buf.len() < FRAME_HEADER_LEN {
+            buf.reserve(chunk);
+            let spare = buf.spare_capacity_mut();
+            let to_read = spare.len().min(chunk);
+            let n = stream
+                .read_uninit(&mut spare[..to_read])
+                .await
+                .expect("rx read_uninit header")
+                .len();
+            assert!(n > 0, "unexpected EOF reading uninit header");
+            let new_len = buf.len() + n;
+            unsafe {
+                buf.set_len(new_len);
+            }
+        }
+
+        let frame_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        assert_eq!(frame_len, RX_FRAME_PAYLOAD_BYTES);
+        let wire_len = FRAME_HEADER_LEN + frame_len;
+
+        if buf.capacity() < wire_len + chunk {
+            buf.reserve((wire_len + chunk) - buf.len());
+        }
+
+        while buf.len() < wire_len {
+            let spare = buf.spare_capacity_mut();
+            let to_read = spare.len().min(chunk);
+            let n = stream
+                .read_uninit(&mut spare[..to_read])
+                .await
+                .expect("rx read_uninit body")
+                .len();
+            assert!(n > 0, "unexpected EOF reading uninit body");
+            let new_len = buf.len() + n;
+            unsafe {
+                buf.set_len(new_len);
+            }
+        }
+
+        if buf.len() > wire_len {
+            carry = buf[wire_len..].to_vec();
+        }
+
+        assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+        assert_eq!(buf[wire_len - 1], FRAME_LAST_BYTE);
+        black_box((buf[FRAME_HEADER_LEN], buf[wire_len - 1]));
+
+        if frame_idx >= RX_WARMUP_FRAMES {
+            record_ns(hist, frame_start.elapsed());
+        }
+    }
+
+    (
+        bench_start.elapsed(),
+        thread_cpu().saturating_sub(cpu_start),
+    )
+}
+
+/// Reads 10 MiB frames on any `TcpStream<B>` directly into a fresh `Vec<u8>`
+/// via `read_vec` (zero `unsafe`, zero zero-fill).
+async fn rx_read_vec_fresh<B: glommio::net::RxBuf>(
+    stream: &mut TcpStream<B>,
+    total_frames: usize,
+    hist: &mut Histogram<u64>,
+) -> (Duration, Duration) {
+    let mut hdr = Vec::with_capacity(FRAME_HEADER_LEN);
+    assert_eq!(hdr.capacity(), FRAME_HEADER_LEN);
+    let mut bench_start = Instant::now();
+    let mut cpu_start = thread_cpu();
+
+    for frame_idx in 0..total_frames {
+        if frame_idx == RX_WARMUP_FRAMES {
+            let _ = glommio::executor().io_stats();
+            bench_start = Instant::now();
+            cpu_start = thread_cpu();
+        }
+
+        let frame_start = Instant::now();
+        hdr.clear();
+        while hdr.len() < FRAME_HEADER_LEN {
+            let n = stream.read_vec(&mut hdr).await.expect("rx read_vec header");
+            assert!(n > 0, "unexpected EOF reading read_vec header");
+        }
+
+        let frame_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        assert_eq!(frame_len, RX_FRAME_PAYLOAD_BYTES);
+
+        let mut frame = Vec::with_capacity(frame_len);
+        assert_eq!(frame.capacity(), frame_len);
+        while frame.len() < frame_len {
+            let n = stream.read_vec(&mut frame).await.expect("rx read_vec body");
+            assert!(n > 0, "unexpected EOF reading read_vec body");
+        }
+
+        assert_eq!(frame[0], FRAME_FIRST_BYTE);
+        assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
+        black_box((frame[0], frame[frame_len - 1]));
+
+        if frame_idx >= RX_WARMUP_FRAMES {
+            record_ns(hist, frame_start.elapsed());
+        }
+    }
+
+    (
+        bench_start.elapsed(),
+        thread_cpu().saturating_sub(cpu_start),
+    )
+}
+
+/// Folds every byte in `slice` into a running wrapping `u64` checksum to force
+/// a full in-place cache-line scan without allocating or copying.
+fn checksum_bytes(slice: &[u8]) -> u64 {
+    let mut acc = 0u64;
+    let (chunks, rem) = slice.as_chunks::<8>();
+    for &c in chunks {
+        acc = acc.wrapping_add(u64::from_ne_bytes(c));
+    }
+    for &b in rem {
+        acc = acc.wrapping_add(u64::from(b));
+    }
+    acc
+}
+
+/// Reads 10 MiB frames on a multishot-backed `TcpStream<Preallocated>` via
+/// `AsyncBufRead` (`fill_buf` / `consume`), scanning every byte in place with
+/// zero copy and zero per-frame allocation.
+async fn rx_multishot_buf_read_scan(
+    stream: &mut TcpStream<Preallocated>,
+    total_frames: usize,
+    hist: &mut Histogram<u64>,
+) -> (Duration, Duration) {
+    let mut hdr = Vec::with_capacity(FRAME_HEADER_LEN);
+    let mut bench_start = Instant::now();
+    let mut cpu_start = thread_cpu();
+
+    for frame_idx in 0..total_frames {
+        if frame_idx == RX_WARMUP_FRAMES {
+            let _ = glommio::executor().io_stats();
+            bench_start = Instant::now();
+            cpu_start = thread_cpu();
+        }
+
+        let frame_start = Instant::now();
+        hdr.clear();
+        buf_read_into_vec(stream, &mut hdr, FRAME_HEADER_LEN).await;
+        let frame_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        assert_eq!(frame_len, RX_FRAME_PAYLOAD_BYTES);
+
+        let mut remaining = frame_len;
+        let mut first_byte = 0u8;
+        let mut last_byte = 0u8;
+        let mut checksum = 0u64;
+
+        while remaining > 0 {
+            let avail = stream.fill_buf().await.expect("multishot scan fill_buf");
+            assert!(!avail.is_empty(), "unexpected EOF during scan fill_buf");
+            let take = avail.len().min(remaining);
+            let slice = &avail[..take];
+            if remaining == frame_len {
+                first_byte = slice[0];
+            }
+            if take == remaining {
+                last_byte = slice[take - 1];
+            }
+            checksum = checksum.wrapping_add(checksum_bytes(slice));
+            stream.consume(take);
+            remaining -= take;
+        }
+
+        assert_eq!(first_byte, FRAME_FIRST_BYTE);
+        assert_eq!(last_byte, FRAME_LAST_BYTE);
+        black_box(checksum);
+
+        if frame_idx >= RX_WARMUP_FRAMES {
+            record_ns(hist, frame_start.elapsed());
+        }
+    }
+
+    (
+        bench_start.elapsed(),
+        thread_cpu().saturating_sub(cpu_start),
+    )
+}
+
 /// Runs one Suite 3 bulk 10 MiB framed RX case.
 fn run_rx_case(cpus: &CpuPair, mode: RxMode) -> RxResult {
     let total_frames = RX_WARMUP_FRAMES + RX_MEASURED_FRAMES;
@@ -1386,6 +1747,45 @@ fn run_rx_case(cpus: &CpuPair, mode: RxMode) -> RxResult {
                     stream.write_all(&[1u8]).await.ok();
                     (times, mem, exhausted)
                 }
+                RxMode::NonBufferedReadUninitChunked(chunk) => {
+                    let mut stream = raw;
+                    let times = rx_nonbuffered_read_uninit_chunked(
+                        &mut stream,
+                        chunk,
+                        total_frames,
+                        &mut hist,
+                    )
+                    .await;
+                    let exhausted = glommio::executor()
+                        .io_stats()
+                        .all_rings()
+                        .recv_buffers_exhausted();
+                    let mem = ProcMem::current();
+                    stream.write_all(&[1u8]).await.ok();
+                    (times, mem, exhausted)
+                }
+                RxMode::NonBufferedReadVecFreshVec => {
+                    let mut stream = raw;
+                    let times = rx_read_vec_fresh(&mut stream, total_frames, &mut hist).await;
+                    let exhausted = glommio::executor()
+                        .io_stats()
+                        .all_rings()
+                        .recv_buffers_exhausted();
+                    let mem = ProcMem::current();
+                    stream.write_all(&[1u8]).await.ok();
+                    (times, mem, exhausted)
+                }
+                RxMode::MultishotReadVecFreshVec => {
+                    let mut stream = raw.buffered_with(Preallocated::new(MULTISHOT_PREALLOC_BYTES));
+                    let times = rx_read_vec_fresh(&mut stream, total_frames, &mut hist).await;
+                    let exhausted = glommio::executor()
+                        .io_stats()
+                        .all_rings()
+                        .recv_buffers_exhausted();
+                    let mem = ProcMem::current();
+                    stream.write_all(&[1u8]).await.ok();
+                    (times, mem, exhausted)
+                }
                 RxMode::MultishotAsyncReadFreshVec => {
                     let mut stream = raw.buffered_with(Preallocated::new(MULTISHOT_PREALLOC_BYTES));
                     let times =
@@ -1413,6 +1813,18 @@ fn run_rx_case(cpus: &CpuPair, mode: RxMode) -> RxResult {
                 RxMode::MultishotAsyncBufReadFreshVec => {
                     let mut stream = raw.buffered_with(Preallocated::new(MULTISHOT_PREALLOC_BYTES));
                     let times = rx_multishot_buf_read(&mut stream, total_frames, &mut hist).await;
+                    let exhausted = glommio::executor()
+                        .io_stats()
+                        .all_rings()
+                        .recv_buffers_exhausted();
+                    let mem = ProcMem::current();
+                    stream.write_all(&[1u8]).await.ok();
+                    (times, mem, exhausted)
+                }
+                RxMode::MultishotAsyncBufReadScan => {
+                    let mut stream = raw.buffered_with(Preallocated::new(MULTISHOT_PREALLOC_BYTES));
+                    let times =
+                        rx_multishot_buf_read_scan(&mut stream, total_frames, &mut hist).await;
                     let exhausted = glommio::executor()
                         .io_stats()
                         .all_rings()
@@ -1486,13 +1898,13 @@ fn print_tx_table(results: &[TxResult]) {
         TX_MEASURED_BYTES / (1024 * 1024 * 1024)
     );
     println!(
-        "{:<36} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8}",
+        "{:<40} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8}",
         "Case", "GiB/s", "p50 (us)", "p99 (us)", "cpu (us)", "RSS(MiB)", "HWM(MiB)"
     );
-    println!("{}", "-".repeat(106));
+    println!("{}", "-".repeat(110));
     for r in results {
         println!(
-            "{:<36} | {:>8.2} | {:>9.2} | {:>9.2} | {:>9.2} | {:>8.1} | {:>8.1}",
+            "{:<40} | {:>8.2} | {:>9.2} | {:>9.2} | {:>9.2} | {:>8.1} | {:>8.1}",
             r.label,
             r.gib_per_sec,
             r.p50_us,
@@ -1552,15 +1964,21 @@ fn main() {
         PingPongMode::ZeroFill256K,
         PingPongMode::Reused512B,
         PingPongMode::Reused64K,
+        PingPongMode::ReadUninit64K,
+        PingPongMode::ReadUninit256K,
+        PingPongMode::ReadVec64K,
     ];
 
     let tx_cases = [
-        (16 * 1024, TxMode::WriteAll),
-        (16 * 1024, TxMode::WriteVectored),
-        (128 * 1024, TxMode::WriteAll),
-        (128 * 1024, TxMode::WriteVectored),
-        (1024 * 1024, TxMode::WriteAll),
-        (1024 * 1024, TxMode::WriteVectored),
+        (16 * 1024, TxMode::Contiguous),
+        (16 * 1024, TxMode::ManualVectored),
+        (16 * 1024, TxMode::AllVectored),
+        (128 * 1024, TxMode::Contiguous),
+        (128 * 1024, TxMode::ManualVectored),
+        (128 * 1024, TxMode::AllVectored),
+        (1024 * 1024, TxMode::Contiguous),
+        (1024 * 1024, TxMode::ManualVectored),
+        (1024 * 1024, TxMode::AllVectored),
     ];
 
     let rx_modes = [
@@ -1572,9 +1990,14 @@ fn main() {
         RxMode::NonBufferedScratchReused(256 * 1024),
         RxMode::NonBufferedDirectReused(64 * 1024),
         RxMode::NonBufferedDirectReused(256 * 1024),
+        RxMode::NonBufferedReadUninitChunked(64 * 1024),
+        RxMode::NonBufferedReadUninitChunked(256 * 1024),
+        RxMode::NonBufferedReadVecFreshVec,
+        RxMode::MultishotReadVecFreshVec,
         RxMode::MultishotAsyncReadFreshVec,
         RxMode::MultishotAsyncReadReusedVec,
         RxMode::MultishotAsyncBufReadFreshVec,
+        RxMode::MultishotAsyncBufReadScan,
     ];
 
     for round in 1..=cli.rounds {

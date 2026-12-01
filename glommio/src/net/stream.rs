@@ -1349,6 +1349,31 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         self.rx_multi_parked = true;
     }
 
+    /// Snapshot of queued multishot arrivals for tests:
+    /// `(queued_bytes, unreturned_bids, front_returned_bids, arrival_count)`.
+    #[cfg(test)]
+    pub(crate) fn multishot_queue_snapshot(&self) -> (usize, Vec<u16>, usize, usize) {
+        let Some(multi) = self.rx_multi.as_ref() else {
+            return (0, Vec::new(), 0, 0);
+        };
+        let st = multi.source_type();
+        let SourceType::RecvMulti(state) = &*st else {
+            unreachable!("rx_multi holds a multishot receive");
+        };
+        let unreturned = state
+            .ready
+            .iter()
+            .flat_map(|a| a.bids[a.returned_bids..].iter().copied())
+            .collect();
+        let front_returned = state.ready.front().map_or(0, |a| a.returned_bids);
+        (
+            state.queued(),
+            unreturned,
+            front_returned,
+            state.ready.len(),
+        )
+    }
+
     /// Drains queued arrivals from `multi` directly into `out`, returning
     /// `(bytes_copied, returned_any_bids)`.
     ///
@@ -1413,11 +1438,13 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// or throttled `ECANCELED`).
     ///
     /// Leaves EOF (`Ok(0)`), `EINVAL`, and real socket errors intact for the
-    /// next poll, skips re-arming gracefully if the reactor is already gone,
-    /// and skips re-arming when the socket ring is currently borrowed (for
-    /// example while an inline completion waker drains a terminal bundle),
-    /// retaining the terminal `rx_multi` source so the next normal poll
-    /// recovers and re-arms without nested ring borrows.
+    /// next poll, and skips re-arming gracefully if the reactor is already
+    /// gone. The `socket_ring_busy()` guard specifically avoids nested ring
+    /// borrows during a single inline completion-wake read draining a terminal
+    /// bundle, retaining the terminal `rx_multi` source so the next normal
+    /// poll recovers and re-arms. Triggering a second read that enters
+    /// recovery or creating new reactor sources during an active reactor pass
+    /// remains unsupported, matching non-multishot streams.
     fn maybe_proactive_rearm_multishot(&mut self, returned_any: bool) {
         if !returned_any {
             return;
@@ -2489,5 +2516,51 @@ mod miri_probes {
         assert_eq!(n, 30);
         assert_eq!(&bm[..], &expected(30, 5)[..]);
         assert_eq!(p.borrow().held(), 0);
+    }
+
+    /// Confirms `ProvidedBuffers::contiguous_ptr` panics when `offset + len`
+    /// overruns `bids.len() * size` into an adjacent unlent buffer, even when
+    /// later buffers in the pool are lent and `end_byte` stays within the pool.
+    #[test]
+    #[should_panic]
+    fn contiguous_ptr_panics_when_len_exceeds_run_bytes() {
+        let mut p = ProvidedBuffers::unregistered(8, 16);
+        let first_run = p.lend_for_probe(0, 32);
+        let middle = p.lend_for_probe(2, 16);
+        let second_run = p.lend_for_probe(3, 32);
+        assert_eq!(first_run.as_slice(), &[0, 1]);
+        assert_eq!(middle.as_slice(), &[2]);
+        assert_eq!(second_run.as_slice(), &[3, 4]);
+        p.give_back(2);
+        let _ = p.contiguous_ptr(0, 0, 33, &first_run);
+    }
+
+    /// Confirms `ProvidedBuffers::bytes` panics in release and debug builds
+    /// when asked to slice a buffer already returned to the ring.
+    #[test]
+    #[should_panic]
+    fn provided_buffers_bytes_panics_on_unlent_bid() {
+        let mut p = ProvidedBuffers::unregistered(4, 16);
+        let bids = p.lend_for_probe(0, 16);
+        p.give_back(bids[0]);
+        let _ = p.bytes(bids[0], 1);
+    }
+
+    /// Confirms `Arrival::copy_to_uninit` panics in release and debug builds
+    /// when asked to read from a buffer index behind `returned_bids`.
+    #[test]
+    #[should_panic(expected = "reading from a buffer already returned to the kernel")]
+    fn copy_to_uninit_panics_on_returned_prefix() {
+        let mut p = ProvidedBuffers::unregistered(4, 16);
+        let bids = p.lend_for_probe(0, 32);
+        let arrival = Arrival {
+            bids,
+            len: 32,
+            taken: 16,
+            returned_bids: 1,
+            contig_run_end: 0,
+        };
+        let mut out = [MaybeUninit::<u8>::uninit(); 16];
+        let _ = arrival.copy_to_uninit(&p, 0, &mut out);
     }
 }

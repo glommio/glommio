@@ -685,15 +685,24 @@ fn direct_drain_partial_bundle_interleaved_with_peek_recycles_bids_monotonically
 /// received live data into them.
 #[test]
 fn drop_mid_drain_after_recycling_does_not_corrupt_another_connection() {
-    use std::mem::MaybeUninit;
+    use std::{mem::MaybeUninit, time::Instant};
     executor(6, 64).run(async {
         let (mut writer_a, mut reader_a) = pair(Preallocated::new(128)).await;
-        let (mut writer_b, mut reader_b) = pair(Preallocated::new(128)).await;
 
-        let msg_a: Vec<u8> = (0..320usize).map(|i| (i % 199) as u8).collect();
+        let msg_a: Vec<u8> = (0..352usize).map(|i| (i % 199) as u8).collect();
         writer_a.write_all(&msg_a).await.unwrap();
-        Timer::new(Duration::from_millis(20)).await;
-        assert_eq!(buffers_held(), 5, "320 bytes should hold 5 x 64B buffers");
+        let deadline_a = Instant::now() + Duration::from_secs(2);
+        while reader_a.multishot_queue_snapshot().0 < msg_a.len() {
+            assert!(
+                Instant::now() < deadline_a,
+                "timed out waiting for Stream A arrivals"
+            );
+            Timer::new(Duration::from_millis(5)).await;
+        }
+        let (queued_a, initial_bids_a, _, _) = reader_a.multishot_queue_snapshot();
+        assert_eq!(queued_a, msg_a.len());
+        assert_eq!(initial_bids_a.len(), 6, "352 bytes should hold 6 x 64B bids");
+        assert_eq!(buffers_held(), 6, "352 bytes should hold 6 x 64B buffers");
 
         let mut part = [MaybeUninit::<u8>::uninit(); 160];
         let mut taken_a = 0;
@@ -702,15 +711,57 @@ fn drop_mid_drain_after_recycling_does_not_corrupt_another_connection() {
             assert!(!got.is_empty());
             taken_a += got.len();
         }
+        let part_init = unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), taken_a) };
+        assert_eq!(part_init, &msg_a[..160]);
+
+        let (rem_a, remaining_bids_a, front_returned_a, _) = reader_a.multishot_queue_snapshot();
+        assert_eq!(rem_a, msg_a.len() - 160);
+        let returned_count = initial_bids_a
+            .len()
+            .checked_sub(remaining_bids_a.len())
+            .expect("remaining bids cannot exceed initial bids");
+        assert!(
+            returned_count >= 2,
+            "first two 64B buffers should have been recycled, got {returned_count}"
+        );
+        assert_eq!(&initial_bids_a[returned_count..], remaining_bids_a.as_slice());
+        if crate::executor().reactor().sys.recv_multi_bundles() {
+            assert!(
+                front_returned_a >= 2,
+                "bundled arrival should have returned_bids >= 2, got {front_returned_a}"
+            );
+        }
+        let returned_a = &initial_bids_a[..returned_count];
         let held_after_partial = buffers_held();
         assert!(
-            held_after_partial > 0 && held_after_partial <= 3,
+            held_after_partial > 0 && held_after_partial <= 4,
             "first two 64B buffers should have been recycled while the remaining tail stays held, got {held_after_partial}"
         );
 
-        let msg_b: Vec<u8> = (0..192usize).map(|i| ((i + 77) % 233) as u8).collect();
+        let (mut writer_b, mut reader_b) = pair(Preallocated::new(128)).await;
+        let msg_b: Vec<u8> = (0..100usize).map(|i| ((i + 77) % 233) as u8).collect();
         writer_b.write_all(&msg_b).await.unwrap();
-        Timer::new(Duration::from_millis(20)).await;
+        let deadline_b = Instant::now() + Duration::from_secs(2);
+        while reader_b.multishot_queue_snapshot().0 < msg_b.len() {
+            assert!(
+                Instant::now() < deadline_b,
+                "timed out waiting for Stream B arrivals: snap_b={:?}, held={}, snap_a={:?}",
+                reader_b.multishot_queue_snapshot(),
+                buffers_held(),
+                reader_a.multishot_queue_snapshot(),
+            );
+            Timer::new(Duration::from_millis(5)).await;
+        }
+        let (queued_b, bids_b, _, _) = reader_b.multishot_queue_snapshot();
+        assert!(
+            queued_b >= msg_b.len(),
+            "expected Stream B to queue at least {} bytes, got {queued_b}",
+            msg_b.len()
+        );
+        assert!(
+            bids_b.iter().any(|bid| returned_a.contains(bid)),
+            "expected Stream B bids ({bids_b:?}) to reuse at least one BID returned by Stream A ({returned_a:?}) before dropping Stream A"
+        );
 
         drop(reader_a);
         Timer::new(Duration::from_millis(10)).await;

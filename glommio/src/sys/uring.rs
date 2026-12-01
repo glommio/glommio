@@ -1512,6 +1512,11 @@ impl ProvidedBuffers {
         self.lent[bid as usize / 64] & (1 << (bid % 64)) != 0
     }
 
+    /// Whether `bid` is within this pool and currently lent to a stream.
+    pub(crate) fn is_lent_valid(&self, bid: u16) -> bool {
+        bid < self.count && self.is_lent(bid)
+    }
+
     /// Records that the kernel filled `len` bytes starting at buffer
     /// `first`, over as many consecutive ring entries as that takes, and
     /// returns them in order. They are the receiver's to give back.
@@ -1543,7 +1548,7 @@ impl ProvidedBuffers {
     /// giving back needs `&mut self`, which this borrow excludes. `len` is at
     /// most the buffer's size, so the slice stays inside the allocation.
     pub(crate) fn bytes(&self, bid: u16, len: usize) -> &[u8] {
-        debug_assert!(self.is_lent(bid) && len <= self.size);
+        assert!(bid < self.count && self.is_lent(bid) && len <= self.size);
         unsafe { std::slice::from_raw_parts(self.memory.add(bid as usize * self.size), len) }
     }
 
@@ -1555,6 +1560,11 @@ impl ProvidedBuffers {
     /// borrow of `self`, so an exclusive owner of the multishot source can
     /// release its `RefCell` guard before exposing `&[u8]` to callers while
     /// keeping every buffer in `bids` lent for the slice's lifetime.
+    ///
+    /// Performs O(1) release-mode endpoint, lentness, and slice-length checks
+    /// on every call (while the caller validates every buffer in each newly
+    /// discovered contiguous run once on cache miss), and re-checks every
+    /// interior buffer and adjacency step in debug and Miri builds.
     pub(crate) fn contiguous_ptr(
         &self,
         first_bid: u16,
@@ -1562,17 +1572,25 @@ impl ProvidedBuffers {
         len: usize,
         bids: &[u16],
     ) -> *const u8 {
-        assert!(!bids.is_empty() && bids[0] == first_bid);
+        let run_len = bids.len();
+        assert!(run_len > 0 && bids[0] == first_bid);
+        let last_bid = bids[run_len - 1];
+        assert!(usize::from(last_bid).checked_sub(usize::from(first_bid)) == Some(run_len - 1));
+        assert!(first_bid < self.count && self.is_lent(first_bid));
+        assert!(last_bid < self.count && self.is_lent(last_bid));
         assert!(offset < self.size);
-        assert!(bids
-            .iter()
-            .all(|&bid| bid < self.count && self.is_lent(bid)));
-        assert!(bids.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])));
+        assert!(offset
+            .checked_add(len)
+            .is_some_and(|e| e <= run_len * self.size));
         let start_byte = first_bid as usize * self.size + offset;
         let end_byte = start_byte
             .checked_add(len)
             .expect("contiguous_ptr byte range overflow");
         assert!(end_byte <= self.count as usize * self.size);
+        debug_assert!(bids
+            .iter()
+            .all(|&bid| bid < self.count && self.is_lent(bid)));
+        debug_assert!(bids.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])));
         unsafe { self.memory.add(start_byte) }
     }
 
@@ -1628,17 +1646,43 @@ impl ProvidedBuffers {
     /// Builds the allocations of [`register`](Self::register) without
     /// registering them with the kernel, for Miri probes of the provided
     /// buffer lifecycle.
+    ///
+    /// Mirrors [`register`](Self::register)'s bounds checks: `count` in
+    /// `1..=32768` ensures `ring_entries = count.next_power_of_two()` is a
+    /// non-zero power of two fitting in `u16`, `size` in `1..=u32::MAX`
+    /// ensures non-zero buffer sizes fitting in ring entries, and checked
+    /// multiplication prevents layout overflow. Both allocations are therefore
+    /// non-zero and valid for `alloc_zeroed`, both returned pointers are
+    /// checked for null before constructing `Self`, and `entries` is
+    /// deallocated with `ring_layout` if `memory` fails so `Drop` always sees
+    /// live allocations matching its deallocation layouts.
     pub(crate) fn unregistered(count: usize, size: usize) -> Self {
+        assert!(
+            (1..=32768).contains(&count) && (1..=u32::MAX as usize).contains(&size),
+            "provided buffers: {count} buffers of {size} bytes is outside valid bounds"
+        );
         let ring_entries = count.next_power_of_two() as u16;
-        let ring_layout = Layout::from_size_align(
-            ring_entries as usize * size_of::<types::BufRingEntry>(),
-            4096,
-        )
-        .unwrap();
-        let memory_layout = Layout::from_size_align(count * size, 4096).unwrap();
+        let ring_bytes = (ring_entries as usize)
+            .checked_mul(size_of::<types::BufRingEntry>())
+            .expect("provided buffers ring layout overflow");
+        let memory_bytes = count
+            .checked_mul(size)
+            .expect("provided buffers memory layout overflow");
+        let ring_layout = Layout::from_size_align(ring_bytes, 4096)
+            .expect("invalid provided buffers ring layout");
+        let memory_layout = Layout::from_size_align(memory_bytes, 4096)
+            .expect("invalid provided buffers memory layout");
         let entries =
             unsafe { alloc::alloc::alloc_zeroed(ring_layout) } as *mut types::BufRingEntry;
+        assert!(
+            !entries.is_null(),
+            "failed to allocate provided buffers ring entries"
+        );
         let memory = unsafe { alloc::alloc::alloc_zeroed(memory_layout) };
+        if memory.is_null() {
+            unsafe { alloc::alloc::dealloc(entries as *mut u8, ring_layout) };
+            panic!("failed to allocate provided buffers backing memory");
+        }
         let count = count as u16;
         let mut buffers = ProvidedBuffers {
             entries,

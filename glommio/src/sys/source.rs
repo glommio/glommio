@@ -175,7 +175,7 @@ impl Arrival {
         let mut at = from;
         while at < self.len && done < out.len() {
             let (which, offset) = (at / size, at % size);
-            debug_assert!(
+            assert!(
                 which >= self.returned_bids,
                 "reading from a buffer already returned to the kernel"
             );
@@ -212,20 +212,43 @@ impl Arrival {
         self.copy_to_uninit(buffers, from, out_uninit)
     }
 
+    /// Scans from `start` through `last_which` for the inclusive end index of
+    /// the longest adjacent buffer-id run (`bids[k] + 1 == bids[k + 1]`,
+    /// without wrapping past `u16::MAX`).
+    fn scan_contiguous_run_end(bids: &[u16], start: usize, last_which: usize) -> usize {
+        let mut end = start;
+        while end < last_which && bids[end].checked_add(1) == Some(bids[end + 1]) {
+            end += 1;
+        }
+        end
+    }
+
     /// Returns the inclusive end index in `self.bids` of the longest
     /// contiguous buffer-id run starting at `start` (bounded by `last_which`),
     /// reusing [`Self::contig_run_end`] when `start` falls inside the cached
     /// run and rescanning only once `start` advances past it.
-    fn contiguous_run_end(&mut self, start: usize, last_which: usize) -> usize {
+    ///
+    /// On each cache miss, validates once that every buffer in the newly
+    /// discovered run `start..=end` is in bounds and currently lent in
+    /// `buffers`, keeping subsequent cache hits O(1).
+    fn contiguous_run_end(
+        &mut self,
+        buffers: &crate::sys::ProvidedBuffers,
+        start: usize,
+        last_which: usize,
+    ) -> usize {
         if start < self.contig_run_end {
             let end = self.contig_run_end - 1;
             assert!(end <= last_which);
             return end;
         }
-        let mut end = start;
-        while end < last_which && self.bids[end].checked_add(1) == Some(self.bids[end + 1]) {
-            end += 1;
-        }
+        let end = Self::scan_contiguous_run_end(&self.bids, start, last_which);
+        assert!(
+            self.bids[start..=end]
+                .iter()
+                .all(|&bid| buffers.is_lent_valid(bid)),
+            "contiguous run contains an out-of-range or unlent buffer"
+        );
         self.contig_run_end = end + 1;
         end
     }
@@ -252,7 +275,7 @@ impl Arrival {
         );
         assert!(last_which < self.bids.len());
 
-        let end = self.contiguous_run_end(start, last_which);
+        let end = self.contiguous_run_end(buffers, start, last_which);
         let end_offset_in_arrival = if end == last_which {
             self.len
         } else {
@@ -772,15 +795,20 @@ impl Drop for Source {
 #[cfg(test)]
 mod tests {
     use super::Arrival;
+    use crate::sys::ProvidedBuffers;
 
     /// `Arrival::contiguous_run_end` caches the current contiguous run boundary
-    /// across repeated short consumes within the run, rescans once `taken`
-    /// advances past that boundary, respects `u16::MAX` non-wrapping
-    /// boundaries, and rescans accurately when reads skip across runs.
+    /// across repeated short consumes within the run, validates lentness once
+    /// per discovered run, rescans once `taken` advances past that boundary,
+    /// respects `u16::MAX` non-wrapping boundaries, and rescans accurately when
+    /// reads skip across runs.
     #[test]
     fn arrival_caches_contiguous_run_end_across_short_consumes() {
+        let mut buffers = ProvidedBuffers::unregistered(32, 64);
+        let _ = buffers.lend_for_probe(0, 32 * 64);
+
         let mut arrival = Arrival {
-            bids: smallvec::smallvec![10, 11, 12, 13, 0, 1, u16::MAX, 0],
+            bids: smallvec::smallvec![10, 11, 12, 13, 0, 1, 31, 0],
             len: 8 * 64 - 12,
             taken: 0,
             returned_bids: 0,
@@ -789,24 +817,26 @@ mod tests {
         let last_which = (arrival.len - 1) / 64;
         assert_eq!(last_which, 7);
 
-        assert_eq!(arrival.contiguous_run_end(0, last_which), 3);
+        assert_eq!(arrival.contiguous_run_end(&buffers, 0, last_which), 3);
         assert_eq!(arrival.contig_run_end, 4);
 
         for step in 0..4 {
-            assert_eq!(arrival.contiguous_run_end(step, last_which), 3);
+            assert_eq!(arrival.contiguous_run_end(&buffers, step, last_which), 3);
             assert_eq!(arrival.contig_run_end, 4);
         }
 
-        assert_eq!(arrival.contiguous_run_end(4, last_which), 5);
+        assert_eq!(arrival.contiguous_run_end(&buffers, 4, last_which), 5);
         assert_eq!(arrival.contig_run_end, 6);
-        assert_eq!(arrival.contiguous_run_end(5, last_which), 5);
+        assert_eq!(arrival.contiguous_run_end(&buffers, 5, last_which), 5);
         assert_eq!(arrival.contig_run_end, 6);
 
-        assert_eq!(arrival.contiguous_run_end(6, last_which), 6);
+        assert_eq!(arrival.contiguous_run_end(&buffers, 6, last_which), 6);
         assert_eq!(arrival.contig_run_end, 7);
 
-        assert_eq!(arrival.contiguous_run_end(7, last_which), 7);
+        assert_eq!(arrival.contiguous_run_end(&buffers, 7, last_which), 7);
         assert_eq!(arrival.contig_run_end, 8);
+
+        assert_eq!(Arrival::scan_contiguous_run_end(&[u16::MAX, 0], 0, 1), 0);
 
         let mut skipped = Arrival {
             bids: smallvec::smallvec![2, 3, 20, 21, 22],
@@ -815,9 +845,28 @@ mod tests {
             returned_bids: 0,
             contig_run_end: 0,
         };
-        assert_eq!(skipped.contiguous_run_end(0, 4), 1);
+        assert_eq!(skipped.contiguous_run_end(&buffers, 0, 4), 1);
         assert_eq!(skipped.contig_run_end, 2);
-        assert_eq!(skipped.contiguous_run_end(3, 4), 4);
+        assert_eq!(skipped.contiguous_run_end(&buffers, 3, 4), 4);
         assert_eq!(skipped.contig_run_end, 5);
+    }
+
+    /// `Arrival::contiguous_run_end` panics on cache miss when an interior
+    /// buffer in the discovered contiguous run is not lent.
+    #[test]
+    #[should_panic(expected = "contiguous run contains an out-of-range or unlent buffer")]
+    fn arrival_contiguous_run_end_panics_on_unlent_interior_bid() {
+        let mut buffers = ProvidedBuffers::unregistered(8, 64);
+        let _ = buffers.lend_for_probe(0, 3 * 64);
+        buffers.give_back(1);
+
+        let mut arrival = Arrival {
+            bids: smallvec::smallvec![0, 1, 2],
+            len: 3 * 64,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        };
+        let _ = arrival.contiguous_run_end(&buffers, 0, 2);
     }
 }

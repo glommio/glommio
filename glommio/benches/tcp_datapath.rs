@@ -25,29 +25,46 @@
 //!    into a reused `Vec`, and in-place `AsyncBufRead` scan).
 //!
 //! Multishot groups verify provided-buffer multishot execution with a `1 x 64 B`
-//! ring probe before registering multishot arms so kernel fallback to plain
-//! reads is never mislabeled as multishot.
+//! ring probe before registering multishot arms, and each multishot arm
+//! verifies on its own executor during setup that a 32-byte loopback
+//! `fill_buf()` probe is served zero-copy without invoking `RxBuf::handle_result`,
+//! so kernel fallback to plain reads is never mislabeled as multishot.
 //!
 //! ```bash
 //! cargo bench --bench tcp_datapath
 //! cargo bench --bench tcp_datapath -- --save-baseline before
 //! cargo bench --bench tcp_datapath -- --baseline before
 //! ```
+//!
+//! For reproducible fixed-round instruction counts (e.g. computing
+//! `(I(250) - I(50)) / ((250 - 50) * 64)` user instructions per message with
+//! startup and warmup cancelled), set `TCP_DATAPATH_FIXED_ROUNDS=<N>` and pass
+//! a `small_reads_multishot` arm (`132x_read_1b`, `read_exact_4_plus_128`, or
+//! `read_512`):
+//!
+//! ```bash
+//! cargo bench --bench tcp_datapath --no-run
+//! BENCH=$(find target/release/deps -maxdepth 1 -type f -executable -name 'tcp_datapath-*' | head -n1)
+//! TCP_DATAPATH_FIXED_ROUNDS=50  perf stat -e instructions:u "$BENCH" small_reads_multishot/132x_read_1b
+//! TCP_DATAPATH_FIXED_ROUNDS=250 perf stat -e instructions:u "$BENCH" small_reads_multishot/132x_read_1b
+//! ```
 
 use std::{
+    cell::Cell,
     hint::black_box,
     io::{self, IoSlice},
     mem::MaybeUninit,
     net::{Shutdown, SocketAddr},
+    rc::Rc,
     sync::{mpsc, OnceLock},
     time::{Duration, Instant},
 };
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, BenchmarkId, Criterion, Throughput};
 use futures_lite::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use glommio::{
-    net::{Preallocated, RxBuf, TcpListener, TcpStream},
+    net::{Buffered, Preallocated, RxBuf, TcpListener, TcpStream},
     ExecutorJoinHandle, LocalExecutorBuilder, Placement, RecvBuffers,
 };
 
@@ -214,6 +231,119 @@ fn multishot_supported() -> bool {
     })
 }
 
+/// Tiny 16-byte `RxBuf` + `Buffered` implementation used during multishot
+/// executor setup to verify that `fill_buf()` serves bytes zero-copy from
+/// provided buffers without invoking `RxBuf::handle_result`.
+struct ProbeRxBuf {
+    /// Backing storage if a non-multishot fallback fills this buffer.
+    buf: [u8; 16],
+    /// Read cursor inside `buf`.
+    pos: usize,
+    /// Valid byte count inside `buf`.
+    cap: usize,
+    /// Counts how many times `handle_result` was invoked.
+    handle_result_calls: Rc<Cell<usize>>,
+}
+
+impl ProbeRxBuf {
+    /// Creates a 16-byte probe buffer sharing `handle_result_calls`.
+    fn new(handle_result_calls: Rc<Cell<usize>>) -> Self {
+        Self {
+            buf: [0u8; 16],
+            pos: 0,
+            cap: 0,
+            handle_result_calls,
+        }
+    }
+}
+
+impl RxBuf for ProbeRxBuf {
+    fn peek(&self, buf: &mut [u8]) -> usize {
+        let avail = self.as_bytes();
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        n
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos == self.cap
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[self.pos..self.cap]
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.cap);
+        if self.pos == self.cap {
+            self.pos = 0;
+            self.cap = 0;
+        }
+    }
+
+    fn buffer_size(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn handle_result(&mut self, result: usize) {
+        self.handle_result_calls
+            .set(self.handle_result_calls.get() + 1);
+        self.cap += result;
+    }
+
+    fn unfilled(&mut self) -> &mut [u8] {
+        &mut self.buf[self.cap..]
+    }
+}
+
+impl Buffered for ProbeRxBuf {}
+
+/// Verifies on the active executor that its provided-buffer ring delivers
+/// zero-copy multishot slices on a 32-byte loopback `fill_buf()` probe without
+/// calling `RxBuf::handle_result`.
+async fn assert_executor_multishot_active() {
+    let handle_result_calls = Rc::new(Cell::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind per-executor multishot probe");
+    let addr = listener.local_addr().unwrap();
+    let mut writer = TcpStream::connect(addr)
+        .await
+        .expect("connect per-executor multishot probe");
+    writer.set_nodelay(true).expect("set probe writer nodelay");
+    let server = listener
+        .accept()
+        .await
+        .expect("accept per-executor multishot probe");
+    server.set_nodelay(true).expect("set probe reader nodelay");
+    let mut reader = server.buffered_with(ProbeRxBuf::new(handle_result_calls.clone()));
+
+    let payload = [0x5Au8; 32];
+    writer
+        .write_all(&payload)
+        .await
+        .expect("write per-executor multishot probe");
+
+    let avail = reader
+        .fill_buf()
+        .await
+        .expect("fill_buf per-executor multishot probe");
+    assert!(
+        !avail.is_empty(),
+        "per-executor multishot probe received unexpected EOF"
+    );
+    assert!(
+        avail.iter().all(|&b| b == 0x5A),
+        "per-executor multishot probe received unexpected bytes"
+    );
+    assert_eq!(
+        handle_result_calls.get(),
+        0,
+        "executor did not serve multishot probe zero-copy from provided buffers (handle_result called {} times)",
+        handle_result_calls.get()
+    );
+    let n = avail.len();
+    reader.consume(n);
+}
+
 /// Builds a framed message with a 4-byte big-endian payload length prefix and
 /// first/last sentinel bytes.
 fn build_frame(payload_len: usize) -> Vec<u8> {
@@ -277,6 +407,8 @@ fn run_small_reads_multishot(placement: Placement, arm: SmallReadArm, rounds: u6
             SMALL_MULTISHOT_BUF_BYTES,
         ))
         .spawn(move || async move {
+            assert_executor_multishot_active().await;
+
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind small reads listener");
             let addr = listener.local_addr().unwrap();
 
@@ -292,6 +424,7 @@ fn run_small_reads_multishot(placement: Placement, arm: SmallReadArm, rounds: u6
             }
 
             let msg = build_frame(SMALL_PAYLOAD_BYTES);
+            let expected_msg_sum = msg.iter().copied().fold(0u8, u8::wrapping_add);
             let mut cpu = Duration::ZERO;
 
             for round in 0..rounds + 1 {
@@ -307,18 +440,20 @@ fn run_small_reads_multishot(placement: Placement, arm: SmallReadArm, rounds: u6
                             let mut acc = 0u8;
                             for _ in 0..SMALL_WIRE_BYTES {
                                 let n = reader.read(&mut byte).await.expect("read 1b");
-                                debug_assert_eq!(n, 1);
+                                assert_eq!(n, 1, "unexpected EOF reading 1B");
                                 acc = acc.wrapping_add(byte[0]);
                             }
+                            assert_eq!(acc, expected_msg_sum);
                             black_box(acc);
                         }
                         SmallReadArm::HeaderPlusBody => {
                             let mut hdr = [0u8; FRAME_HEADER_LEN];
                             let mut body = [0u8; SMALL_PAYLOAD_BYTES];
                             reader.read_exact(&mut hdr).await.expect("read_exact 4");
+                            assert_eq!(u32::from_be_bytes(hdr) as usize, SMALL_PAYLOAD_BYTES);
                             reader.read_exact(&mut body).await.expect("read_exact 128");
-                            debug_assert_eq!(body[0], FRAME_FIRST_BYTE);
-                            debug_assert_eq!(body[SMALL_PAYLOAD_BYTES - 1], FRAME_LAST_BYTE);
+                            assert_eq!(body[0], FRAME_FIRST_BYTE);
+                            assert_eq!(body[SMALL_PAYLOAD_BYTES - 1], FRAME_LAST_BYTE);
                             black_box((hdr[0], body[SMALL_PAYLOAD_BYTES - 1]));
                         }
                         SmallReadArm::Read512 => {
@@ -326,12 +461,16 @@ fn run_small_reads_multishot(placement: Placement, arm: SmallReadArm, rounds: u6
                             let mut got = 0usize;
                             while got < SMALL_WIRE_BYTES {
                                 let n = reader.read(&mut buf[got..]).await.expect("read 512");
-                                debug_assert!(n > 0);
+                                assert!(n > 0, "unexpected EOF in read_512");
                                 got += n;
                             }
-                            debug_assert_eq!(got, SMALL_WIRE_BYTES);
-                            debug_assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
-                            debug_assert_eq!(buf[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+                            assert_eq!(got, SMALL_WIRE_BYTES);
+                            assert_eq!(
+                                u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize,
+                                SMALL_PAYLOAD_BYTES
+                            );
+                            assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+                            assert_eq!(buf[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
                             black_box((got, buf[FRAME_HEADER_LEN], buf[SMALL_WIRE_BYTES - 1]));
                         }
                     }
@@ -422,15 +561,15 @@ async fn read_one_rpc_reply(reader: &mut TcpStream, rx_buf: &mut RpcRxBuf) {
                 filled += n;
                 if !header_parsed && filled >= FRAME_HEADER_LEN {
                     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-                    debug_assert_eq!(len, SMALL_PAYLOAD_BYTES);
+                    assert_eq!(len, SMALL_PAYLOAD_BYTES);
                     target_len = FRAME_HEADER_LEN + len;
                     header_parsed = true;
                 }
             }
 
-            debug_assert_eq!(filled, SMALL_WIRE_BYTES);
-            debug_assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
-            debug_assert_eq!(buf[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+            assert_eq!(filled, SMALL_WIRE_BYTES);
+            assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+            assert_eq!(buf[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
             black_box((buf[FRAME_HEADER_LEN], buf[SMALL_WIRE_BYTES - 1]));
         }
         RpcRxBuf::Uninit(buf) => {
@@ -450,16 +589,16 @@ async fn read_one_rpc_reply(reader: &mut TcpStream, rx_buf: &mut RpcRxBuf) {
                     let init =
                         unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), filled) };
                     let len = u32::from_be_bytes([init[0], init[1], init[2], init[3]]) as usize;
-                    debug_assert_eq!(len, SMALL_PAYLOAD_BYTES);
+                    assert_eq!(len, SMALL_PAYLOAD_BYTES);
                     target_len = FRAME_HEADER_LEN + len;
                     header_parsed = true;
                 }
             }
 
-            debug_assert_eq!(filled, SMALL_WIRE_BYTES);
+            assert_eq!(filled, SMALL_WIRE_BYTES);
             let init = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), filled) };
-            debug_assert_eq!(init[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
-            debug_assert_eq!(init[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+            assert_eq!(init[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+            assert_eq!(init[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
             black_box((init[FRAME_HEADER_LEN], init[SMALL_WIRE_BYTES - 1]));
         }
         RpcRxBuf::Vec(buf) => {
@@ -472,15 +611,15 @@ async fn read_one_rpc_reply(reader: &mut TcpStream, rx_buf: &mut RpcRxBuf) {
                 assert!(n > 0, "unexpected EOF reading RPC reply via read_vec");
                 if !header_parsed && buf.len() >= FRAME_HEADER_LEN {
                     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-                    debug_assert_eq!(len, SMALL_PAYLOAD_BYTES);
+                    assert_eq!(len, SMALL_PAYLOAD_BYTES);
                     target_len = FRAME_HEADER_LEN + len;
                     header_parsed = true;
                 }
             }
 
-            debug_assert_eq!(buf.len(), SMALL_WIRE_BYTES);
-            debug_assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
-            debug_assert_eq!(buf[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
+            assert_eq!(buf.len(), SMALL_WIRE_BYTES);
+            assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
+            assert_eq!(buf[SMALL_WIRE_BYTES - 1], FRAME_LAST_BYTE);
             black_box((buf[FRAME_HEADER_LEN], buf[SMALL_WIRE_BYTES - 1]));
         }
     }
@@ -654,7 +793,7 @@ impl TxSession {
                         .read_exact(&mut ack)
                         .await
                         .expect("read tx ready ack");
-                    debug_assert_eq!(ack[0], 0);
+                    assert_eq!(ack[0], 0);
 
                     let start = Instant::now();
                     for _ in 0..frames {
@@ -695,7 +834,7 @@ impl TxSession {
                         }
                     }
                     stream.read_exact(&mut ack).await.expect("read tx done ack");
-                    debug_assert_eq!(ack[0], 1);
+                    assert_eq!(ack[0], 1);
                     let elapsed = start.elapsed();
 
                     if res_tx.send(elapsed).is_err() {
@@ -817,8 +956,8 @@ async fn rx_async_read_reused<S: AsyncRead + Unpin>(
             .read_exact(&mut frame[..frame_len])
             .await
             .expect("rx read_exact body");
-        debug_assert_eq!(frame[0], FRAME_FIRST_BYTE);
-        debug_assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
+        assert_eq!(frame[0], FRAME_FIRST_BYTE);
+        assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
         black_box((frame[0], frame[frame_len - 1]));
     }
 }
@@ -846,8 +985,8 @@ async fn rx_read_vec_reused<B: RxBuf>(
             let n = stream.read_vec(frame).await.expect("rx read_vec body");
             assert!(n > 0, "unexpected EOF reading read_vec body");
         }
-        debug_assert_eq!(frame[0], FRAME_FIRST_BYTE);
-        debug_assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
+        assert_eq!(frame[0], FRAME_FIRST_BYTE);
+        assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
         black_box((frame[0], frame[frame_len - 1]));
     }
 }
@@ -867,8 +1006,8 @@ async fn rx_buf_read_to_reused_vec(
 
         frame.clear();
         buf_read_into_vec(stream, frame, frame_len).await;
-        debug_assert_eq!(frame[0], FRAME_FIRST_BYTE);
-        debug_assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
+        assert_eq!(frame[0], FRAME_FIRST_BYTE);
+        assert_eq!(frame[frame_len - 1], FRAME_LAST_BYTE);
         black_box((frame[0], frame[frame_len - 1]));
     }
 }
@@ -903,8 +1042,8 @@ async fn rx_buf_read_scan(stream: &mut TcpStream<Preallocated>, hdr: &mut Vec<u8
             remaining -= take;
         }
 
-        debug_assert_eq!(first_byte, FRAME_FIRST_BYTE);
-        debug_assert_eq!(last_byte, FRAME_LAST_BYTE);
+        assert_eq!(first_byte, FRAME_FIRST_BYTE);
+        assert_eq!(last_byte, FRAME_LAST_BYTE);
         black_box(checksum);
     }
 }
@@ -959,6 +1098,9 @@ impl RxSession {
 
         let receiver = receiver_builder
             .spawn(move || async move {
+                if arm.uses_multishot() {
+                    assert_executor_multishot_active().await;
+                }
                 let raw = TcpStream::connect(addr).await.expect("connect rx sender");
                 raw.set_nodelay(true).expect("set rx receiver nodelay");
 
@@ -974,11 +1116,11 @@ impl RxSession {
                                 }
                                 continue;
                             }
+                            let start = Instant::now();
                             stream
                                 .write_all(&frames.to_le_bytes())
                                 .await
                                 .expect("write rx count");
-                            let start = Instant::now();
                             rx_async_read_reused(&mut stream, &mut hdr, &mut frame, frames).await;
                             let elapsed = start.elapsed();
                             if res_tx.send(elapsed).is_err() {
@@ -1000,11 +1142,11 @@ impl RxSession {
                                 }
                                 continue;
                             }
+                            let start = Instant::now();
                             stream
                                 .write_all(&frames.to_le_bytes())
                                 .await
                                 .expect("write rx count");
-                            let start = Instant::now();
                             rx_read_vec_reused(&mut stream, &mut hdr, &mut frame, frames).await;
                             let elapsed = start.elapsed();
                             if res_tx.send(elapsed).is_err() {
@@ -1024,11 +1166,11 @@ impl RxSession {
                                 }
                                 continue;
                             }
+                            let start = Instant::now();
                             stream
                                 .write_all(&frames.to_le_bytes())
                                 .await
                                 .expect("write rx count");
-                            let start = Instant::now();
                             rx_async_read_reused(&mut stream, &mut hdr, &mut frame, frames).await;
                             let elapsed = start.elapsed();
                             if res_tx.send(elapsed).is_err() {
@@ -1050,11 +1192,11 @@ impl RxSession {
                                 }
                                 continue;
                             }
+                            let start = Instant::now();
                             stream
                                 .write_all(&frames.to_le_bytes())
                                 .await
                                 .expect("write rx count");
-                            let start = Instant::now();
                             rx_read_vec_reused(&mut stream, &mut hdr, &mut frame, frames).await;
                             let elapsed = start.elapsed();
                             if res_tx.send(elapsed).is_err() {
@@ -1074,11 +1216,11 @@ impl RxSession {
                                 }
                                 continue;
                             }
+                            let start = Instant::now();
                             stream
                                 .write_all(&frames.to_le_bytes())
                                 .await
                                 .expect("write rx count");
-                            let start = Instant::now();
                             rx_buf_read_to_reused_vec(&mut stream, &mut hdr, &mut frame, frames)
                                 .await;
                             let elapsed = start.elapsed();
@@ -1098,11 +1240,11 @@ impl RxSession {
                                 }
                                 continue;
                             }
+                            let start = Instant::now();
                             stream
                                 .write_all(&frames.to_le_bytes())
                                 .await
                                 .expect("write rx count");
-                            let start = Instant::now();
                             rx_buf_read_scan(&mut stream, &mut hdr, frames).await;
                             let elapsed = start.elapsed();
                             if res_tx.send(elapsed).is_err() {
@@ -1225,6 +1367,7 @@ fn bench_framed_tx_vectored(c: &mut Criterion) {
         ] {
             group.bench_function(BenchmarkId::new(arm_name, size_label), |b| {
                 let session = TxSession::start(&cpus, payload_bytes, arm);
+                let _ = session.run(1);
                 b.iter_custom(|iters| session.run(iters));
             });
         }
@@ -1254,6 +1397,7 @@ fn bench_bulk_rx_multishot(c: &mut Criterion) {
     ] {
         group.bench_function(name, |b| {
             let session = RxSession::start(&cpus, arm);
+            let _ = session.run(1);
             b.iter_custom(|iters| session.run(iters));
         });
     }
@@ -1276,6 +1420,7 @@ fn bench_bulk_rx_multishot(c: &mut Criterion) {
         ] {
             group.bench_function(name, |b| {
                 let session = RxSession::start(&cpus, arm);
+                let _ = session.run(1);
                 b.iter_custom(|iters| session.run(iters));
             });
         }
@@ -1288,6 +1433,55 @@ fn bench_bulk_rx_multishot(c: &mut Criterion) {
     group.finish();
 }
 
+/// All `small_reads_multishot` arms selectable in fixed-rounds mode.
+const SMALL_READ_ARMS: &[(&str, SmallReadArm)] = &[
+    ("132x_read_1b", SmallReadArm::OneByte),
+    ("read_exact_4_plus_128", SmallReadArm::HeaderPlusBody),
+    ("read_512", SmallReadArm::Read512),
+];
+
+/// Resolves the `small_reads_multishot` arms to run when
+/// `TCP_DATAPATH_FIXED_ROUNDS` is set, ignoring CLI flags such as `--bench`.
+fn select_fixed_arms() -> Vec<(&'static str, SmallReadArm)> {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if filters.is_empty() || filters.iter().any(|f| f == "small_reads_multishot") {
+        return SMALL_READ_ARMS.to_vec();
+    }
+    let mut selected = Vec::new();
+    for filter in &filters {
+        let matched = SMALL_READ_ARMS.iter().copied().find(|&(name, _)| {
+            filter == name || filter == &format!("small_reads_multishot/{name}")
+        });
+        match matched {
+            Some(arm) => selected.push(arm),
+            None => panic!(
+                "unknown TCP_DATAPATH_FIXED_ROUNDS arm {filter:?}; expected one of \
+                 132x_read_1b, read_exact_4_plus_128, read_512 (optionally prefixed with \
+                 small_reads_multishot/)"
+            ),
+        }
+    }
+    selected
+}
+
+/// Runs exactly `rounds` measured rounds of the selected
+/// `small_reads_multishot` arm(s) and exits without invoking Criterion,
+/// enabling deterministic `perf stat -e instructions:u` deltas.
+fn run_fixed_rounds_mode(rounds: u64) {
+    let cpus = detect_cpu_pair();
+    for (name, arm) in select_fixed_arms() {
+        let cpu = run_small_reads_multishot(cpus.server.clone(), arm, rounds);
+        println!(
+            "small_reads_multishot/{name}: rounds={rounds} messages={} cpu_ms={:.3}",
+            rounds * SMALL_CONNS as u64,
+            cpu.as_secs_f64() * 1e3
+        );
+    }
+}
+
 criterion_group!(
     benches,
     bench_small_reads_multishot,
@@ -1295,4 +1489,17 @@ criterion_group!(
     bench_framed_tx_vectored,
     bench_bulk_rx_multishot,
 );
-criterion_main!(benches);
+
+fn main() {
+    if let Some(raw) = std::env::var_os("TCP_DATAPATH_FIXED_ROUNDS") {
+        let rounds: u64 = raw
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
+            .expect("TCP_DATAPATH_FIXED_ROUNDS must be a positive integer");
+        run_fixed_rounds_mode(rounds);
+        return;
+    }
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}

@@ -762,6 +762,12 @@ impl<B: RxBuf> TcpStream<B> {
         self.stream.park_multishot()
     }
 
+    /// See [`GlommioStream::multishot_queue_snapshot`].
+    #[cfg(test)]
+    pub(crate) fn multishot_queue_snapshot(&self) -> (usize, Vec<u16>, usize, usize) {
+        self.stream.multishot_queue_snapshot()
+    }
+
     /// Sets the read timeout to the timeout specified.
     ///
     /// If the value specified is [`None`], then read calls will block

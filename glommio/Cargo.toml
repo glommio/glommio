@@ -190,6 +190,10 @@ harness           = false
 name              = "shared_channel_registry"
 required-features = ["bench"]
 
+[[bench]]
+harness = false
+name    = "tcp_datapath"
+
 [[example]]
 name = "pingpong_ladder"
 path = "examples/pingpong_ladder.rs"

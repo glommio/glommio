@@ -96,6 +96,7 @@ pub trait RxBuf {
     /// [`as_bytes`](Self::as_bytes) and [`consume`](Self::consume) rather than
     /// calling this method, so overriding `read` is optional and is not
     /// invoked by streams.
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let avail = self.as_bytes();
         let n = avail.len().min(buf.len());
@@ -170,30 +171,38 @@ pub trait RxBuf {
 pub struct NonBuffered;
 
 impl RxBuf for NonBuffered {
+    #[inline]
     fn read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }
 
+    #[inline]
     fn peek(&self, _buf: &mut [u8]) -> usize {
         0
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         true
     }
 
+    #[inline]
     fn as_bytes(&self) -> &[u8] {
         &[]
     }
 
+    #[inline]
     fn consume(&mut self, _amt: usize) {}
 
+    #[inline]
     fn buffer_size(&self) -> usize {
         0
     }
 
+    #[inline]
     fn handle_result(&mut self, _result: usize) {}
 
+    #[inline]
     fn unfilled(&mut self) -> &mut [u8] {
         &mut []
     }
@@ -240,6 +249,7 @@ impl Default for Preallocated {
 }
 
 impl Preallocated {
+    #[inline]
     fn len(&self) -> usize {
         self.tail - self.head
     }
@@ -248,6 +258,7 @@ impl Preallocated {
 impl Buffered for Preallocated {}
 
 impl RxBuf for Preallocated {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let sz = std::cmp::min(self.len(), buf.len());
         if sz > 0 {
@@ -257,6 +268,7 @@ impl RxBuf for Preallocated {
         sz
     }
 
+    #[inline]
     fn peek(&self, buf: &mut [u8]) -> usize {
         let sz = std::cmp::min(self.len(), buf.len());
         if sz > 0 {
@@ -265,26 +277,32 @@ impl RxBuf for Preallocated {
         sz
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         self.head >= self.tail
     }
 
+    #[inline]
     fn as_bytes(&self) -> &[u8] {
         &self.buf[self.head..self.tail]
     }
 
+    #[inline]
     fn consume(&mut self, amt: usize) {
         self.head += std::cmp::min(self.len(), amt);
     }
 
+    #[inline]
     fn buffer_size(&self) -> usize {
         self.cap
     }
 
+    #[inline]
     fn handle_result(&mut self, result: usize) {
         self.tail += result;
     }
 
+    #[inline]
     fn unfilled(&mut self) -> &mut [u8] {
         if self.len() == 0 {
             self.head = 0;
@@ -854,6 +872,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// `buf`, advancing `self.rx_buf` via `consume` without modifying `RxBuf`.
     ///
     /// Never writes uninitialized bytes into `buf`; only `buf[..n]` is written.
+    #[inline]
     fn read_from_rx_buf_uninit(&mut self, buf: &mut [MaybeUninit<u8>]) -> usize {
         drain_rx_buf_into_uninit(&mut self.rx_buf, buf)
     }
@@ -886,6 +905,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// Preserves strict byte ordering (`rx_buf` -> `rx_multi`/`rx_source` ->
     /// socket) and never passes `buf`'s pointer to an asynchronous `io_uring`
     /// submission.
+    #[inline]
     pub(crate) fn poll_read_uninit(
         &mut self,
         cx: &Context<'_>,
@@ -894,26 +914,37 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.rx_buf.is_empty() {
-            if buf.len() >= self.rx_buf.buffer_size()
+        if !self.rx_buf.is_empty() {
+            return Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)));
+        }
+        self.poll_read_uninit_empty(cx, buf)
+    }
+
+    /// Slow path of [`poll_read_uninit`](Self::poll_read_uninit) when
+    /// `self.rx_buf` has no buffered bytes ready.
+    fn poll_read_uninit_empty(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        if buf.len() >= self.rx_buf.buffer_size()
+            && self.rx_source.is_none()
+            && self.rx_multi.is_none()
+            && !self.rx_multi_parked
+        {
+            return self.stream.poll_read_uninit(cx, buf);
+        }
+        if !self.rx_done.get() {
+            if self.rx_multi.is_some() {
+                return self.poll_read_multishot_uninit(cx, buf);
+            }
+            if self.rx_multi_parked
                 && self.rx_source.is_none()
-                && self.rx_multi.is_none()
-                && !self.rx_multi_parked
+                && buf.len() >= self.rx_buf.buffer_size()
             {
-                return self.stream.poll_read_uninit(cx, buf);
+                return self.poll_read_parked_uninit(cx, buf);
             }
-            if !self.rx_done.get() {
-                if self.rx_multi.is_some() {
-                    return self.poll_read_multishot_uninit(cx, buf);
-                }
-                if self.rx_multi_parked
-                    && self.rx_source.is_none()
-                    && buf.len() >= self.rx_buf.buffer_size()
-                {
-                    return self.poll_read_parked_uninit(cx, buf);
-                }
-                poll_err!(ready!(self.poll_replenish_buffer(cx)));
-            }
+            poll_err!(ready!(self.poll_replenish_buffer(cx)));
         }
         Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)))
     }
@@ -922,6 +953,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     ///
     /// Sound to cast `&mut [u8]` to `&mut [MaybeUninit<u8>]` because
     /// `poll_read_uninit` never writes uninitialized bytes into `buf`.
+    #[inline]
     pub(crate) fn poll_read(
         &mut self,
         cx: &Context<'_>,
@@ -1935,6 +1967,7 @@ impl<S: AsRawFd + IntoRawFd> GlommioStream<S, NonBuffered> {
 /// Sound because `src` and `dst` are disjoint Rust references, `n <= src.len()`
 /// and `n <= dst.len()`, and `MaybeUninit<u8>` has the same layout as `u8`.
 /// Only `dst[..n]` is written; `dst[n..]` is left untouched.
+#[inline]
 fn copy_slice_to_uninit(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
     let n = src.len().min(dst.len());
     if n > 0 {
@@ -1949,6 +1982,7 @@ fn copy_slice_to_uninit(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
 /// advancing `rx_buf` via `consume` without modifying `RxBuf`.
 ///
 /// Never writes uninitialized bytes into `dst`; only `dst[..n]` is written.
+#[inline]
 fn drain_rx_buf_into_uninit<B: RxBuf>(rx_buf: &mut B, dst: &mut [MaybeUninit<u8>]) -> usize {
     if dst.is_empty() {
         return 0;

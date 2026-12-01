@@ -1418,6 +1418,12 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         self.stream.poll_write_vectored(cx, bufs)
     }
 
+    /// Writes every byte of `bufs` in order, advancing slice cursors in place
+    /// until all buffers are sent or an error occurs.
+    pub(crate) async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        write_all_vectored_with(bufs, |cx, slices| self.poll_write_vectored(cx, slices)).await
+    }
+
     pub(crate) fn poll_flush(&self, _cx: &Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
@@ -1859,5 +1865,125 @@ impl<S: AsRawFd + IntoRawFd> GlommioStream<S, NonBuffered> {
     /// but keeping the fd open.
     pub(crate) fn into_raw_fd(self) -> RawFd {
         self.stream.into_raw_fd()
+    }
+}
+
+/// Loops `poll_write` over `bufs`, advancing the slice cursors in place via
+/// [`IoSlice::advance_slices`] until every byte is written or an error occurs.
+///
+/// Empty slices are skipped up front and after each partial write; an input
+/// containing no bytes returns `Ok(())` without invoking `poll_write`.
+/// `Interrupted` errors are retried, and `Ok(0)` while bytes remain returns
+/// [`io::ErrorKind::WriteZero`].
+async fn write_all_vectored_with<F>(
+    mut bufs: &mut [IoSlice<'_>],
+    mut poll_write: F,
+) -> io::Result<()>
+where
+    F: FnMut(&mut Context<'_>, &[IoSlice<'_>]) -> Poll<io::Result<usize>>,
+{
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match std::future::poll_fn(|cx| poll_write(cx, bufs)).await {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut bufs, written),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_all_vectored_with;
+    use std::{
+        io::{self, IoSlice},
+        task::Poll,
+    };
+
+    #[test]
+    fn write_all_vectored_skips_empty_inputs_without_polling() {
+        futures_lite::future::block_on(async {
+            let mut calls = 0usize;
+            let mut empty: [IoSlice<'_>; 0] = [];
+            write_all_vectored_with(&mut empty, |_, _| {
+                calls += 1;
+                Poll::Ready(Ok(0))
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls, 0);
+
+            let mut all_empty = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
+            write_all_vectored_with(&mut all_empty, |_, _| {
+                calls += 1;
+                Poll::Ready(Ok(0))
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls, 0);
+        });
+    }
+
+    #[test]
+    fn write_all_vectored_returns_write_zero_when_bytes_remain() {
+        futures_lite::future::block_on(async {
+            let mut bufs = [IoSlice::new(b"hello"), IoSlice::new(b"world")];
+            let mut step = 0usize;
+            let err = write_all_vectored_with(&mut bufs, |_, _| {
+                step += 1;
+                if step == 1 {
+                    Poll::Ready(Ok(3))
+                } else {
+                    Poll::Ready(Ok(0))
+                }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert_eq!(step, 2);
+        });
+    }
+
+    #[test]
+    fn write_all_vectored_retries_interrupted_and_advances_across_empties() {
+        futures_lite::future::block_on(async {
+            let mut bufs = [
+                IoSlice::new(&[]),
+                IoSlice::new(b"ab"),
+                IoSlice::new(&[]),
+                IoSlice::new(b"cdef"),
+                IoSlice::new(&[]),
+            ];
+            let mut out = Vec::new();
+            let mut step = 0usize;
+            write_all_vectored_with(&mut bufs, |_, slices| {
+                step += 1;
+                if step == 2 {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
+                }
+                let take = 2usize;
+                let mut left = take;
+                for s in slices {
+                    let n = s.len().min(left);
+                    out.extend_from_slice(&s[..n]);
+                    left -= n;
+                    if left == 0 {
+                        break;
+                    }
+                }
+                Poll::Ready(Ok(take - left))
+            })
+            .await
+            .unwrap();
+            assert_eq!(out, b"abcdef");
+            assert_eq!(step, 4);
+        });
     }
 }

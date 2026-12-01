@@ -511,6 +511,39 @@ impl<B: RxBuf> UnixStream<B> {
         self.stream.write_timeout()
     }
 
+    /// Writes every slice in `bufs` in order, looping until all bytes are sent
+    /// or an error occurs.
+    ///
+    /// Unlike [`AsyncWrite::poll_write_vectored`], which may perform a short
+    /// write, this method advances `bufs` in place until every non-empty
+    /// [`IoSlice`] has been written. Empty slices anywhere in `bufs` are
+    /// skipped, and an input with no bytes returns `Ok(())` immediately without
+    /// issuing a syscall.
+    ///
+    /// The contents of `bufs` may be modified in place as slices are consumed.
+    /// Respects any timeout configured with [`set_write_timeout`](Self::set_write_timeout)
+    /// and returns [`io::ErrorKind::WriteZero`] if the underlying write reports
+    /// `Ok(0)` while bytes remain.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{net::UnixStream, LocalExecutor};
+    /// use std::io::IoSlice;
+    ///
+    /// let ex = LocalExecutor::default();
+    /// ex.run(async move {
+    ///     let (mut tx, _rx) = UnixStream::pair().unwrap();
+    ///     let header = 5u32.to_be_bytes();
+    ///     let body = b"hello";
+    ///     let mut bufs = [IoSlice::new(&header), IoSlice::new(body)];
+    ///     tx.write_all_vectored(&mut bufs).await.unwrap();
+    /// });
+    /// ```
+    pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.stream.write_all_vectored(bufs).await
+    }
+
     /// Shuts down the read, write, or both halves of this connection.
     pub async fn shutdown(&self, how: Shutdown) -> Result<()> {
         poll_fn(|cx| self.poll_shutdown(cx, how)).await
@@ -818,6 +851,12 @@ impl UnixWriteHalf {
     /// Returns the write timeout.
     pub fn write_timeout(&self) -> Option<Duration> {
         self.stream.write_timeout()
+    }
+
+    /// Writes every slice in `bufs` in order, as
+    /// [`UnixStream::write_all_vectored`] does.
+    pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.stream.write_all_vectored(bufs).await
     }
 
     /// Shuts down the write direction, so the peer reads end of file.
@@ -1902,6 +1941,87 @@ mod tests {
 
             drop(writer);
             assert!(rx.read_uninit(&mut scratch).await.unwrap().is_empty());
+        });
+    }
+
+    /// `UnixStream::write_all_vectored` and `UnixWriteHalf::write_all_vectored`
+    /// skip empty slices, handle large framed writes forcing partial writes,
+    /// honor write timeouts, and report `BrokenPipe` on a closed peer.
+    #[test]
+    fn unix_write_all_vectored_and_write_half_parity() {
+        test_executor!(async move {
+            let (mut tx, mut rx) = UnixStream::pair().unwrap();
+
+            tx.write_all_vectored(&mut []).await.unwrap();
+            tx.write_all_vectored(&mut [IoSlice::new(&[]), IoSlice::new(&[])])
+                .await
+                .unwrap();
+
+            let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 241) as u8).collect();
+            let header = (payload.len() as u32).to_be_bytes();
+            let expected_len = header.len() + payload.len();
+
+            let reader = crate::spawn_local(async move {
+                let mut got = Vec::with_capacity(expected_len * 2);
+                rx.read_to_end(&mut got).await.unwrap();
+                got
+            })
+            .detach();
+
+            let mut frame1 = [
+                IoSlice::new(&[]),
+                IoSlice::new(&header),
+                IoSlice::new(&[]),
+                IoSlice::new(&payload),
+                IoSlice::new(&[]),
+            ];
+            tx.write_all_vectored(&mut frame1).await.unwrap();
+
+            let (_rx_half, mut tx_half) = tx.split();
+            let mut frame2 = [IoSlice::new(&header), IoSlice::new(&payload)];
+            tx_half.write_all_vectored(&mut frame2).await.unwrap();
+            tx_half.close().await.unwrap();
+
+            let received = reader.await.unwrap();
+            assert_eq!(received.len(), expected_len * 2);
+            assert_eq!(&received[..4], &header);
+            assert_eq!(&received[4..expected_len], payload.as_slice());
+            assert_eq!(&received[expected_len..expected_len + 4], &header);
+            assert_eq!(&received[expected_len + 4..], payload.as_slice());
+        });
+    }
+
+    /// A Unix stream write timeout fires during `write_all_vectored` when the
+    /// peer does not drain the socket, and a closed peer fails with
+    /// `BrokenPipe`.
+    #[test]
+    fn unix_write_all_vectored_timeout_and_broken_pipe() {
+        test_executor!(async move {
+            let (mut tx, _stalled_rx) = UnixStream::pair().unwrap();
+            tx.set_write_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+
+            let header = [0x11u8; 4];
+            let body = vec![0x22u8; 128 * 1024];
+            let mut timed_out = false;
+            for _ in 0..64 {
+                let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
+                match tx.write_all_vectored(&mut bufs).await {
+                    Ok(()) => {}
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+            assert!(timed_out, "unix write_all_vectored never hit write timeout");
+
+            let (mut tx, rx) = UnixStream::pair().unwrap();
+            drop(rx);
+            let mut bufs = [IoSlice::new(b"hdr"), IoSlice::new(b"body")];
+            let err = tx.write_all_vectored(&mut bufs).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
         });
     }
 }

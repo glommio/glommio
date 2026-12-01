@@ -838,6 +838,39 @@ impl<B: RxBuf> TcpStream<B> {
         self.stream.write_timeout()
     }
 
+    /// Writes every slice in `bufs` in order, looping until all bytes are sent
+    /// or an error occurs.
+    ///
+    /// Unlike [`AsyncWrite::poll_write_vectored`], which may perform a short
+    /// write, this method advances `bufs` in place until every non-empty
+    /// [`IoSlice`] has been written. Empty slices anywhere in `bufs` are
+    /// skipped, and an input with no bytes returns `Ok(())` immediately without
+    /// issuing a syscall.
+    ///
+    /// The contents of `bufs` may be modified in place as slices are consumed.
+    /// Respects any timeout configured with [`set_write_timeout`](Self::set_write_timeout)
+    /// and returns [`io::ErrorKind::WriteZero`] if the underlying write reports
+    /// `Ok(0)` while bytes remain.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use glommio::{net::TcpStream, LocalExecutor};
+    /// use std::io::IoSlice;
+    ///
+    /// let ex = LocalExecutor::default();
+    /// ex.run(async move {
+    ///     let mut stream = TcpStream::connect("127.0.0.1:10000").await.unwrap();
+    ///     let header = 5u32.to_be_bytes();
+    ///     let body = b"hello";
+    ///     let mut bufs = [IoSlice::new(&header), IoSlice::new(body)];
+    ///     stream.write_all_vectored(&mut bufs).await.unwrap();
+    /// });
+    /// ```
+    pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.stream.write_all_vectored(bufs).await
+    }
+
     /// Shuts down the read, write, or both halves of this connection.
     pub async fn shutdown(&self, how: Shutdown) -> Result<()> {
         poll_fn(|cx| self.poll_shutdown(cx, how)).await
@@ -1256,6 +1289,12 @@ impl TcpWriteHalf {
     /// Returns the write timeout.
     pub fn write_timeout(&self) -> Option<Duration> {
         self.stream.write_timeout()
+    }
+
+    /// Writes every slice in `bufs` in order, as
+    /// [`TcpStream::write_all_vectored`] does.
+    pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.stream.write_all_vectored(bufs).await
     }
 
     /// Shuts down the write direction, so the peer reads end of file.
@@ -3837,6 +3876,196 @@ mod tests {
 
             drop(client);
             assert_eq!(rx.read_buf(&mut buf).await.unwrap(), 0);
+        });
+    }
+
+    /// Empty slice arrays and all-empty slices succeed immediately without
+    /// touching the socket, and mixed leading, middle, and trailing empty
+    /// slices preserve exact byte order across single- and multi-slice sends.
+    #[test]
+    fn tcp_write_all_vectored_handles_empty_and_mixed_slices() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, server) = futures::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, mut server) = (client.unwrap(), server.unwrap());
+
+            client.write_all_vectored(&mut []).await.unwrap();
+            client
+                .write_all_vectored(&mut [IoSlice::new(&[]), IoSlice::new(&[])])
+                .await
+                .unwrap();
+
+            let mut single_surrounded =
+                [IoSlice::new(&[]), IoSlice::new(b"one"), IoSlice::new(&[])];
+            client
+                .write_all_vectored(&mut single_surrounded)
+                .await
+                .unwrap();
+
+            let mut mixed = [
+                IoSlice::new(&[]),
+                IoSlice::new(b"-two-"),
+                IoSlice::new(&[]),
+                IoSlice::new(b"three"),
+                IoSlice::new(&[]),
+            ];
+            client.write_all_vectored(&mut mixed).await.unwrap();
+            client.close().await.unwrap();
+
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"one-two-three");
+        });
+    }
+
+    /// A 4-byte frame header plus a large payload forces partial writes across
+    /// a full send buffer on both `TcpStream` and `TcpWriteHalf`, exercising
+    /// both multi-slice `sendmsg` and single-slice `yolo_send` continuations.
+    #[test]
+    fn tcp_write_all_vectored_large_framed_and_write_half_parity() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, server) = futures::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, mut server) = (client.unwrap(), server.unwrap());
+
+            let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+            let header = (payload.len() as u32).to_be_bytes();
+            let expected_frame_len = header.len() + payload.len();
+
+            let reader = crate::spawn_local(async move {
+                let mut got = Vec::with_capacity(expected_frame_len * 2);
+                let mut scratch = vec![0u8; 16 * 1024];
+                loop {
+                    let n = server.read(&mut scratch).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&scratch[..n]);
+                }
+                got
+            })
+            .detach();
+
+            let mut frame1 = [IoSlice::new(&header), IoSlice::new(&payload)];
+            client.write_all_vectored(&mut frame1).await.unwrap();
+
+            let (_rx_half, mut tx_half) = client.split();
+            let mut frame2 = [IoSlice::new(&header), IoSlice::new(&payload)];
+            tx_half.write_all_vectored(&mut frame2).await.unwrap();
+            tx_half.close().await.unwrap();
+
+            let received = reader.await.unwrap();
+            assert_eq!(received.len(), expected_frame_len * 2);
+            assert_eq!(&received[..4], &header);
+            assert_eq!(&received[4..expected_frame_len], payload.as_slice());
+            assert_eq!(
+                &received[expected_frame_len..expected_frame_len + 4],
+                &header
+            );
+            assert_eq!(&received[expected_frame_len + 4..], payload.as_slice());
+        });
+    }
+
+    /// More than `UIO_MAXIOV` slices still write completely in order across
+    /// multiple syscalls.
+    #[test]
+    fn tcp_write_all_vectored_exceeds_uio_maxiov() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, server) = futures::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, mut server) = (client.unwrap(), server.unwrap());
+
+            let count = (libc::UIO_MAXIOV as usize) + 64;
+            let bytes: Vec<u8> = (0..count).map(|i| (i % 253) as u8).collect();
+            let mut slices: Vec<IoSlice<'_>> = bytes.chunks(1).map(IoSlice::new).collect();
+
+            let reader = crate::spawn_local(async move {
+                let mut got = Vec::new();
+                server.read_to_end(&mut got).await.unwrap();
+                got
+            })
+            .detach();
+
+            client.write_all_vectored(&mut slices).await.unwrap();
+            client.close().await.unwrap();
+            assert_eq!(reader.await.unwrap(), bytes);
+        });
+    }
+
+    /// Writing to a stalled peer with a full send buffer times out when a
+    /// write timeout is configured.
+    #[test]
+    fn tcp_write_all_vectored_honors_write_timeout() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, server) = futures::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, _stalled_server) = (client.unwrap(), server.unwrap());
+
+            let small_buf: libc::c_int = 16 * 1024;
+            let rc = unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&small_buf as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+
+            client
+                .set_write_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+
+            let header = [0xAAu8; 4];
+            let body = vec![0xBBu8; 256 * 1024];
+            let mut timed_out = false;
+            for _ in 0..64 {
+                let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
+                match client.write_all_vectored(&mut bufs).await {
+                    Ok(()) => {}
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+            assert!(timed_out, "write_all_vectored never hit write timeout");
+        });
+    }
+
+    /// Writing vectored buffers to a peer that has already closed fails with
+    /// `BrokenPipe` (or `ConnectionReset` first) instead of looping forever.
+    #[test]
+    fn tcp_write_all_vectored_reports_closed_peer() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, server) = futures::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, server) = (client.unwrap(), server.unwrap());
+            drop(server);
+
+            let mut saw_broken_pipe = false;
+            for _ in 0..100 {
+                let mut bufs = [IoSlice::new(b"hdr"), IoSlice::new(b"payload")];
+                match client.write_all_vectored(&mut bufs).await {
+                    Ok(()) => {
+                        Timer::new(Duration::from_millis(1)).await;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+                        saw_broken_pipe = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_broken_pipe, "closed peer was never reported");
         });
     }
 }

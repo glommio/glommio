@@ -78,6 +78,15 @@ impl<T> FreeList<T> {
             .count()
     }
 
+    /// Returns a reference to the item at `idx`, or `None` if the slot has
+    /// been freed or is out of bounds.
+    pub(crate) fn get(&self, idx: Idx<T>) -> Option<&T> {
+        match self.slots.get(idx.to_raw()) {
+            Some(Slot::Full { item }) => Some(item),
+            _ => None,
+        }
+    }
+
     pub(crate) fn dealloc(&mut self, idx: Idx<T>) -> T {
         let slot = Slot::Free {
             next_free: Option::replace(&mut self.first_free, idx),

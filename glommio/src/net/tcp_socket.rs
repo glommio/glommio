@@ -1002,13 +1002,15 @@ impl<B: RxBuf> TcpStream<B> {
     ///
     /// An empty returned slice indicates end of stream (unless `buf` itself
     /// was empty).
+    ///
+    /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
+    /// the returned prefix before exposing it as `&mut [u8]` under the
+    /// caller's exclusive borrow of `buf`.
     pub async fn read_uninit<'a>(
         &mut self,
         buf: &'a mut [MaybeUninit<u8>],
     ) -> io::Result<&'a mut [u8]> {
-        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
-        assert!(n <= buf.len());
-        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+        self.stream.read_uninit(buf).await
     }
 
     /// Polls for reading bytes directly into `buf`'s spare capacity without
@@ -1226,13 +1228,15 @@ impl<B: RxBuf> TcpReadHalf<B> {
 
     /// Reads bytes directly into an uninitialized slice, as
     /// [`TcpStream::read_uninit`] does.
+    ///
+    /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
+    /// the returned prefix before exposing it as `&mut [u8]` under the
+    /// caller's exclusive borrow of `buf`.
     pub async fn read_uninit<'a>(
         &mut self,
         buf: &'a mut [MaybeUninit<u8>],
     ) -> io::Result<&'a mut [u8]> {
-        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
-        assert!(n <= buf.len());
-        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+        self.stream.read_uninit(buf).await
     }
 
     /// Polls for reading bytes directly into `buf`'s spare capacity, as
@@ -3773,6 +3777,10 @@ mod tests {
     /// returned prefix, short-circuit zero-length slices, tolerate mid-flight
     /// cancellation with buffer replacement, honor `read_timeout`, and work
     /// across `NonBuffered`, `Preallocated`, and `TcpReadHalf`.
+    ///
+    /// `poison` is pre-filled with `0xCC` sentinel bytes before `read_uninit`,
+    /// which leaves the unread tail initialized and untouched, making
+    /// `MaybeUninit::assume_init` on `&poison[5..]` sound.
     #[test]
     fn read_uninit_and_read_vec_across_modes_and_cancellation() {
         test_executor!(async move {
@@ -4023,19 +4031,18 @@ mod tests {
 
             let header = [0xAAu8; 4];
             let body = vec![0xBBu8; 256 * 1024];
-            let mut timed_out = false;
-            for _ in 0..64 {
-                let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
-                match client.write_all_vectored(&mut bufs).await {
-                    Ok(()) => {}
-                    Err(err) => {
-                        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-                        timed_out = true;
-                        break;
+            let err = crate::timer::timeout(Duration::from_secs(5), async {
+                for _ in 0..64 {
+                    let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
+                    if let Err(err) = client.write_all_vectored(&mut bufs).await {
+                        return Ok(err);
                     }
                 }
-            }
-            assert!(timed_out, "write_all_vectored never hit write timeout");
+                panic!("write_all_vectored never filled the send buffer");
+            })
+            .await
+            .expect("write_all_vectored write timeout never fired");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         });
     }
 
@@ -4261,9 +4268,13 @@ mod tests {
                 .accept()
                 .await
                 .unwrap()
-                .buffered_with(Preallocated::new(32));
+                .buffered_with(Preallocated::new(128));
             assert!(!server_buf.multishot_armed());
             poll_once_and_clobber_stack_uninit(&mut server_buf).await;
+            assert!(
+                server_buf.stream.rx_source_pending(),
+                "buffered cancel test should have created a pending rx_source"
+            );
             Timer::new(Duration::from_millis(10)).await;
             client_buf.write_all(payload).await.unwrap();
             let mut fresh_buf = [MaybeUninit::new(0xAAu8); 64];
@@ -4333,8 +4344,9 @@ mod tests {
                 .reactor()
                 .sys
                 .recv_buffers()
-                .map(|b| b.borrow().held())
-                .unwrap_or(0)
+                .expect("provided buffers pool should be registered")
+                .borrow()
+                .held()
         };
 
         LocalExecutorBuilder::new(crate::Placement::Unbound)
@@ -4451,6 +4463,11 @@ mod tests {
                 let got = r_einv.read_uninit(&mut ebuf).await.unwrap();
                 assert_eq!(got, b"plain-ok");
                 assert!(r_einv.multishot_armed());
+                let pool = crate::executor()
+                    .reactor()
+                    .sys
+                    .recv_buffers()
+                    .expect("provided buffers pool should be registered before EINVAL");
                 r_einv
                     .stream
                     .end_multishot_with(io::Error::from_raw_os_error(libc::EINVAL), false);
@@ -4458,10 +4475,18 @@ mod tests {
                 let got = r_einv.read_uninit(&mut ebuf).await.unwrap();
                 assert_eq!(got, b"fallback-ok");
                 assert!(!r_einv.multishot_armed());
+                assert!(
+                    crate::executor().reactor().sys.recv_buffers().is_none(),
+                    "plain EINVAL should disable recv_buffers on the reactor"
+                );
                 drop(r_einv);
                 drop(w_einv);
                 Timer::new(Duration::from_millis(20)).await;
-                assert_eq!(buffers_held(), 0, "leaked provided buffers after EINVAL");
+                assert_eq!(
+                    pool.borrow().held(),
+                    0,
+                    "leaked provided buffers after EINVAL"
+                );
             });
 
         LocalExecutorBuilder::new(crate::Placement::Unbound)

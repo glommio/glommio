@@ -158,6 +158,11 @@ pub(crate) struct Reactor {
     /// Whether any `Latency::Matters` queue exists, which is what a timer
     /// registered outside a queue's slice is classed by.
     latency_queues: Cell<bool>,
+
+    /// Whether the next non-sleeping [`Self::react`] pass immediately follows
+    /// an idle wakeup (`spin_poll_io` or sleeping `react`), before task queues
+    /// have had a turn to run and drain any multishot arrivals that woke them.
+    defer_next_react_recheck: Cell<bool>,
 }
 
 impl Reactor {
@@ -186,6 +191,7 @@ impl Reactor {
             record_io_latencies,
             preempt_status,
             latency_queues: Cell::new(false),
+            defer_next_react_recheck: Cell::new(false),
         })
     }
 
@@ -607,6 +613,11 @@ impl Reactor {
         self.sys.reap_socket_completions_for(exempt)
     }
 
+    /// See [`sys::Reactor::socket_ring_busy`].
+    pub(crate) fn socket_ring_busy(&self) -> bool {
+        self.sys.socket_ring_busy()
+    }
+
     /// A completion-based read into `buffer`, which stays in the `Source`
     /// until the read completes.
     pub(crate) fn recv_into(&self, fd: RawFd, buffer: crate::net::OwnedRxBuf) -> Source {
@@ -1016,8 +1027,10 @@ impl Reactor {
         self.sys.poll_io(&mut woke)?;
         woke += self.process_timers();
         woke += self.process_shared_channels();
+        let woke_any = woke > 0;
+        self.defer_next_react_recheck.set(woke_any);
 
-        Ok(woke > 0)
+        Ok(woke_any)
     }
 
     /// Wakes what is due, and says how long until the next timer is due,
@@ -1053,17 +1066,27 @@ impl Reactor {
         timeout: impl Fn() -> Option<Duration>,
         mut may_sleep: bool,
     ) -> io::Result<bool> {
+        let started_idle = may_sleep;
+        let deferred = self.defer_next_react_recheck.replace(false);
+        let mut recheck_throttles = started_idle || !deferred;
         loop {
             self.sys.begin_pass();
             let (next_timer, latency_timer, woke) = self.process_external_events();
 
-            match self
-                .sys
-                .wait(&timeout, next_timer, latency_timer, may_sleep, woke, || {
-                    self.process_shared_channels()
-                }) {
+            match self.sys.wait_with_recheck(
+                &timeout,
+                next_timer,
+                latency_timer,
+                may_sleep,
+                recheck_throttles,
+                woke,
+                || self.process_shared_channels(),
+            ) {
                 Ok(true) => {
                     self.process_external_events();
+                    if started_idle {
+                        self.defer_next_react_recheck.set(true);
+                    }
                     return Ok(true);
                 }
 
@@ -1071,10 +1094,16 @@ impl Reactor {
                     if self.sys.latency_timer_fired() || self.sys.take_deferred_latency_timer() =>
                 {
                     may_sleep = false;
+                    recheck_throttles = false;
                     continue;
                 }
 
-                Ok(false) => return Ok(false),
+                Ok(false) => {
+                    if started_idle {
+                        self.defer_next_react_recheck.set(true);
+                    }
+                    return Ok(false);
+                }
 
                 Err(err) => return Err(err),
             }

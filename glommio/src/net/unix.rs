@@ -592,13 +592,15 @@ impl<B: RxBuf> UnixStream<B> {
     ///
     /// An empty returned slice indicates end of stream (unless `buf` itself
     /// was empty).
+    ///
+    /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
+    /// the returned prefix before exposing it as `&mut [u8]` under the
+    /// caller's exclusive borrow of `buf`.
     pub async fn read_uninit<'a>(
         &mut self,
         buf: &'a mut [MaybeUninit<u8>],
     ) -> io::Result<&'a mut [u8]> {
-        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
-        assert!(n <= buf.len());
-        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+        self.stream.read_uninit(buf).await
     }
 
     /// Polls for reading bytes directly into `buf`'s spare capacity without
@@ -788,13 +790,15 @@ impl<B: RxBuf> UnixReadHalf<B> {
 
     /// Reads bytes directly into an uninitialized slice, as
     /// [`UnixStream::read_uninit`] does.
+    ///
+    /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
+    /// the returned prefix before exposing it as `&mut [u8]` under the
+    /// caller's exclusive borrow of `buf`.
     pub async fn read_uninit<'a>(
         &mut self,
         buf: &'a mut [MaybeUninit<u8>],
     ) -> io::Result<&'a mut [u8]> {
-        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
-        assert!(n <= buf.len());
-        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+        self.stream.read_uninit(buf).await
     }
 
     /// Polls for reading bytes directly into `buf`'s spare capacity, as
@@ -1910,6 +1914,11 @@ mod tests {
 
     /// `read_uninit`, `read_vec`, and (with `bytes`) `read_buf` work across
     /// `UnixStream` and `UnixReadHalf`.
+    ///
+    /// `scratch` is pre-filled with initialized `0x55` sentinel bytes before
+    /// `read_uninit`, and `read_uninit` never writes uninitialized bytes into
+    /// the unread tail (`scratch[11..]`), so reading each tail element via
+    /// `MaybeUninit::assume_init` is sound.
     #[test]
     fn read_uninit_and_read_vec_unix_stream_and_half() {
         test_executor!(async move {
@@ -2003,19 +2012,18 @@ mod tests {
 
             let header = [0x11u8; 4];
             let body = vec![0x22u8; 128 * 1024];
-            let mut timed_out = false;
-            for _ in 0..64 {
-                let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
-                match tx.write_all_vectored(&mut bufs).await {
-                    Ok(()) => {}
-                    Err(err) => {
-                        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-                        timed_out = true;
-                        break;
+            let err = crate::timer::timeout(Duration::from_secs(5), async {
+                for _ in 0..64 {
+                    let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
+                    if let Err(err) = tx.write_all_vectored(&mut bufs).await {
+                        return Ok(err);
                     }
                 }
-            }
-            assert!(timed_out, "unix write_all_vectored never hit write timeout");
+                panic!("unix write_all_vectored never filled the send buffer");
+            })
+            .await
+            .expect("unix write_all_vectored write timeout never fired");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
 
             let (mut tx, rx) = UnixStream::pair().unwrap();
             drop(rx);

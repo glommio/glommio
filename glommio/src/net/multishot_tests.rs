@@ -736,8 +736,8 @@ fn zero_copy_fill_buf_consume_interleaved_with_read_uninit_and_peek() {
     use futures_lite::io::AsyncBufReadExt;
     use std::mem::MaybeUninit;
     executor(16, 64).run(async {
-        let (mut writer_a, mut reader_a) = pair(Preallocated::new(128)).await;
-        let (mut writer_b, mut reader_b) = pair(Preallocated::new(128)).await;
+        let (mut writer_a, mut reader_a) = pair(Preallocated::new(64)).await;
+        let (mut writer_b, mut reader_b) = pair(Preallocated::new(64)).await;
 
         let msg_a: Vec<u8> = (0..300usize).map(|i| (i % 241) as u8).collect();
         writer_a.write_all(&msg_a).await.unwrap();
@@ -747,6 +747,15 @@ fn zero_copy_fill_buf_consume_interleaved_with_read_uninit_and_peek() {
         assert!(!slice_a.is_empty());
         let first_len = slice_a.len();
         assert_eq!(slice_a, &msg_a[..first_len]);
+        let pool = crate::executor()
+            .reactor()
+            .sys
+            .recv_buffers()
+            .expect("provided buffers pool registered");
+        assert!(
+            pool.borrow().contains_slice(slice_a),
+            "fill_buf copied into rx_buf instead of returning a slice from ProvidedBuffers::memory"
+        );
 
         writer_b.write_all(b"other-stream-data").await.unwrap();
         let mut got_b = [0u8; 17];
@@ -806,6 +815,98 @@ fn zero_length_read_uninit_and_direct_drain_eof_persistence() {
         assert!(reader.fill_buf().await.unwrap().is_empty());
         let mut p = [0u8; 4];
         assert_eq!(reader.peek(&mut p).await.unwrap(), 0);
+        assert_eq!(buffers_held(), 0);
+    });
+}
+
+/// An inline completion waker (`poll_on_wake`) that drains a terminal
+/// multishot bundle via `read_uninit` or `fill_buf`/`consume` does not
+/// re-enter `socket_ring.borrow_mut()` to re-arm proactively; it returns the
+/// queued bytes cleanly and leaves the terminal `rx_multi` source intact so
+/// the next normal poll accounts exhaustion and re-arms without leaking
+/// buffers.
+#[test]
+fn inline_waker_draining_terminal_bundle_does_not_reenter_socket_ring() {
+    use futures_lite::io::AsyncBufReadExt;
+    use std::{
+        cell::{Cell, RefCell},
+        mem::MaybeUninit,
+        rc::Rc,
+    };
+
+    executor(1, 64).run(async {
+        let (mut writer, reader) = pair(Preallocated::new(256)).await;
+        let reader_slot = Rc::new(RefCell::new(Some(reader)));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let done = Rc::new(Cell::new(false));
+
+        let r_slot = reader_slot.clone();
+        let g = got.clone();
+        let d = done.clone();
+        crate::test_utils::poll_on_wake(async move {
+            let mut reader = r_slot.borrow_mut().take().unwrap();
+            let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+            let slice = reader.read_uninit(&mut buf).await.unwrap();
+            g.borrow_mut().extend_from_slice(slice);
+            *r_slot.borrow_mut() = Some(reader);
+            d.set(true);
+        });
+        assert!(!done.get(), "read_uninit should have parked on rx_multi");
+
+        writer.write_all(b"terminal-bundle").await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(done.get(), "inline waker never completed read_uninit");
+        assert_eq!(&*got.borrow(), b"terminal-bundle");
+
+        let mut reader = reader_slot.borrow_mut().take().unwrap();
+        writer.write_all(b"after").await.unwrap();
+        let mut after = [0u8; 5];
+        reader.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"after");
+        assert!(reader.multishot_armed());
+        assert_eq!(buffers_held(), 0);
+        if crate::executor().reactor().sys.recv_multi_bundles() {
+            assert!(
+                crate::executor()
+                    .io_stats()
+                    .all_rings()
+                    .recv_buffers_exhausted()
+                    >= 1
+            );
+        }
+    });
+
+    executor(1, 64).run(async {
+        let (mut writer, reader) = pair(Preallocated::new(256)).await;
+        let reader_slot = Rc::new(RefCell::new(Some(reader)));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let done = Rc::new(Cell::new(false));
+
+        let r_slot = reader_slot.clone();
+        let g = got.clone();
+        let d = done.clone();
+        crate::test_utils::poll_on_wake(async move {
+            let mut reader = r_slot.borrow_mut().take().unwrap();
+            let slice = reader.fill_buf().await.unwrap();
+            let n = slice.len();
+            g.borrow_mut().extend_from_slice(slice);
+            reader.consume(n);
+            *r_slot.borrow_mut() = Some(reader);
+            d.set(true);
+        });
+        assert!(!done.get(), "fill_buf should have parked on rx_multi");
+
+        writer.write_all(b"fill-buf-bundle").await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(done.get(), "inline waker never completed fill_buf");
+        assert_eq!(&*got.borrow(), b"fill-buf-bundle");
+
+        let mut reader = reader_slot.borrow_mut().take().unwrap();
+        writer.write_all(b"more!").await.unwrap();
+        let mut after = [0u8; 5];
+        reader.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"more!");
+        assert!(reader.multishot_armed());
         assert_eq!(buffers_held(), 0);
     });
 }

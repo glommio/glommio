@@ -1,8 +1,9 @@
 //! TCP RX/TX framed data path microbenchmark.
 //!
 //! Measures three loopback (`127.0.0.1:0`, `TCP_NODELAY = true`) workloads
-//! across two pinned executor cores (falling back to `Placement::Unbound` when
-//! fewer than two online CPUs are available):
+//! across two pinned executor cores chosen from the process's allowed CPU
+//! affinity mask (falling back to `Placement::Unbound` when fewer than two
+//! allowed CPUs are available):
 //!
 //! 1. **128 B framed RPC ping-pong**: 4-byte big-endian length prefix + 128 B
 //!    payload comparing `NonBuffered` `AsyncRead` with per-read 64 KiB /
@@ -13,16 +14,19 @@
 //!    frame), manual `AsyncWrite::write_vectored` (4-byte header + payload),
 //!    and `TcpStream::write_all_vectored`.
 //! 3. **10 MiB framed RX**: throughput (GiB/s), per-frame p50 / p99 latency,
-//!    `VmRSS` / `VmHWM`, and `recv_buffers_exhausted` across `NonBuffered`
-//!    zero-filled, reused, `read_uninit`, and `read_vec` variants as well as
-//!    `Multishot Ring(512x8K)` + `Preallocated(64K)` via `AsyncRead`,
-//!    `read_vec`, `AsyncBufRead -> Vec`, and true 0-copy `AsyncBufRead` scan.
+//!    `VmRSS` / process-wide cumulative `VmHWM`, and `recv_buffers_exhausted`
+//!    across `NonBuffered` zero-filled, reused, `read_uninit`, and `read_vec`
+//!    variants as well as `Multishot Ring(512x8K)` + `Preallocated(64K)` via
+//!    `AsyncRead`, `read_vec`, `AsyncBufRead -> Vec`, and in-place
+//!    `AsyncBufRead` scan (no application payload copy; `fill_buf` serves
+//!    contiguous arrivals directly from the ring and coalesces short
+//!    non-contiguous arrivals into `Preallocated`).
 //!
 //! Run with:
 //! ```bash
-//! cargo bench --bench tcp_datapath
-//! cargo bench --bench tcp_datapath -- --filter pingpong
-//! cargo bench --bench tcp_datapath -- --rounds 3
+//! cargo bench --features bench --bench tcp_datapath
+//! cargo bench --features bench --bench tcp_datapath -- --filter pingpong
+//! cargo bench --features bench --bench tcp_datapath -- --rounds 3
 //! ```
 
 use std::{
@@ -30,6 +34,7 @@ use std::{
     io::{self, IoSlice},
     mem::MaybeUninit,
     net::{Shutdown, SocketAddr},
+    rc::Rc,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -39,6 +44,7 @@ use hdrhistogram::Histogram;
 
 use glommio::{
     net::{Preallocated, TcpListener, TcpStream},
+    sync::Semaphore,
     LocalExecutorBuilder, Placement, RecvBuffers,
 };
 
@@ -156,28 +162,38 @@ impl CliConfig {
         Self { filter, rounds }
     }
 
-    /// Returns whether a case belongs to the active filter.
+    /// Returns whether a case belongs to the active filter (supporting `|`
+    /// alternation across case-insensitive substrings).
     fn matches(&self, suite: &str, case: &str) -> bool {
         match &self.filter {
             None => true,
             Some(pat) => {
-                suite.to_ascii_lowercase().contains(pat) || case.to_ascii_lowercase().contains(pat)
+                let suite_lc = suite.to_ascii_lowercase();
+                let case_lc = case.to_ascii_lowercase();
+                pat.split('|')
+                    .filter(|s| !s.is_empty())
+                    .any(|p| suite_lc.contains(p) || case_lc.contains(p))
             }
         }
     }
 }
 
 /// Process memory readings sampled from `/proc/self/status`.
+///
+/// `vm_hwm_kib` (`VmHWM`) is the cumulative high-water mark for the whole
+/// benchmark process across all cases run so far; run a single case via
+/// `--filter` when comparing per-case peak memory.
 #[derive(Debug, Clone, Copy)]
 struct ProcMem {
     /// Current resident set size in KiB.
     vm_rss_kib: u64,
-    /// Peak resident set size (high-water mark) in KiB.
+    /// Cumulative process-wide peak resident set size (`VmHWM`) in KiB.
     vm_hwm_kib: u64,
 }
 
 impl ProcMem {
-    /// Reads `VmRSS` and `VmHWM` from `/proc/self/status`.
+    /// Reads `VmRSS` and cumulative process-wide `VmHWM` from
+    /// `/proc/self/status`.
     fn current() -> Self {
         let content = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let mut vm_rss_kib = 0;
@@ -200,8 +216,8 @@ impl ProcMem {
         self.vm_rss_kib as f64 / KIB_PER_MIB
     }
 
-    /// Peak `VmHWM` in MiB.
-    fn hwm_mib(self) -> f64 {
+    /// Cumulative process-wide `VmHWM` in MiB.
+    fn proc_hwm_mib(self) -> f64 {
         self.vm_hwm_kib as f64 / KIB_PER_MIB
     }
 }
@@ -223,69 +239,80 @@ struct CpuPair {
     client: Placement,
     /// Human-readable description of the selected placement.
     summary: String,
-    /// Raw online CPU specification read from sysfs or fallback.
-    online_raw: String,
+    /// Formatted list of CPUs permitted by this process's affinity mask.
+    allowed_raw: String,
 }
 
-/// Parses a Linux cpulist string such as `0-63` or `0,2-3` into CPU IDs.
-fn parse_cpu_list(spec: &str) -> Vec<usize> {
+/// Queries the calling thread's allowed CPU IDs from `sched_getaffinity`.
+///
+/// Sound because `cpu_set_t` is zero-initialized before passing its exact size
+/// to `libc::sched_getaffinity(0, ...)`, and `CPU_ISSET` is queried only for
+/// indices in `0..libc::CPU_SETSIZE`.
+fn allowed_cpus() -> Vec<usize> {
     let mut cpus = Vec::new();
-    for part in spec.trim().split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            if let (Ok(s), Ok(e)) = (start.trim().parse::<usize>(), end.trim().parse::<usize>()) {
-                if s <= e {
-                    cpus.extend(s..=e);
-                }
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc =
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+    if rc == 0 {
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                cpus.push(cpu);
             }
-        } else if let Ok(id) = part.parse::<usize>() {
-            cpus.push(id);
         }
     }
     cpus
 }
 
-/// Detects two distinct online CPUs for `Placement::Fixed`, falling back to
-/// `Placement::Unbound` when fewer than two CPUs are available.
-fn detect_cpu_pair() -> CpuPair {
-    if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
-        let trimmed = raw.trim().to_string();
-        let cpus = parse_cpu_list(&trimmed);
-        if cpus.len() >= 2 {
-            let server_cpu = cpus[0];
-            let client_cpu = cpus[1];
-            return CpuPair {
-                server: Placement::Fixed(server_cpu),
-                client: Placement::Fixed(client_cpu),
-                summary: format!("Fixed(server={server_cpu}, client={client_cpu})"),
-                online_raw: trimmed,
-            };
-        }
-        return CpuPair {
-            server: Placement::Unbound,
-            client: Placement::Unbound,
-            summary: format!("Unbound (only {} online CPU(s))", cpus.len()),
-            online_raw: trimmed,
-        };
+/// Formats sorted CPU IDs into compact Linux cpulist notation (e.g. `0-3,8`).
+fn format_cpu_list(cpus: &[usize]) -> String {
+    if cpus.is_empty() {
+        return "none".to_string();
     }
+    let mut parts = Vec::new();
+    let mut start = cpus[0];
+    let mut prev = cpus[0];
+    for &cpu in &cpus[1..] {
+        if cpu == prev + 1 {
+            prev = cpu;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{prev}"));
+            }
+            start = cpu;
+            prev = cpu;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{prev}"));
+    }
+    parts.join(",")
+}
 
-    let nproc = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if nproc >= 2 {
+/// Detects two distinct CPUs from this process's allowed affinity mask for
+/// `Placement::Fixed`, falling back to `Placement::Unbound` when fewer than
+/// two allowed CPUs can be determined.
+fn detect_cpu_pair() -> CpuPair {
+    let cpus = allowed_cpus();
+    let allowed_raw = format_cpu_list(&cpus);
+    if cpus.len() >= 2 {
+        let server_cpu = cpus[0];
+        let client_cpu = cpus[1];
         CpuPair {
-            server: Placement::Fixed(0),
-            client: Placement::Fixed(1),
-            summary: "Fixed(server=0, client=1)".to_string(),
-            online_raw: format!("0-{}", nproc - 1),
+            server: Placement::Fixed(server_cpu),
+            client: Placement::Fixed(client_cpu),
+            summary: format!("Fixed(server={server_cpu}, client={client_cpu})"),
+            allowed_raw,
         }
     } else {
         CpuPair {
             server: Placement::Unbound,
             client: Placement::Unbound,
-            summary: format!("Unbound (available_parallelism={nproc})"),
-            online_raw: format!("0..{nproc}"),
+            summary: format!("Unbound (only {} allowed CPU(s))", cpus.len()),
+            allowed_raw,
         }
     }
 }
@@ -432,36 +459,53 @@ struct PingPongResult {
     mem: ProcMem,
 }
 
-/// Runs one 128 B framed RPC ping-pong loop on `stream`, returning total
-/// measured wall time and calling thread CPU time.
-async fn run_rpc_client_loop(
+/// Pre-allocated per-connection receive buffer reused across warmup and
+/// measured RPC iterations.
+enum RpcClientBuf {
+    /// Initialized receive buffer for `AsyncRead::read` modes.
+    Bytes(Vec<u8>),
+    /// Uninitialized receive buffer for `read_uninit` modes.
+    Uninit(Vec<MaybeUninit<u8>>),
+    /// Growable receive buffer for `read_vec` mode.
+    Vec(Vec<u8>),
+}
+
+impl RpcClientBuf {
+    /// Allocates the receive buffer appropriate for `mode`.
+    fn new(mode: PingPongMode) -> Self {
+        match mode {
+            PingPongMode::ZeroFill64K
+            | PingPongMode::ZeroFill256K
+            | PingPongMode::Reused512B
+            | PingPongMode::Reused64K => Self::Bytes(vec![0u8; mode.buf_size()]),
+            PingPongMode::ReadUninit64K | PingPongMode::ReadUninit256K => {
+                Self::Uninit(vec![MaybeUninit::<u8>::uninit(); mode.buf_size()])
+            }
+            PingPongMode::ReadVec64K => Self::Vec(Vec::with_capacity(mode.buf_size())),
+        }
+    }
+}
+
+/// Runs `iters` 128 B framed RPC round trips on `stream` using pre-allocated
+/// `req` and `rx_buf`, optionally recording each round-trip latency into
+/// `hist`.
+///
+/// The `from_raw_parts` slices in the `ReadUninit*` branch are sound because
+/// `read_uninit` initializes `rx_buf[..filled]` before those bytes are read.
+async fn run_rpc_iters(
     stream: &mut TcpStream,
     mode: PingPongMode,
-    warmup: usize,
-    measured: usize,
-    hist: &mut Histogram<u64>,
-) -> (Duration, Duration) {
-    let req = build_frame(RPC_PAYLOAD_BYTES);
-    let total_iters = warmup + measured;
-    let mut bench_start = Instant::now();
-    let mut cpu_start = thread_cpu();
-
-    match mode {
-        PingPongMode::ZeroFill64K
-        | PingPongMode::ZeroFill256K
-        | PingPongMode::Reused512B
-        | PingPongMode::Reused64K => {
-            let mut rx_buf = vec![0u8; mode.buf_size()];
+    req: &[u8],
+    rx_buf: &mut RpcClientBuf,
+    iters: usize,
+    mut hist: Option<&mut Histogram<u64>>,
+) {
+    match rx_buf {
+        RpcClientBuf::Bytes(rx_buf) => {
             let zero_fill = mode.zero_fill();
-
-            for iter in 0..total_iters {
-                if iter == warmup {
-                    bench_start = Instant::now();
-                    cpu_start = thread_cpu();
-                }
-
+            for _ in 0..iters {
                 let iter_start = Instant::now();
-                stream.write_all(&req).await.expect("client write rpc");
+                stream.write_all(req).await.expect("client write rpc");
 
                 let mut filled = 0usize;
                 let mut target_len = FRAME_HEADER_LEN;
@@ -492,22 +536,15 @@ async fn run_rpc_client_loop(
                 assert_eq!(rx_buf[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
                 black_box((rx_buf[FRAME_HEADER_LEN], rx_buf[RPC_WIRE_BYTES - 1]));
 
-                if iter >= warmup {
-                    record_ns(hist, iter_start.elapsed());
+                if let Some(h) = hist.as_deref_mut() {
+                    record_ns(h, iter_start.elapsed());
                 }
             }
         }
-        PingPongMode::ReadUninit64K | PingPongMode::ReadUninit256K => {
-            let mut rx_buf = vec![MaybeUninit::<u8>::uninit(); mode.buf_size()];
-
-            for iter in 0..total_iters {
-                if iter == warmup {
-                    bench_start = Instant::now();
-                    cpu_start = thread_cpu();
-                }
-
+        RpcClientBuf::Uninit(rx_buf) => {
+            for _ in 0..iters {
                 let iter_start = Instant::now();
-                stream.write_all(&req).await.expect("client write rpc");
+                stream.write_all(req).await.expect("client write rpc");
 
                 let mut filled = 0usize;
                 let mut target_len = FRAME_HEADER_LEN;
@@ -539,32 +576,22 @@ async fn run_rpc_client_loop(
                 assert_eq!(init[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
                 black_box((init[FRAME_HEADER_LEN], init[RPC_WIRE_BYTES - 1]));
 
-                if iter >= warmup {
-                    record_ns(hist, iter_start.elapsed());
+                if let Some(h) = hist.as_deref_mut() {
+                    record_ns(h, iter_start.elapsed());
                 }
             }
         }
-        PingPongMode::ReadVec64K => {
-            let mut rx_buf = Vec::with_capacity(mode.buf_size());
-
-            for iter in 0..total_iters {
-                if iter == warmup {
-                    bench_start = Instant::now();
-                    cpu_start = thread_cpu();
-                }
-
+        RpcClientBuf::Vec(rx_buf) => {
+            for _ in 0..iters {
                 let iter_start = Instant::now();
-                stream.write_all(&req).await.expect("client write rpc");
+                stream.write_all(req).await.expect("client write rpc");
 
                 rx_buf.clear();
                 let mut target_len = FRAME_HEADER_LEN;
                 let mut header_parsed = false;
 
                 while rx_buf.len() < target_len {
-                    let n = stream
-                        .read_vec(&mut rx_buf)
-                        .await
-                        .expect("client read_vec rpc");
+                    let n = stream.read_vec(rx_buf).await.expect("client read_vec rpc");
                     assert!(n > 0, "unexpected EOF during RPC read_vec");
                     if !header_parsed && rx_buf.len() >= FRAME_HEADER_LEN {
                         let len = u32::from_be_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]])
@@ -580,17 +607,12 @@ async fn run_rpc_client_loop(
                 assert_eq!(rx_buf[RPC_WIRE_BYTES - 1], FRAME_LAST_BYTE);
                 black_box((rx_buf[FRAME_HEADER_LEN], rx_buf[RPC_WIRE_BYTES - 1]));
 
-                if iter >= warmup {
-                    record_ns(hist, iter_start.elapsed());
+                if let Some(h) = hist.as_deref_mut() {
+                    record_ns(h, iter_start.elapsed());
                 }
             }
         }
     }
-
-    (
-        bench_start.elapsed(),
-        thread_cpu().saturating_sub(cpu_start),
-    )
 }
 
 /// Runs one single-connection 128 B framed RPC ping-pong case across pinned
@@ -623,15 +645,25 @@ fn run_ping_pong_case(cpus: &CpuPair, mode: PingPongMode) -> PingPongResult {
             let mut stream = TcpStream::connect(addr).await.expect("connect rpc server");
             stream.set_nodelay(true).expect("set client nodelay");
 
+            let req = build_frame(RPC_PAYLOAD_BYTES);
+            let mut rx_buf = RpcClientBuf::new(mode);
             let mut hist = new_ns_histogram();
-            let (total_elapsed, cpu_elapsed) = run_rpc_client_loop(
+
+            run_rpc_iters(&mut stream, mode, &req, &mut rx_buf, RPC_WARMUP_ITERS, None).await;
+
+            let bench_start = Instant::now();
+            let cpu_start = thread_cpu();
+            run_rpc_iters(
                 &mut stream,
                 mode,
-                RPC_WARMUP_ITERS,
+                &req,
+                &mut rx_buf,
                 RPC_MEASURED_ITERS,
-                &mut hist,
+                Some(&mut hist),
             )
             .await;
+            let total_elapsed = bench_start.elapsed();
+            let cpu_elapsed = thread_cpu().saturating_sub(cpu_start);
 
             let mem = ProcMem::current();
             stream.shutdown(Shutdown::Both).await.ok();
@@ -656,6 +688,10 @@ fn run_ping_pong_case(cpus: &CpuPair, mode: PingPongMode) -> PingPongResult {
 
 /// Runs a 16-connection concurrent 128 B framed RPC ping-pong case so both
 /// cores stay saturated and per-read zero-fill cannot hide behind idle sleep.
+///
+/// All tasks, buffers, and per-task histograms are allocated before timing
+/// opens, reused seamlessly from warmup into measurement, and histograms are
+/// merged only after stopping the wall and CPU clocks.
 fn run_concurrent_ping_pong_case(cpus: &CpuPair, mode: PingPongMode) -> PingPongResult {
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
     let per_conn_total = RPC_CONCURRENT_WARMUP_PER_CONN + RPC_CONCURRENT_ITERS_PER_CONN;
@@ -696,54 +732,64 @@ fn run_concurrent_ping_pong_case(cpus: &CpuPair, mode: PingPongMode) -> PingPong
                 streams.push(stream);
             }
 
-            let mut warmup_tasks = Vec::with_capacity(RPC_CONCURRENT_CONNS);
+            let warmed = Rc::new(Semaphore::new(0));
+            let go = Rc::new(Semaphore::new(0));
+            let mut tasks = Vec::with_capacity(RPC_CONCURRENT_CONNS);
             for mut stream in streams {
-                warmup_tasks.push(glommio::spawn_local(async move {
-                    let mut dummy = new_ns_histogram();
-                    let _ = run_rpc_client_loop(
+                let req = build_frame(RPC_PAYLOAD_BYTES);
+                let mut rx_buf = RpcClientBuf::new(mode);
+                let mut local_hist = new_ns_histogram();
+                let warmed_ref = warmed.clone();
+                let go_ref = go.clone();
+                tasks.push(glommio::spawn_local(async move {
+                    run_rpc_iters(
                         &mut stream,
                         mode,
+                        &req,
+                        &mut rx_buf,
                         RPC_CONCURRENT_WARMUP_PER_CONN,
-                        0,
-                        &mut dummy,
+                        None,
                     )
                     .await;
-                    stream
-                }));
-            }
-            let mut warmed_streams = Vec::with_capacity(RPC_CONCURRENT_CONNS);
-            for task in warmup_tasks {
-                warmed_streams.push(task.await);
-            }
-
-            let bench_start = Instant::now();
-            let cpu_start = thread_cpu();
-            let mut tasks = Vec::with_capacity(RPC_CONCURRENT_CONNS);
-            for mut stream in warmed_streams {
-                tasks.push(glommio::spawn_local(async move {
-                    let mut local_hist = new_ns_histogram();
-                    let _ = run_rpc_client_loop(
+                    warmed_ref.signal(1);
+                    go_ref.acquire(1).await.expect("acquire rpc16 start gate");
+                    run_rpc_iters(
                         &mut stream,
                         mode,
-                        0,
+                        &req,
+                        &mut rx_buf,
                         RPC_CONCURRENT_ITERS_PER_CONN,
-                        &mut local_hist,
+                        Some(&mut local_hist),
                     )
                     .await;
                     (stream, local_hist)
                 }));
             }
 
-            let mut merged = new_ns_histogram();
-            let mut live_streams = Vec::with_capacity(RPC_CONCURRENT_CONNS);
+            warmed
+                .acquire(RPC_CONCURRENT_CONNS as u64)
+                .await
+                .expect("wait for rpc16 warmup");
+
+            let bench_start = Instant::now();
+            let cpu_start = thread_cpu();
+            go.signal(RPC_CONCURRENT_CONNS as u64);
+
+            let mut outputs = Vec::with_capacity(RPC_CONCURRENT_CONNS);
             for task in tasks {
-                let (stream, local_hist) = task.await;
-                merged.add(&local_hist).expect("merge rpc16 histograms");
-                live_streams.push(stream);
+                outputs.push(task.await);
             }
 
             let total_elapsed = bench_start.elapsed();
             let cpu_elapsed = thread_cpu().saturating_sub(cpu_start);
+
+            let mut merged = new_ns_histogram();
+            let mut live_streams = Vec::with_capacity(RPC_CONCURRENT_CONNS);
+            for (stream, local_hist) in outputs {
+                merged.add(&local_hist).expect("merge rpc16 histograms");
+                live_streams.push(stream);
+            }
+
             let mem = ProcMem::current();
             for stream in live_streams {
                 stream.shutdown(Shutdown::Both).await.ok();
@@ -845,9 +891,9 @@ fn format_size_label(bytes: usize) -> String {
     }
 }
 
-/// Drains `expected_bytes` from `stream` into a reused 256 KiB sink buffer.
-async fn drain_exact_bytes(stream: &mut TcpStream, expected_bytes: usize) {
-    let mut sink = vec![0u8; 256 * 1024];
+/// Drains `expected_bytes` from `stream` into the caller-provided `sink`
+/// buffer.
+async fn drain_exact_bytes(stream: &mut TcpStream, sink: &mut [u8], expected_bytes: usize) {
     let mut remaining = expected_bytes;
     while remaining > 0 {
         let to_read = remaining.min(sink.len());
@@ -876,10 +922,11 @@ fn run_tx_case(cpus: &CpuPair, payload_bytes: usize, mode: TxMode) -> TxResult {
             let mut stream = listener.accept().await.expect("accept tx sender");
             stream.set_nodelay(true).expect("set sink nodelay");
 
-            drain_exact_bytes(&mut stream, warmup_wire_bytes).await;
+            let mut sink = vec![0u8; 256 * 1024];
+            drain_exact_bytes(&mut stream, &mut sink, warmup_wire_bytes).await;
             stream.write_all(&[1u8]).await.expect("send warmup ack");
 
-            drain_exact_bytes(&mut stream, measured_wire_bytes).await;
+            drain_exact_bytes(&mut stream, &mut sink, measured_wire_bytes).await;
             stream.write_all(&[2u8]).await.expect("send final ack");
         })
         .expect("spawn tx sink");
@@ -998,14 +1045,16 @@ enum RxMode {
     /// (`fill_buf` / `consume`) copying into a fresh `Vec<u8>` per frame.
     MultishotAsyncBufReadFreshVec,
     /// `Multishot Ring(512x8K)` + `Preallocated(64K)` using `AsyncBufRead`
-    /// (`fill_buf` / `consume`) scanning bytes in place with zero copy.
+    /// (`fill_buf` / `consume`) scanning bytes in place without an application
+    /// payload copy.
     MultishotAsyncBufReadScan,
 }
 
 impl RxMode {
-    /// Human-readable label shown in the Suite 3 table.
-    fn label(self) -> String {
-        match self {
+    /// Human-readable label shown in the Suite 3 table, relabeled clearly if
+    /// multishot fell back to plain reads on the active kernel.
+    fn label(self, multishot_active: bool) -> String {
+        let raw = match self {
             Self::NonBufferedDirectZeroFill(sz) => {
                 format!(
                     "NonBuffered + direct zero-fill {} (fresh Vec)",
@@ -1052,6 +1101,11 @@ impl RxMode {
             Self::MultishotAsyncBufReadScan => {
                 "Multishot(512x8K) + Prealloc(64K) AsyncBufRead scan".to_string()
             }
+        };
+        if self.uses_multishot() && !multishot_active {
+            raw.replacen("Multishot(512x8K)", "Fallback(no multishot)", 1)
+        } else {
+            raw
         }
     }
 
@@ -1088,15 +1142,16 @@ struct RxResult {
 }
 
 /// Reads 10 MiB frames on a `NonBuffered` stream directly into a fresh `Vec`,
-/// zero-filling `chunk` bytes before every `read` to model `BytesMut` spare
-/// capacity zeroing.
+/// zero-filling up to `chunk` spare bytes before every `read` to model
+/// `BytesMut` spare-capacity zeroing. Reads are capped at the remaining bytes
+/// of the current header or frame so warmup never carries bytes across the
+/// measurement boundary.
 async fn rx_nonbuffered_direct_zero_fill(
     stream: &mut TcpStream,
     chunk: usize,
     total_frames: usize,
     hist: &mut Histogram<u64>,
 ) -> (Duration, Duration) {
-    let mut carry: Vec<u8> = Vec::new();
     let mut bench_start = Instant::now();
     let mut cpu_start = thread_cpu();
 
@@ -1108,15 +1163,15 @@ async fn rx_nonbuffered_direct_zero_fill(
         }
 
         let frame_start = Instant::now();
-        let mut buf = std::mem::take(&mut carry);
+        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN);
 
         while buf.len() < FRAME_HEADER_LEN {
-            buf.reserve(chunk);
             let old = buf.len();
-            buf.resize(old + chunk, 0);
+            let to_read = (FRAME_HEADER_LEN - old).min(chunk);
+            buf.resize(old + to_read, 0);
             black_box(buf.as_ptr());
             let n = stream
-                .read(&mut buf[old..old + chunk])
+                .read(&mut buf[old..old + to_read])
                 .await
                 .expect("rx direct zero-fill header");
             assert!(n > 0, "unexpected EOF reading frame header");
@@ -1127,26 +1182,24 @@ async fn rx_nonbuffered_direct_zero_fill(
         assert_eq!(frame_len, RX_FRAME_PAYLOAD_BYTES);
         let wire_len = FRAME_HEADER_LEN + frame_len;
 
-        if buf.capacity() < wire_len + chunk {
-            buf.reserve((wire_len + chunk) - buf.len());
+        if buf.capacity() < wire_len {
+            buf.reserve(wire_len - buf.len());
         }
 
         while buf.len() < wire_len {
             let old = buf.len();
-            buf.resize(old + chunk, 0);
+            let to_read = (wire_len - old).min(chunk);
+            buf.resize(old + to_read, 0);
             black_box(buf.as_ptr());
             let n = stream
-                .read(&mut buf[old..old + chunk])
+                .read(&mut buf[old..old + to_read])
                 .await
                 .expect("rx direct zero-fill body");
             assert!(n > 0, "unexpected EOF reading frame body");
             buf.truncate(old + n);
         }
 
-        if buf.len() > wire_len {
-            carry = buf[wire_len..].to_vec();
-        }
-
+        assert_eq!(buf.len(), wire_len);
         assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
         assert_eq!(buf[wire_len - 1], FRAME_LAST_BYTE);
         black_box((buf[FRAME_HEADER_LEN], buf[wire_len - 1]));
@@ -1259,15 +1312,16 @@ async fn rx_nonbuffered_scratch(
 }
 
 /// Reads 10 MiB frames on a `NonBuffered` stream directly into a reused frame
-/// buffer in `chunk`-sized slices with zero zero-filling and zero extra copy.
+/// buffer in up-to-`chunk` slices with zero zero-filling and zero extra copy.
+/// Reads are capped at the remaining bytes in the current header or frame so
+/// no carry copy (`copy_within`) runs across frame boundaries.
 async fn rx_nonbuffered_direct_reused(
     stream: &mut TcpStream,
     chunk: usize,
     total_frames: usize,
     hist: &mut Histogram<u64>,
 ) -> (Duration, Duration) {
-    let mut buf = vec![0u8; RX_FRAME_WIRE_BYTES + chunk];
-    let mut filled = 0usize;
+    let mut buf = vec![0u8; RX_FRAME_WIRE_BYTES];
     let mut bench_start = Instant::now();
     let mut cpu_start = thread_cpu();
 
@@ -1279,9 +1333,11 @@ async fn rx_nonbuffered_direct_reused(
         }
 
         let frame_start = Instant::now();
+        let mut filled = 0usize;
         while filled < FRAME_HEADER_LEN {
+            let end = (filled + chunk).min(FRAME_HEADER_LEN);
             let n = stream
-                .read(&mut buf[filled..filled + chunk])
+                .read(&mut buf[filled..end])
                 .await
                 .expect("rx direct reused header");
             assert!(n > 0, "unexpected EOF reading reused header");
@@ -1293,7 +1349,7 @@ async fn rx_nonbuffered_direct_reused(
         let wire_len = FRAME_HEADER_LEN + frame_len;
 
         while filled < wire_len {
-            let end = (filled + chunk).min(buf.len());
+            let end = (filled + chunk).min(wire_len);
             let n = stream
                 .read(&mut buf[filled..end])
                 .await
@@ -1302,6 +1358,7 @@ async fn rx_nonbuffered_direct_reused(
             filled += n;
         }
 
+        assert_eq!(filled, wire_len);
         assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
         assert_eq!(buf[wire_len - 1], FRAME_LAST_BYTE);
         black_box((buf[FRAME_HEADER_LEN], buf[wire_len - 1]));
@@ -1309,12 +1366,6 @@ async fn rx_nonbuffered_direct_reused(
         if frame_idx >= RX_WARMUP_FRAMES {
             record_ns(hist, frame_start.elapsed());
         }
-
-        let extra = filled - wire_len;
-        if extra > 0 {
-            buf.copy_within(wire_len..filled, 0);
-        }
-        filled = extra;
     }
 
     (
@@ -1443,14 +1494,18 @@ async fn rx_multishot_buf_read(
 }
 
 /// Reads 10 MiB frames on a `NonBuffered` stream directly into a fresh `Vec`
-/// spare capacity using `chunk`-sized `read_uninit` calls with no zero-fill.
+/// spare capacity using up-to-`chunk` `read_uninit` calls with no zero-fill.
+/// Reads are capped at the remaining bytes in the current header or frame so
+/// warmup never carries bytes across the measurement boundary.
+///
+/// The `Vec::set_len` calls are sound because `read_uninit` guarantees all `n`
+/// bytes written into `spare[..to_read]` are initialized before returning.
 async fn rx_nonbuffered_read_uninit_chunked(
     stream: &mut TcpStream,
     chunk: usize,
     total_frames: usize,
     hist: &mut Histogram<u64>,
 ) -> (Duration, Duration) {
-    let mut carry: Vec<u8> = Vec::new();
     let mut bench_start = Instant::now();
     let mut cpu_start = thread_cpu();
 
@@ -1462,12 +1517,12 @@ async fn rx_nonbuffered_read_uninit_chunked(
         }
 
         let frame_start = Instant::now();
-        let mut buf = std::mem::take(&mut carry);
+        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN);
 
         while buf.len() < FRAME_HEADER_LEN {
-            buf.reserve(chunk);
+            let remaining = FRAME_HEADER_LEN - buf.len();
             let spare = buf.spare_capacity_mut();
-            let to_read = spare.len().min(chunk);
+            let to_read = spare.len().min(remaining).min(chunk);
             let n = stream
                 .read_uninit(&mut spare[..to_read])
                 .await
@@ -1484,13 +1539,14 @@ async fn rx_nonbuffered_read_uninit_chunked(
         assert_eq!(frame_len, RX_FRAME_PAYLOAD_BYTES);
         let wire_len = FRAME_HEADER_LEN + frame_len;
 
-        if buf.capacity() < wire_len + chunk {
-            buf.reserve((wire_len + chunk) - buf.len());
+        if buf.capacity() < wire_len {
+            buf.reserve(wire_len - buf.len());
         }
 
         while buf.len() < wire_len {
+            let remaining = wire_len - buf.len();
             let spare = buf.spare_capacity_mut();
-            let to_read = spare.len().min(chunk);
+            let to_read = spare.len().min(remaining).min(chunk);
             let n = stream
                 .read_uninit(&mut spare[..to_read])
                 .await
@@ -1503,10 +1559,7 @@ async fn rx_nonbuffered_read_uninit_chunked(
             }
         }
 
-        if buf.len() > wire_len {
-            carry = buf[wire_len..].to_vec();
-        }
-
+        assert_eq!(buf.len(), wire_len);
         assert_eq!(buf[FRAME_HEADER_LEN], FRAME_FIRST_BYTE);
         assert_eq!(buf[wire_len - 1], FRAME_LAST_BYTE);
         black_box((buf[FRAME_HEADER_LEN], buf[wire_len - 1]));
@@ -1589,7 +1642,9 @@ fn checksum_bytes(slice: &[u8]) -> u64 {
 
 /// Reads 10 MiB frames on a multishot-backed `TcpStream<Preallocated>` via
 /// `AsyncBufRead` (`fill_buf` / `consume`), scanning every byte in place with
-/// zero copy and zero per-frame allocation.
+/// no application payload copy and zero per-frame allocation (`fill_buf` lends
+/// contiguous ring arrivals directly and may coalesce short non-contiguous
+/// arrivals into `Preallocated`).
 async fn rx_multishot_buf_read_scan(
     stream: &mut TcpStream<Preallocated>,
     total_frames: usize,
@@ -1648,8 +1703,48 @@ async fn rx_multishot_buf_read_scan(
     )
 }
 
+/// Probes whether the current kernel actually executes `io_uring`
+/// provided-buffer multishot receives by arming a 1x64B ring and streaming
+/// 256 bytes before draining: both bundled and plain multishot must increment
+/// `recv_buffers_exhausted`, whereas fallback to plain reads leaves it at 0.
+fn probe_multishot_supported() -> bool {
+    let Ok(ex) = LocalExecutorBuilder::new(Placement::Unbound)
+        .recv_buffers(RecvBuffers::exact(1, 64))
+        .make()
+    else {
+        return false;
+    };
+    ex.run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind multishot probe");
+        let addr = listener.local_addr().unwrap();
+        let mut writer = TcpStream::connect(addr)
+            .await
+            .expect("connect multishot probe");
+        let mut reader = listener
+            .accept()
+            .await
+            .expect("accept multishot probe")
+            .buffered_with(Preallocated::new(256));
+        writer
+            .write_all(&[0x42u8; 256])
+            .await
+            .expect("write multishot probe");
+        glommio::timer::sleep(Duration::from_millis(10)).await;
+        let mut got = [0u8; 256];
+        reader
+            .read_exact(&mut got)
+            .await
+            .expect("read multishot probe");
+        glommio::executor()
+            .io_stats()
+            .all_rings()
+            .recv_buffers_exhausted()
+            > 0
+    })
+}
+
 /// Runs one Suite 3 bulk 10 MiB framed RX case.
-fn run_rx_case(cpus: &CpuPair, mode: RxMode) -> RxResult {
+fn run_rx_case(cpus: &CpuPair, mode: RxMode, multishot_active: bool) -> RxResult {
     let total_frames = RX_WARMUP_FRAMES + RX_MEASURED_FRAMES;
     let measured_wire_bytes = RX_MEASURED_FRAMES * RX_FRAME_WIRE_BYTES;
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
@@ -1836,7 +1931,7 @@ fn run_rx_case(cpus: &CpuPair, mode: RxMode) -> RxResult {
             };
 
             RxResult {
-                label: mode.label(),
+                label: mode.label(multishot_active),
                 gib_per_sec: (measured_wire_bytes as f64 / GIB) / total_elapsed.as_secs_f64(),
                 p50_us: quantile_us(&hist, 50.0),
                 p99_us: quantile_us(&hist, 99.0),
@@ -1859,7 +1954,7 @@ fn print_ping_pong_table(title: &str, results: &[PingPongResult]) {
     }
     println!("\n=== {title} ===");
     println!(
-        "{:<44} | {:>8} | {:>8} | {:>9} | {:>8} | {:>8} | {:>9} | {:>8} | {:>8}",
+        "{:<44} | {:>8} | {:>8} | {:>9} | {:>8} | {:>8} | {:>9} | {:>8} | {:>12}",
         "Case",
         "p50 (us)",
         "p99 (us)",
@@ -1868,12 +1963,12 @@ fn print_ping_pong_table(title: &str, results: &[PingPongResult]) {
         "cpu (us)",
         "req/s",
         "RSS(MiB)",
-        "HWM(MiB)"
+        "ProcHWM(MiB)"
     );
-    println!("{}", "-".repeat(131));
+    println!("{}", "-".repeat(135));
     for r in results {
         println!(
-            "{:<44} | {:>8.2} | {:>8.2} | {:>9.2} | {:>8.2} | {:>8.2} | {:>9.0} | {:>8.1} | {:>8.1}",
+            "{:<44} | {:>8.2} | {:>8.2} | {:>9.2} | {:>8.2} | {:>8.2} | {:>9.0} | {:>8.1} | {:>12.1}",
             r.label,
             r.p50_us,
             r.p99_us,
@@ -1882,7 +1977,7 @@ fn print_ping_pong_table(title: &str, results: &[PingPongResult]) {
             r.cpu_us,
             r.rps,
             r.mem.rss_mib(),
-            r.mem.hwm_mib(),
+            r.mem.proc_hwm_mib(),
         );
     }
 }
@@ -1898,20 +1993,20 @@ fn print_tx_table(results: &[TxResult]) {
         TX_MEASURED_BYTES / (1024 * 1024 * 1024)
     );
     println!(
-        "{:<40} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8}",
-        "Case", "GiB/s", "p50 (us)", "p99 (us)", "cpu (us)", "RSS(MiB)", "HWM(MiB)"
+        "{:<40} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8} | {:>12}",
+        "Case", "GiB/s", "p50 (us)", "p99 (us)", "cpu (us)", "RSS(MiB)", "ProcHWM(MiB)"
     );
-    println!("{}", "-".repeat(110));
+    println!("{}", "-".repeat(114));
     for r in results {
         println!(
-            "{:<40} | {:>8.2} | {:>9.2} | {:>9.2} | {:>9.2} | {:>8.1} | {:>8.1}",
+            "{:<40} | {:>8.2} | {:>9.2} | {:>9.2} | {:>9.2} | {:>8.1} | {:>12.1}",
             r.label,
             r.gib_per_sec,
             r.p50_us,
             r.p99_us,
             r.cpu_us,
             r.mem.rss_mib(),
-            r.mem.hwm_mib(),
+            r.mem.proc_hwm_mib(),
         );
     }
 }
@@ -1926,20 +2021,27 @@ fn print_rx_table(results: &[RxResult]) {
         RX_WARMUP_FRAMES, RX_MEASURED_FRAMES
     );
     println!(
-        "{:<56} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>9}",
-        "Case", "GiB/s", "p50 (us)", "p99 (us)", "cpu (us)", "RSS(MiB)", "HWM(MiB)", "exhausted"
+        "{:<60} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8} | {:>12} | {:>9}",
+        "Case",
+        "GiB/s",
+        "p50 (us)",
+        "p99 (us)",
+        "cpu (us)",
+        "RSS(MiB)",
+        "ProcHWM(MiB)",
+        "exhausted"
     );
-    println!("{}", "-".repeat(136));
+    println!("{}", "-".repeat(144));
     for r in results {
         println!(
-            "{:<56} | {:>8.2} | {:>9.1} | {:>9.1} | {:>9.1} | {:>8.1} | {:>8.1} | {:>9}",
+            "{:<60} | {:>8.2} | {:>9.1} | {:>9.1} | {:>9.1} | {:>8.1} | {:>12.1} | {:>9}",
             r.label,
             r.gib_per_sec,
             r.p50_us,
             r.p99_us,
             r.cpu_us,
             r.mem.rss_mib(),
-            r.mem.hwm_mib(),
+            r.mem.proc_hwm_mib(),
             r.recv_buffers_exhausted,
         );
     }
@@ -1948,12 +2050,24 @@ fn print_rx_table(results: &[RxResult]) {
 fn main() {
     let cli = CliConfig::from_args();
     let cpus = detect_cpu_pair();
+    let multishot_active = probe_multishot_supported();
 
     println!("glommio tcp_datapath benchmark");
     println!("  kernel:    {}", kernel_release());
     println!("  cpu:       {}", cpu_model());
-    println!("  online:    {}", cpus.online_raw);
+    println!("  allowed:   {}", cpus.allowed_raw);
     println!("  placement: {}", cpus.summary);
+    println!(
+        "  multishot: {}",
+        if multishot_active {
+            "active (verified via 1x64B ring probe)"
+        } else {
+            "unavailable (fallback to plain reads)"
+        }
+    );
+    println!(
+        "  memory:    ProcHWM is cumulative process-wide VmHWM (use --filter to isolate one case)"
+    );
     println!("  socket:    127.0.0.1:0, TCP_NODELAY = true");
     if let Some(ref f) = cli.filter {
         println!("  filter:    {f}");
@@ -2047,9 +2161,9 @@ fn main() {
 
         let mut rx_results = Vec::new();
         for mode in rx_modes {
-            let label = mode.label();
+            let label = mode.label(multishot_active);
             if cli.matches("rx 10mib framed suite3", &label) {
-                rx_results.push(run_rx_case(&cpus, mode));
+                rx_results.push(run_rx_case(&cpus, mode, multishot_active));
             }
         }
         print_rx_table(&rx_results);

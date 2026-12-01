@@ -147,6 +147,14 @@ pub(crate) struct Arrival {
     /// `taken < len`, so reading or peeking from `taken` never touches a
     /// returned buffer.
     pub(crate) returned_bids: usize,
+    /// Cached exclusive end index in `bids` of the contiguous buffer run
+    /// covering the last [`contiguous_prefix`](Self::contiguous_prefix) call,
+    /// or `0` when no run has been scanned yet.
+    ///
+    /// Because `taken` only advances monotonically, any subsequent start index
+    /// `start < contig_run_end` shares the exact same contiguous run ending at
+    /// `contig_run_end - 1` without rescanning `bids`.
+    pub(crate) contig_run_end: usize,
 }
 
 impl Arrival {
@@ -204,6 +212,24 @@ impl Arrival {
         self.copy_to_uninit(buffers, from, out_uninit)
     }
 
+    /// Returns the inclusive end index in `self.bids` of the longest
+    /// contiguous buffer-id run starting at `start` (bounded by `last_which`),
+    /// reusing [`Self::contig_run_end`] when `start` falls inside the cached
+    /// run and rescanning only once `start` advances past it.
+    fn contiguous_run_end(&mut self, start: usize, last_which: usize) -> usize {
+        if start < self.contig_run_end {
+            let end = self.contig_run_end - 1;
+            debug_assert!(end <= last_which);
+            return end;
+        }
+        let mut end = start;
+        while end < last_which && self.bids[end].checked_add(1) == Some(self.bids[end + 1]) {
+            end += 1;
+        }
+        self.contig_run_end = end + 1;
+        end
+    }
+
     /// Returns the raw pointer and byte length of the longest physically
     /// contiguous unread prefix starting at `self.taken` inside `buffers`.
     ///
@@ -212,7 +238,7 @@ impl Arrival {
     /// buffer ids (`bids[k] + 1 == bids[k + 1]`) form one contiguous byte run
     /// inside `ProvidedBuffers::memory`.
     pub(crate) fn contiguous_prefix(
-        &self,
+        &mut self,
         buffers: &crate::sys::ProvidedBuffers,
     ) -> (*const u8, usize) {
         debug_assert!(self.taken < self.len);
@@ -226,10 +252,7 @@ impl Arrival {
         );
         debug_assert!(last_which < self.bids.len());
 
-        let mut end = start;
-        while end < last_which && self.bids[end].checked_add(1) == Some(self.bids[end + 1]) {
-            end += 1;
-        }
+        let end = self.contiguous_run_end(start, last_which);
         let end_offset_in_arrival = if end == last_which {
             self.len
         } else {
@@ -302,6 +325,15 @@ pub(crate) struct RecvMultiState {
     /// Whether the request was cancelled for exceeding the ceiling; one
     /// cancellation per request.
     pub(crate) throttled: bool,
+    /// Whether this source's over-ceiling arrival was deferred while a
+    /// waiting reader was woken and must be rechecked after woken tasks have
+    /// had a turn to drain.
+    pub(crate) pending_throttle_check: bool,
+    /// Socket-ring throttle epoch in which a waiting reader was last woken on
+    /// this source (`0` when no reader has been woken yet). Lets a later
+    /// over-ceiling completion in the same epoch defer its throttle check even
+    /// after an earlier under-ceiling completion already popped the waiter.
+    pub(crate) woken_epoch: u64,
     pub(crate) buffers: Rc<RefCell<crate::sys::ProvidedBuffers>>,
 }
 
@@ -318,6 +350,8 @@ impl RecvMultiState {
             bundled,
             ceiling,
             throttled: false,
+            pending_throttle_check: false,
+            woken_epoch: 0,
             buffers,
         }
     }
@@ -730,5 +764,58 @@ impl Drop for Source {
             }
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Arrival;
+
+    /// `Arrival::contiguous_run_end` caches the current contiguous run boundary
+    /// across repeated short consumes within the run, rescans once `taken`
+    /// advances past that boundary, respects `u16::MAX` non-wrapping
+    /// boundaries, and rescans accurately when reads skip across runs.
+    #[test]
+    fn arrival_caches_contiguous_run_end_across_short_consumes() {
+        let mut arrival = Arrival {
+            bids: smallvec::smallvec![10, 11, 12, 13, 0, 1, u16::MAX, 0],
+            len: 8 * 64 - 12,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        };
+        let last_which = (arrival.len - 1) / 64;
+        assert_eq!(last_which, 7);
+
+        assert_eq!(arrival.contiguous_run_end(0, last_which), 3);
+        assert_eq!(arrival.contig_run_end, 4);
+
+        for step in 0..4 {
+            assert_eq!(arrival.contiguous_run_end(step, last_which), 3);
+            assert_eq!(arrival.contig_run_end, 4);
+        }
+
+        assert_eq!(arrival.contiguous_run_end(4, last_which), 5);
+        assert_eq!(arrival.contig_run_end, 6);
+        assert_eq!(arrival.contiguous_run_end(5, last_which), 5);
+        assert_eq!(arrival.contig_run_end, 6);
+
+        assert_eq!(arrival.contiguous_run_end(6, last_which), 6);
+        assert_eq!(arrival.contig_run_end, 7);
+
+        assert_eq!(arrival.contiguous_run_end(7, last_which), 7);
+        assert_eq!(arrival.contig_run_end, 8);
+
+        let mut skipped = Arrival {
+            bids: smallvec::smallvec![2, 3, 20, 21, 22],
+            len: 5 * 64,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        };
+        assert_eq!(skipped.contiguous_run_end(0, 4), 1);
+        assert_eq!(skipped.contig_run_end, 2);
+        assert_eq!(skipped.contiguous_run_end(3, 4), 4);
+        assert_eq!(skipped.contig_run_end, 5);
     }
 }

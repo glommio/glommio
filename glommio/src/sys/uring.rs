@@ -885,34 +885,53 @@ fn submit_event_chain(
     Some(false)
 }
 
-/// What one completion did: whether it woke anyone, and whether it was the
-/// source's last, which is what retires the source and frees its ring slot.
-/// Every completion is the last one except a multishot receive's while the
-/// kernel still holds the request.
+/// What one completion did: whether it woke anyone, whether it was the
+/// source's last (which retires the source and frees its ring slot), and
+/// whether a multishot source whose waiting reader was woken needs a
+/// deferred throttle recheck at the start of the next socket-ring pass.
 struct Processed {
     woke: bool,
     retired: bool,
+    deferred_throttle: Option<SourceId>,
+}
+
+/// Decision taken after queuing a multishot arrival.
+enum ThrottleAction {
+    None,
+    CancelNow,
+    DeferCheck,
 }
 
 /// Queues the arrival a multishot completion carries, if any, on its
-/// source, and cancels the request once the queue holds more than the
-/// source's ceiling: a connection nobody reads must not drain the buffers
-/// for every other one. The cancellation goes through the ring's own queue
-/// and completes the request the ordinary way; the owner re-arms when it
-/// has drained what is queued.
+/// source, and enforces the source's ceiling: a connection nobody reads must
+/// not drain the buffers for every other one. The cancellation goes through
+/// the ring's own queue and completes the request the ordinary way; the owner
+/// re-arms when it has drained what is queued.
 ///
-/// When `reader_active` is `true` — either the owner itself is reaping inline
-/// to drain immediately or a waiting reader is being woken by this completion
-/// — throttling is skipped for this arrival so an actively draining bulk
-/// stream does not cancel its own multishot receive on every bundle. Any
-/// subsequent arrival without an active reader still throttles immediately.
-fn queue_multishot_arrival(inner: &mut InnerSource, value: &cqueue::Entry, reader_active: bool) {
-    let over_ceiling = {
+/// When `reader_active` is `true` — the owner itself is reaping inline via
+/// `reap_socket_completions_for` to drain immediately, or the completion is
+/// terminal — throttling is skipped for this arrival. Otherwise:
+/// - whenever a waiting reader is being woken on an armed source, stamps
+///   `state.woken_epoch = throttle_epoch`;
+/// - if `queued() > ceiling` and `state.woken_epoch == throttle_epoch`,
+///   defers throttling by setting `state.pending_throttle_check` and
+///   returning `true` (at most once per epoch) so woken tasks get a turn to
+///   drain before `recheck_deferred_throttles` checks the ceiling;
+/// - if `queued() > ceiling` and no reader was woken in this epoch, cancels
+///   immediately.
+fn queue_multishot_arrival(
+    inner: &mut InnerSource,
+    value: &cqueue::Entry,
+    reader_active: bool,
+    throttle_epoch: u64,
+) -> bool {
+    let has_waiters = !inner.wakers.waiters.is_empty();
+    let action = {
         let SourceType::RecvMulti(state) = &mut inner.source_type else {
-            return;
+            return false;
         };
         if value.result() < 0 {
-            return;
+            return false;
         }
         if let Some(bid) = cqueue::buffer_select(value.flags()) {
             let len = value.result() as usize;
@@ -922,22 +941,40 @@ fn queue_multishot_arrival(inner: &mut InnerSource, value: &cqueue::Entry, reade
                 len,
                 taken: 0,
                 returned_bids: 0,
+                contig_run_end: 0,
             });
             state.queued_bytes += len;
         }
-        let over =
-            !reader_active && state.armed && !state.throttled && state.queued() > state.ceiling;
-        if over {
-            state.throttled = true;
+        if has_waiters && state.armed && !state.throttled {
+            state.woken_epoch = throttle_epoch;
         }
-        over
-    };
-    if over_ceiling {
-        if let Some(EnqueuedSource { id, queue, status }) = inner.enqueued.as_ref() {
-            if *status == EnqueuedStatus::Dispatched {
-                queue.borrow_mut().cancel_request(*id);
+        if !reader_active && state.armed && !state.throttled && state.queued() > state.ceiling {
+            if state.woken_epoch == throttle_epoch {
+                if !state.pending_throttle_check {
+                    state.pending_throttle_check = true;
+                    ThrottleAction::DeferCheck
+                } else {
+                    ThrottleAction::None
+                }
+            } else {
+                state.throttled = true;
+                ThrottleAction::CancelNow
             }
+        } else {
+            ThrottleAction::None
         }
+    };
+    match action {
+        ThrottleAction::CancelNow => {
+            if let Some(EnqueuedSource { id, queue, status }) = inner.enqueued.as_ref() {
+                if *status == EnqueuedStatus::Dispatched {
+                    queue.borrow_mut().cancel_request(*id);
+                }
+            }
+            false
+        }
+        ThrottleAction::DeferCheck => true,
+        ThrottleAction::None => false,
     }
 }
 
@@ -950,6 +987,7 @@ fn process_one_event<F, R>(
     post_process: R,
     source_map: Rc<RefCell<SourceMap>>,
     throttle_exempt: Option<SourceId>,
+    throttle_epoch: u64,
 ) -> Option<Processed>
 where
     F: FnOnce(Ref<'_, InnerSource>) -> Option<()>,
@@ -960,19 +998,22 @@ where
             return Some(Processed {
                 woke: false,
                 retired: true,
+                deferred_throttle: None,
             });
         }
         let id = from_user_data(value.user_data());
 
         if cqueue::more(value.flags()) {
-            let waiters = source_map.borrow_mut().peek_source_mut(id, |mut inner| {
-                let reader_active = throttle_exempt == Some(id) || !inner.wakers.waiters.is_empty();
-                queue_multishot_arrival(&mut inner, &value, reader_active);
-                inner.wakers.take_waiters()
+            let (deferred, waiters) = source_map.borrow_mut().peek_source_mut(id, |mut inner| {
+                let reader_active = throttle_exempt == Some(id);
+                let deferred =
+                    queue_multishot_arrival(&mut inner, &value, reader_active, throttle_epoch);
+                (deferred, inner.wakers.take_waiters())
             });
             return Some(Processed {
                 woke: super::wake_all(waiters),
                 retired: false,
+                deferred_throttle: deferred.then_some(id),
             });
         }
 
@@ -997,7 +1038,7 @@ where
                 if let SourceType::RecvMulti(state) = &mut inner.source_type {
                     state.armed = false;
                 }
-                queue_multishot_arrival(&mut inner, &value, true);
+                queue_multishot_arrival(&mut inner, &value, true, throttle_epoch);
                 inner.timeout.is_some()
             };
             let result = if timed {
@@ -1016,6 +1057,7 @@ where
         return Some(Processed {
             woke,
             retired: true,
+            deferred_throttle: None,
         });
     }
     None
@@ -1305,6 +1347,7 @@ impl UringCommon for PollRing {
             },
             source_map,
             None,
+            0,
         )
         .map(|processed| {
             if processed.retired {
@@ -1535,6 +1578,17 @@ impl ProvidedBuffers {
         unsafe { self.memory.add(start_byte) }
     }
 
+    /// Whether the entire byte range of `slice` lies within this pool's
+    /// registered `memory` allocation rather than a stream's `RxBuf`.
+    #[cfg(test)]
+    pub(crate) fn contains_slice(&self, slice: &[u8]) -> bool {
+        let base = self.memory as usize;
+        let end = base + self.count as usize * self.size;
+        let ptr = slice.as_ptr() as usize;
+        let slice_end = ptr.saturating_add(slice.len());
+        ptr >= base && slice_end <= end
+    }
+
     /// Queues buffer `bid`, which must be lent, for the kernel to pick
     /// again. Visible to the kernel after [`publish`](Self::publish). Sound
     /// because the ring has `ring_entries` slots and never more than `count`
@@ -1644,6 +1698,15 @@ struct SleepableRing {
     task_queue_stats: AHashMap<TaskQueueHandle, RingIoStats>,
     source_map: Rc<RefCell<SourceMap>>,
     in_kernel: usize,
+    /// Non-zero generation counter incremented whenever woken tasks have had a
+    /// turn to run before a socket-ring pass. Lets `queue_multishot_arrival`
+    /// tell whether a source woke a reader in the current turn without adding
+    /// under-ceiling sources to [`Self::deferred_throttle_checks`].
+    throttle_epoch: u64,
+    /// Over-ceiling multishot sources whose waiting reader was woken in the
+    /// current turn and whose ceiling must be rechecked once woken tasks have
+    /// had a turn to drain.
+    deferred_throttle_checks: Vec<SourceId>,
 }
 
 impl Drop for SleepableRing {
@@ -1698,6 +1761,8 @@ impl SleepableRing {
             task_queue_stats: AHashMap::new(),
             source_map,
             in_kernel: 0,
+            throttle_epoch: 1,
+            deferred_throttle_checks: Vec::new(),
         })
     }
 
@@ -1986,11 +2051,63 @@ impl SleepableRing {
                 .or_else(Reactor::intr_ok)
         }
     }
+    /// Advances [`Self::throttle_epoch`] and rechecks over-ceiling multishot
+    /// sources whose waiting reader was woken in the previous turn. If a woken
+    /// reader drained its arrivals, its source stays armed; if the waker was
+    /// stale (an abandoned read) or the reader left more than `ceiling` bytes
+    /// queued, cancels the multishot request now so no further arrivals
+    /// consume shared buffers.
+    ///
+    /// Returns `true` if at least one cancellation was queued.
+    fn recheck_deferred_throttles(&mut self) -> bool {
+        self.throttle_epoch = self.throttle_epoch.wrapping_add(1);
+        if self.throttle_epoch == 0 {
+            self.throttle_epoch = 1;
+        }
+        if self.deferred_throttle_checks.is_empty() {
+            return false;
+        }
+        let mut cancelled = false;
+        let source_map = self.source_map.borrow();
+        for id in self.deferred_throttle_checks.drain(..) {
+            let Some(src) = source_map.get(id) else {
+                continue;
+            };
+            let mut inner = src.borrow_mut();
+            let should_cancel = match &mut inner.source_type {
+                SourceType::RecvMulti(state) => {
+                    if !state.pending_throttle_check {
+                        false
+                    } else {
+                        state.pending_throttle_check = false;
+                        if state.armed && !state.throttled && state.queued() > state.ceiling {
+                            state.throttled = true;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if should_cancel {
+                if let Some(EnqueuedSource { id, queue, status }) = inner.enqueued.as_ref() {
+                    if *status == EnqueuedStatus::Dispatched {
+                        queue.borrow_mut().cancel_request(*id);
+                        cancelled = true;
+                    }
+                }
+            }
+        }
+        cancelled
+    }
+
     /// Reaps one completion event, exempting `exempt` (if any) from
     /// multishot ceiling throttling because its owner is reaping inline to
     /// drain immediately.
     fn consume_one_event_with_exempt(&mut self, exempt: Option<SourceId>) -> Option<bool> {
         let source_map = self.source_map.clone();
+        let throttle_epoch = self.throttle_epoch;
         let cqe = self.ring.completion().next();
         process_one_event(
             cqe,
@@ -2007,10 +2124,14 @@ impl SleepableRing {
             },
             source_map,
             exempt,
+            throttle_epoch,
         )
         .map(|processed| {
             if processed.retired {
                 self.in_kernel -= 1;
+            }
+            if let Some(id) = processed.deferred_throttle {
+                self.deferred_throttle_checks.push(id);
             }
             processed.woke
         })
@@ -2069,6 +2190,7 @@ impl UringCommon for SleepableRing {
         self.submission_queue.borrow().is_empty()
             && self.waiting_kernel_submission() == 0
             && self.waiting_kernel_collection() == 0
+            && self.deferred_throttle_checks.is_empty()
     }
 
     fn waiting_kernel_submission(&mut self) -> usize {
@@ -2579,7 +2701,9 @@ impl Reactor {
         let Some(ring) = self.socket_ring.as_ref() else {
             return Ok(0);
         };
-        let mut ring = ring.borrow_mut();
+        let Ok(mut ring) = ring.try_borrow_mut() else {
+            return Ok(0);
+        };
         ring.consume_cancellation_queue()
             .or_else(Reactor::busy_ok)
             .or_else(Reactor::again_ok)
@@ -2598,6 +2722,14 @@ impl Reactor {
             ring.inline_enter_spent = false;
         }
         Ok(consumed)
+    }
+
+    /// Whether the socket ring is currently borrowed (for example while a
+    /// completion waker polls a stream inline during a reactor pass).
+    pub(crate) fn socket_ring_busy(&self) -> bool {
+        self.socket_ring
+            .as_ref()
+            .is_some_and(|ring| ring.try_borrow_mut().is_err())
     }
 
     /// Whether there is a socket ring and it defers its task work.
@@ -3126,6 +3258,10 @@ impl Reactor {
         self.latency_ring.borrow_mut().poll(woke)?;
         if let Some(socket_ring) = self.socket_ring.as_ref() {
             let mut socket_ring = socket_ring.borrow_mut();
+            if socket_ring.recheck_deferred_throttles() {
+                flush_cancellations!(into woke; socket_ring);
+                flush_rings!(socket_ring)?;
+            }
             socket_ring.run_deferred_work_for_pass(false)?;
             socket_ring.poll(woke)?;
         }
@@ -3250,6 +3386,7 @@ impl Reactor {
     /// consumed them here, `need_preempt()` should be false at this point.
     /// As soon as the next event in the preempt ring completes, though, then
     /// it will be true.
+    #[cfg(test)]
     pub(crate) fn wait<Preempt, F>(
         &self,
         preempt_timer: Preempt,
@@ -3263,11 +3400,42 @@ impl Reactor {
         Preempt: Fn() -> Option<Duration>,
         F: Fn() -> usize,
     {
+        self.wait_with_recheck(
+            preempt_timer,
+            user_timer,
+            latency_timer,
+            may_sleep,
+            true,
+            woke,
+            process_remote_channels,
+        )
+    }
+
+    /// Like [`Self::wait`], allowing callers to defer
+    /// [`SleepableRing::recheck_deferred_throttles`] when no task queue has
+    /// run since the previous reactor pass (for example the non-sleeping pass
+    /// immediately following an idle wakeup in `LocalExecutor::run`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wait_with_recheck<Preempt, F>(
+        &self,
+        preempt_timer: Preempt,
+        user_timer: Option<Duration>,
+        latency_timer: Option<(Instant, Duration)>,
+        may_sleep: bool,
+        recheck_throttles: bool,
+        woke: usize,
+        process_remote_channels: F,
+    ) -> io::Result<bool>
+    where
+        Preempt: Fn() -> Option<Duration>,
+        F: Fn() -> usize,
+    {
         self.wait_with_after_drain(
             preempt_timer,
             user_timer,
             latency_timer,
             may_sleep,
+            recheck_throttles,
             woke,
             process_remote_channels,
             |_| {},
@@ -3286,6 +3454,7 @@ impl Reactor {
         user_timer: Option<Duration>,
         latency_timer: Option<(Instant, Duration)>,
         may_sleep: bool,
+        recheck_throttles: bool,
         mut woke: usize,
         process_remote_channels: F,
         after_drain: AfterDrain,
@@ -3303,6 +3472,11 @@ impl Reactor {
         let mut sock_ring = self.socket_ring.as_ref().map(|ring| ring.borrow_mut());
 
         if let Some(sock_ring) = sock_ring.as_deref_mut() {
+            if recheck_throttles && sock_ring.recheck_deferred_throttles() {
+                flush_cancellations!(into &mut woke; sock_ring);
+                flush_rings!(sock_ring)?;
+                consume_rings!(into &mut woke; sock_ring);
+            }
             if !may_sleep {
                 let slice_expired = lat_ring.waiting_kernel_collection() > 0;
                 sock_ring.run_deferred_work_for_pass(slice_expired)?;
@@ -4107,6 +4281,156 @@ mod tests {
         });
     }
 
+    /// A stale waker left behind by an abandoned pending read must not
+    /// suppress ceiling throttling: the first over-ceiling completion still
+    /// cancels the multishot request instead of letting a second arrival
+    /// consume additional buffers from the shared pool.
+    #[test]
+    fn an_abandoned_multishot_read_still_throttles_on_first_over_ceiling_completion() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap();
+        ex.run(async {
+            let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            use std::os::fd::AsRawFd as _;
+            let reactor = crate::executor().reactor();
+            let source = reactor.recv_multi(reader.as_raw_fd(), 16).unwrap();
+            settle(&reactor);
+
+            source.add_waiter_single(std::task::Waker::noop());
+            std::io::Write::write_all(&mut writer, &[9u8; 200]).unwrap();
+            for _ in 0..50 {
+                if source.result().is_some() {
+                    break;
+                }
+                settle(&reactor);
+            }
+            let throttled = match &*source.source_type() {
+                SourceType::RecvMulti(state) => state.throttled,
+                other => panic!("not a multishot source: {other:?}"),
+            };
+            assert!(
+                throttled,
+                "stale waker suppressed throttling on first over-ceiling arrival"
+            );
+            let err = source
+                .result()
+                .expect("the throttled request with a stale waker never ended")
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ECANCELED));
+        });
+    }
+
+    /// A live suspended reader woken by an over-ceiling arrival gets a turn
+    /// to drain before the deferred throttle recheck runs, so it stays armed
+    /// and unthrottled without cancelling and re-arming on every large bundle.
+    #[test]
+    fn a_live_suspended_multishot_reader_is_not_throttled_by_an_over_ceiling_arrival() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap();
+        ex.run(async {
+            let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            use std::os::fd::AsRawFd as _;
+            let reactor = crate::executor().reactor();
+            let source = Rc::new(reactor.recv_multi(reader.as_raw_fd(), 16).unwrap());
+            settle(&reactor);
+
+            let woken = Rc::new(Cell::new(false));
+            let registered = Rc::new(Cell::new(false));
+            let reader_task = crate::spawn_local({
+                let woken = woken.clone();
+                let registered = registered.clone();
+                let source = source.clone();
+                async move {
+                    std::future::poll_fn(|cx| {
+                        let ready = match &*source.source_type() {
+                            SourceType::RecvMulti(state) => state.queued(),
+                            other => panic!("not a multishot source: {other:?}"),
+                        };
+                        if ready > 0 {
+                            woken.set(true);
+                            let mut drained = 0usize;
+                            if let SourceType::RecvMulti(state) = &mut *source.source_type_mut() {
+                                let mut buffers = state.buffers.borrow_mut();
+                                while let Some(mut arrival) = state.ready.pop_front() {
+                                    drained += arrival.len - arrival.taken;
+                                    arrival.taken = arrival.len;
+                                    arrival.return_consumed_bids(&mut buffers);
+                                }
+                                buffers.publish();
+                                state.queued_bytes = 0;
+                            }
+                            std::task::Poll::Ready(drained)
+                        } else {
+                            source.add_waiter_single(cx.waker());
+                            registered.set(true);
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await
+                }
+            });
+
+            while !registered.get() {
+                futures_lite::future::yield_now().await;
+            }
+            std::io::Write::write_all(&mut writer, &[5u8; 200]).unwrap();
+            let drained = reader_task.await;
+            assert!(woken.get());
+            assert_eq!(drained, 200);
+
+            settle(&reactor);
+            let (armed, throttled) = match &*source.source_type() {
+                SourceType::RecvMulti(state) => (state.armed, state.throttled),
+                other => panic!("not a multishot source: {other:?}"),
+            };
+            assert!(
+                armed && !throttled && source.result().is_none(),
+                "live reader was throttled despite draining the over-ceiling arrival"
+            );
+        });
+    }
+
+    /// Even inside a normal `LocalExecutor::run` idle/wake cycle (where the
+    /// non-sleeping `react` pass runs immediately after an idle wakeup before
+    /// `run_task_queues`), a stale waker from an abandoned read still
+    /// throttles after the task turn fails to drain the over-ceiling arrival.
+    #[test]
+    fn an_abandoned_multishot_read_throttles_across_executor_turns() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 64))
+            .make()
+            .unwrap();
+        ex.run(async {
+            let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            use std::os::fd::AsRawFd as _;
+            let reactor = crate::executor().reactor();
+            let source = reactor.recv_multi(reader.as_raw_fd(), 16).unwrap();
+            crate::timer::sleep(Duration::from_millis(5)).await;
+
+            source.add_waiter_single(std::task::Waker::noop());
+            std::io::Write::write_all(&mut writer, &[9u8; 200]).unwrap();
+            let start = Instant::now();
+            while source.result().is_none() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "abandoned multishot read never throttled across executor turns"
+                );
+                crate::timer::sleep(Duration::from_millis(2)).await;
+            }
+            let throttled = match &*source.source_type() {
+                SourceType::RecvMulti(state) => state.throttled,
+                other => panic!("not a multishot source: {other:?}"),
+            };
+            assert!(throttled);
+            let err = source.result().unwrap().unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ECANCELED));
+        });
+    }
+
     /// A completion the kernel batches can be posted after one for a buffer
     /// it selected later, so the buffers a completion names are found where
     /// they sit in the ring's order, not assumed to be at its front.
@@ -4612,6 +4936,7 @@ mod tests {
                 None,
                 None,
                 false,
+                true,
                 0,
                 || 0,
                 |_| {
@@ -4647,6 +4972,7 @@ mod tests {
                 None,
                 None,
                 false,
+                true,
                 0,
                 || 0,
                 |_| requested.set(short),

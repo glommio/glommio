@@ -843,15 +843,24 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     ///
     /// Never writes uninitialized bytes into `buf`; only `buf[..n]` is written.
     fn read_from_rx_buf_uninit(&mut self, buf: &mut [MaybeUninit<u8>]) -> usize {
-        let avail = self.rx_buf.as_bytes();
-        let n = avail.len().min(buf.len());
-        if n > 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(avail.as_ptr(), buf.as_mut_ptr().cast::<u8>(), n);
-            }
-            self.rx_buf.consume(n);
-        }
-        n
+        drain_rx_buf_into_uninit(&mut self.rx_buf, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice and returns the
+    /// initialized prefix `&mut [u8]`.
+    ///
+    /// Sound because [`poll_read_uninit`](Self::poll_read_uninit) guarantees
+    /// that on `Poll::Ready(Ok(n))`, `n <= buf.len()` and every byte in
+    /// `buf[..n]` has been initialized, and `buf` is held exclusively for `'a`
+    /// with the `poll_fn` borrow released before constructing the returned
+    /// `&'a mut [u8]`.
+    pub(crate) async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let n = futures_lite::future::poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
+        assert!(n <= buf.len());
+        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
     }
 
     /// Reads bytes into an uninitialized slice without requiring caller
@@ -1255,6 +1264,13 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         self.rx_multi.is_some()
     }
 
+    /// Whether a completion-based buffered receive (`rx_source`) is currently
+    /// in flight.
+    #[cfg(test)]
+    pub(crate) fn rx_source_pending(&self) -> bool {
+        self.rx_source.is_some()
+    }
+
     /// Whether the multishot receive is parked for want of buffers.
     #[cfg(test)]
     pub(crate) fn multishot_parked(&self) -> bool {
@@ -1333,8 +1349,11 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// or throttled `ECANCELED`).
     ///
     /// Leaves EOF (`Ok(0)`), `EINVAL`, and real socket errors intact for the
-    /// next poll, and skips re-arming gracefully if the reactor is already
-    /// gone.
+    /// next poll, skips re-arming gracefully if the reactor is already gone,
+    /// and skips re-arming when the socket ring is currently borrowed (for
+    /// example while an inline completion waker drains a terminal bundle),
+    /// retaining the terminal `rx_multi` source so the next normal poll
+    /// recovers and re-arms without nested ring borrows.
     fn maybe_proactive_rearm_multishot(&mut self, returned_any: bool) {
         if !returned_any {
             return;
@@ -1365,12 +1384,15 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         let Some(reactor) = self.stream.reactor.upgrade() else {
             return;
         };
+        if reactor.socket_ring_busy() {
+            return;
+        }
+        let wanted = self.rx_buf.buffer_size();
         self.rx_multi = None;
         if exhausted {
             reactor.note_recv_buffers_exhausted();
         }
-        self.rx_multi =
-            reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+        self.rx_multi = reactor.recv_multi(self.stream.stream.as_raw_fd(), wanted);
     }
 
     /// Moves queued arrivals into `self.rx_buf` until it is full or the queue
@@ -1532,7 +1554,12 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
     /// Inspects `self.rx_multi`'s queued arrivals and either prepares a
     /// zero-copy [`FillBufReady::MultiSlice`] or coalesces multiple small
     /// arrivals into `self.rx_buf`.
+    ///
+    /// Reads `self.rx_buf.buffer_size()` before taking any `RefCell` borrow on
+    /// `self.rx_multi` or `ProvidedBuffers` so a custom `RxBuf` cannot trigger
+    /// nested borrows.
     fn try_prepare_fill_buf_multishot(&mut self) -> Option<FillBufReady> {
+        let buf_size = self.rx_buf.buffer_size();
         let direct = {
             let multi = self.rx_multi.as_ref()?;
             let mut source_type = multi.source_type_mut();
@@ -1552,12 +1579,11 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
                     buffers.publish();
                 }
             }
-            let front = state.ready.front()?;
+            let front = state.ready.front_mut()?;
             let buffers = state.buffers.borrow();
             let (ptr, contig) = front.contiguous_prefix(&buffers);
             let remaining = front.len - front.taken;
-            let zero_copy = contig >= self.rx_buf.buffer_size()
-                || (state.ready.len() == 1 && contig == remaining);
+            let zero_copy = contig >= buf_size || (state.ready.len() == 1 && contig == remaining);
             zero_copy.then_some(FillBufReady::MultiSlice(ptr, contig))
         };
         if direct.is_some() {
@@ -1868,6 +1894,37 @@ impl<S: AsRawFd + IntoRawFd> GlommioStream<S, NonBuffered> {
     }
 }
 
+/// Copies up to `min(src.len(), dst.len())` initialized bytes from `src` into
+/// `dst` and returns how many bytes were initialized.
+///
+/// Sound because `src` and `dst` are disjoint Rust references, `n <= src.len()`
+/// and `n <= dst.len()`, and `MaybeUninit<u8>` has the same layout as `u8`.
+/// Only `dst[..n]` is written; `dst[n..]` is left untouched.
+fn copy_slice_to_uninit(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
+    let n = src.len().min(dst.len());
+    if n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
+        }
+    }
+    n
+}
+
+/// Copies up to `dst.len()` already-buffered bytes from `rx_buf` into `dst`,
+/// advancing `rx_buf` via `consume` without modifying `RxBuf`.
+///
+/// Never writes uninitialized bytes into `dst`; only `dst[..n]` is written.
+fn drain_rx_buf_into_uninit<B: RxBuf>(rx_buf: &mut B, dst: &mut [MaybeUninit<u8>]) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    let n = copy_slice_to_uninit(rx_buf.as_bytes(), dst);
+    if n > 0 {
+        rx_buf.consume(n);
+    }
+    n
+}
+
 /// Loops `poll_write` over `bufs`, advancing the slice cursors in place via
 /// [`IoSlice::advance_slices`] until every byte is written or an error occurs.
 ///
@@ -1987,28 +2044,23 @@ mod tests {
         });
     }
 
-    /// Exercises the exact `MaybeUninit<u8>` copy, slice provenance, `Vec`
-    /// spare-capacity advancement, initialized-slice delegation, and optional
-    /// `bytes::BufMut` patterns across zero-length, partial, full, and
-    /// uninitialized-tail buffers (runnable under Miri).
+    /// Exercises the production `drain_rx_buf_into_uninit` /
+    /// `copy_slice_to_uninit` copy path, slice provenance, `Vec` spare-capacity
+    /// advancement, initialized-slice delegation, and optional `bytes::BufMut`
+    /// patterns across zero-length, partial, full, and uninitialized-tail
+    /// buffers (runnable under Miri).
     #[test]
     fn maybe_uninit_rx_buf_copy_and_slice_provenance() {
-        use super::{Preallocated, RxBuf};
+        use super::{copy_slice_to_uninit, drain_rx_buf_into_uninit, Preallocated, RxBuf};
         use std::mem::MaybeUninit;
 
-        fn drain_into_uninit(rx: &mut Preallocated, dst: &mut [MaybeUninit<u8>]) -> usize {
-            if dst.is_empty() {
-                return 0;
-            }
-            let avail = rx.as_bytes();
-            let n = avail.len().min(dst.len());
-            if n > 0 {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(avail.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
-                }
-                rx.consume(n);
-            }
-            n
+        let mut direct_dst = [MaybeUninit::new(0x77u8); 8];
+        let copied = copy_slice_to_uninit(b"abc", &mut direct_dst);
+        assert_eq!(copied, 3);
+        let init = unsafe { std::slice::from_raw_parts(direct_dst.as_ptr().cast::<u8>(), copied) };
+        assert_eq!(init, b"abc");
+        for tail in &direct_dst[copied..] {
+            assert_eq!(unsafe { tail.assume_init() }, 0x77);
         }
 
         let mut rx = Preallocated::new(32);
@@ -2017,17 +2069,17 @@ mod tests {
         rx.handle_result(src.len());
 
         let mut empty: [MaybeUninit<u8>; 0] = [];
-        assert_eq!(drain_into_uninit(&mut rx, &mut empty), 0);
+        assert_eq!(drain_rx_buf_into_uninit(&mut rx, &mut empty), 0);
         assert_eq!(rx.as_bytes(), src);
 
         let mut partial = [MaybeUninit::<u8>::uninit(); 7];
-        let n = drain_into_uninit(&mut rx, &mut partial);
+        let n = drain_rx_buf_into_uninit(&mut rx, &mut partial);
         assert_eq!(n, 7);
         let init = unsafe { std::slice::from_raw_parts_mut(partial.as_mut_ptr().cast::<u8>(), n) };
         assert_eq!(init, b"glommio");
 
         let mut oversized = [MaybeUninit::<u8>::uninit(); 32];
-        let n = drain_into_uninit(&mut rx, &mut oversized[..8]);
+        let n = drain_rx_buf_into_uninit(&mut rx, &mut oversized[..8]);
         assert_eq!(n, 8);
         let init =
             unsafe { std::slice::from_raw_parts_mut(oversized.as_mut_ptr().cast::<u8>(), n) };
@@ -2040,7 +2092,7 @@ mod tests {
                 delegated.len(),
             )
         };
-        let n = drain_into_uninit(&mut rx, uninit_delegated);
+        let n = drain_rx_buf_into_uninit(&mut rx, uninit_delegated);
         assert_eq!(n, 4);
         assert_eq!(&delegated[..4], b"miri");
         assert_eq!(&delegated[4..], &[0xAA; 4]);
@@ -2052,7 +2104,7 @@ mod tests {
         let mut v = Vec::with_capacity(16);
         let spare = v.spare_capacity_mut();
         let spare_len = spare.len();
-        let n = drain_into_uninit(&mut rx, spare);
+        let n = drain_rx_buf_into_uninit(&mut rx, spare);
         assert!(n <= spare_len);
         let new_len = v.len() + n;
         unsafe {
@@ -2076,7 +2128,7 @@ mod tests {
                     chunk_len,
                 )
             };
-            let n = drain_into_uninit(&mut rx, slice);
+            let n = drain_rx_buf_into_uninit(&mut rx, slice);
             assert!(n <= chunk_len);
             unsafe {
                 bm.advance_mut(n);

@@ -900,7 +900,13 @@ struct Processed {
 /// for every other one. The cancellation goes through the ring's own queue
 /// and completes the request the ordinary way; the owner re-arms when it
 /// has drained what is queued.
-fn queue_multishot_arrival(inner: &mut InnerSource, value: &cqueue::Entry) {
+///
+/// When `reader_active` is `true` — either the owner itself is reaping inline
+/// to drain immediately or a waiting reader is being woken by this completion
+/// — throttling is skipped for this arrival so an actively draining bulk
+/// stream does not cancel its own multishot receive on every bundle. Any
+/// subsequent arrival without an active reader still throttles immediately.
+fn queue_multishot_arrival(inner: &mut InnerSource, value: &cqueue::Entry, reader_active: bool) {
     let over_ceiling = {
         let SourceType::RecvMulti(state) = &mut inner.source_type else {
             return;
@@ -915,9 +921,12 @@ fn queue_multishot_arrival(inner: &mut InnerSource, value: &cqueue::Entry) {
                 bids,
                 len,
                 taken: 0,
+                returned_bids: 0,
             });
+            state.queued_bytes += len;
         }
-        let over = state.armed && !state.throttled && state.queued() > state.ceiling;
+        let over =
+            !reader_active && state.armed && !state.throttled && state.queued() > state.ceiling;
         if over {
             state.throttled = true;
         }
@@ -940,6 +949,7 @@ fn process_one_event<F, R>(
     try_process: F,
     post_process: R,
     source_map: Rc<RefCell<SourceMap>>,
+    throttle_exempt: Option<SourceId>,
 ) -> Option<Processed>
 where
     F: FnOnce(Ref<'_, InnerSource>) -> Option<()>,
@@ -956,7 +966,8 @@ where
 
         if cqueue::more(value.flags()) {
             let waiters = source_map.borrow_mut().peek_source_mut(id, |mut inner| {
-                queue_multishot_arrival(&mut inner, &value);
+                let reader_active = throttle_exempt == Some(id) || !inner.wakers.waiters.is_empty();
+                queue_multishot_arrival(&mut inner, &value, reader_active);
                 inner.wakers.take_waiters()
             });
             return Some(Processed {
@@ -983,10 +994,10 @@ where
         if try_process(src.borrow()).is_none() {
             let timed = {
                 let mut inner = src.borrow_mut();
-                queue_multishot_arrival(&mut inner, &value);
                 if let SourceType::RecvMulti(state) = &mut inner.source_type {
                     state.armed = false;
                 }
+                queue_multishot_arrival(&mut inner, &value, true);
                 inner.timeout.is_some()
             };
             let result = if timed {
@@ -1293,6 +1304,7 @@ impl UringCommon for PollRing {
                 res
             },
             source_map,
+            None,
         )
         .map(|processed| {
             if processed.retired {
@@ -1467,7 +1479,7 @@ impl ProvidedBuffers {
     /// Records that the kernel filled `len` bytes starting at buffer
     /// `first`, over as many consecutive ring entries as that takes, and
     /// returns them in order. They are the receiver's to give back.
-    fn lent(&mut self, first: u16, len: usize) -> smallvec::SmallVec<[u16; 4]> {
+    fn lent(&mut self, first: u16, len: usize) -> smallvec::SmallVec<[u16; 8]> {
         let needed = if len == 0 { 1 } else { len.div_ceil(self.size) };
         let at = self
             .order
@@ -1478,7 +1490,7 @@ impl ProvidedBuffers {
             at + needed <= self.order.len(),
             "a completion spans more buffers than the ring holds after its first"
         );
-        let bids: smallvec::SmallVec<[u16; 4]> = self.order.drain(at..at + needed).collect();
+        let bids: smallvec::SmallVec<[u16; 8]> = self.order.drain(at..at + needed).collect();
         for &bid in &bids {
             assert!(
                 !self.is_lent(bid),
@@ -1497,6 +1509,30 @@ impl ProvidedBuffers {
     pub(crate) fn bytes(&self, bid: u16, len: usize) -> &[u8] {
         debug_assert!(self.is_lent(bid) && len <= self.size);
         unsafe { std::slice::from_raw_parts(self.memory.add(bid as usize * self.size), len) }
+    }
+
+    /// Raw pointer to `len` contiguous bytes starting at `offset` within
+    /// `first_bid`, spanning the physically adjacent lent buffers `bids`
+    /// inside `self.memory`.
+    ///
+    /// Returns a raw pointer derived directly from `self.memory` rather than a
+    /// borrow of `self`, so an exclusive owner of the multishot source can
+    /// release its `RefCell` guard before exposing `&[u8]` to callers while
+    /// keeping every buffer in `bids` lent for the slice's lifetime.
+    pub(crate) fn contiguous_ptr(
+        &self,
+        first_bid: u16,
+        offset: usize,
+        len: usize,
+        bids: &[u16],
+    ) -> *const u8 {
+        debug_assert!(!bids.is_empty() && bids[0] == first_bid);
+        debug_assert!(offset < self.size);
+        debug_assert!(bids.iter().all(|&bid| self.is_lent(bid)));
+        debug_assert!(bids.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])));
+        let start_byte = first_bid as usize * self.size + offset;
+        debug_assert!(start_byte + len <= self.count as usize * self.size);
+        unsafe { self.memory.add(start_byte) }
     }
 
     /// Queues buffer `bid`, which must be lent, for the kernel to pick
@@ -1950,6 +1986,56 @@ impl SleepableRing {
                 .or_else(Reactor::intr_ok)
         }
     }
+    /// Reaps one completion event, exempting `exempt` (if any) from
+    /// multishot ceiling throttling because its owner is reaping inline to
+    /// drain immediately.
+    fn consume_one_event_with_exempt(&mut self, exempt: Option<SourceId>) -> Option<bool> {
+        let source_map = self.source_map.clone();
+        let cqe = self.ring.completion().next();
+        process_one_event(
+            cqe,
+            |source| match source.source_type {
+                SourceType::LinkRings => Some(()),
+                _ => None,
+            },
+            |mut src, res| {
+                record_stats(self, &mut src, &res);
+                if let SourceType::ForeignNotifier(_, installed) = &mut src.source_type {
+                    *installed = false;
+                }
+                res
+            },
+            source_map,
+            exempt,
+        )
+        .map(|processed| {
+            if processed.retired {
+                self.in_kernel -= 1;
+            }
+            processed.woke
+        })
+    }
+
+    /// Drains the completion queue while exempting `exempt` from multishot
+    /// ceiling throttling.
+    fn consume_completion_queue_with_exempt(
+        &mut self,
+        woke: &mut usize,
+        exempt: Option<SourceId>,
+    ) -> usize {
+        let mut completed = 0;
+        loop {
+            match self.consume_one_event_with_exempt(exempt) {
+                None => break,
+                Some(false) => completed += 1,
+                Some(true) => {
+                    completed += 1;
+                    *woke += 1;
+                }
+            }
+        }
+        completed
+    }
 }
 
 impl UringCommon for SleepableRing {
@@ -2027,29 +2113,7 @@ impl UringCommon for SleepableRing {
 
     /// As above: reap first, then borrow `self` in the post-process closure.
     fn consume_one_event(&mut self) -> Option<bool> {
-        let source_map = self.source_map.clone();
-        let cqe = self.ring.completion().next();
-        process_one_event(
-            cqe,
-            |source| match source.source_type {
-                SourceType::LinkRings => Some(()),
-                _ => None,
-            },
-            |mut src, res| {
-                record_stats(self, &mut src, &res);
-                if let SourceType::ForeignNotifier(_, installed) = &mut src.source_type {
-                    *installed = false;
-                }
-                res
-            },
-            source_map,
-        )
-        .map(|processed| {
-            if processed.retired {
-                self.in_kernel -= 1;
-            }
-            processed.woke
-        })
+        self.consume_one_event_with_exempt(None)
     }
 
     fn submit_one_event(&mut self, queue: &mut VecDeque<UringDescriptor>) -> Option<bool> {
@@ -2496,6 +2560,21 @@ impl Reactor {
     /// the socket visible on the first poll. The preempt timer lives on the
     /// latency ring and is never touched here, so a reap asks for no pass.
     pub(crate) fn reap_socket_completions(&self) -> io::Result<usize> {
+        self.reap_socket_completions_for(None)
+    }
+
+    /// Like [`reap_socket_completions`](Self::reap_socket_completions),
+    /// exempting `exempt` (the actively draining stream's own multishot
+    /// source) from ceiling throttling during this reap.
+    ///
+    /// On a cooperative (`DEFER_TASKRUN`) ring, submitting queued SQEs already
+    /// enters the kernel with `GETEVENTS` and runs deferred work, so
+    /// `inline_enter_spent` is marked set when `submitted > 0` to avoid a
+    /// redundant back-to-back `io_uring_enter` when no completions land yet.
+    pub(crate) fn reap_socket_completions_for(
+        &self,
+        exempt: Option<SourceId>,
+    ) -> io::Result<usize> {
         let mut woke = 0;
         let Some(ring) = self.socket_ring.as_ref() else {
             return Ok(0);
@@ -2505,12 +2584,16 @@ impl Reactor {
             .or_else(Reactor::busy_ok)
             .or_else(Reactor::again_ok)
             .or_else(Reactor::intr_ok)?;
-        ring.consume_submission_queue()
+        let submitted = ring
+            .consume_submission_queue()
             .or_else(Reactor::busy_ok)
             .or_else(Reactor::again_ok)
             .or_else(Reactor::intr_ok)?;
+        if submitted > 0 && ring.cooperative {
+            ring.inline_enter_spent = true;
+        }
         ring.run_deferred_work_once()?;
-        let consumed = ring.consume_completion_queue(&mut woke);
+        let consumed = ring.consume_completion_queue_with_exempt(&mut woke, exempt);
         if consumed > 0 {
             ring.inline_enter_spent = false;
         }

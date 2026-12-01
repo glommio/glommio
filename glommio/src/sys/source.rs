@@ -132,37 +132,138 @@ pub(crate) fn close_orphaned_fd(fd: usize) {
 
 /// One delivery of a multishot receive: `len` bytes spread over `bids` in
 /// order, each buffer full but the last, of which the owner has already
-/// taken `taken`. A plain multishot delivers one buffer per completion; a
-/// bundled one as many as the socket had data for. Not `Clone`: the bids
-/// are owed back to the ring exactly once.
+/// taken `taken` and returned `bids[..returned_bids]` back to the ring. A
+/// plain multishot delivers one buffer per completion; a bundled one as many
+/// as the socket had data for. Not `Clone`: the bids are owed back to the
+/// ring exactly once.
 #[derive(Debug)]
 pub(crate) struct Arrival {
-    pub(crate) bids: smallvec::SmallVec<[u16; 4]>,
+    pub(crate) bids: smallvec::SmallVec<[u16; 8]>,
     pub(crate) len: usize,
     pub(crate) taken: usize,
+    /// Index of the first buffer in `bids` not yet returned to the kernel ring.
+    ///
+    /// Always satisfies `returned_bids <= taken / buffers.size()` while
+    /// `taken < len`, so reading or peeking from `taken` never touches a
+    /// returned buffer.
+    pub(crate) returned_bids: usize,
 }
 
 impl Arrival {
     /// Copies up to `out.len()` bytes starting `from` bytes into the
-    /// arrival, across buffer boundaries, and returns how many.
-    pub(crate) fn copy_to(
+    /// arrival, across buffer boundaries, into an uninitialized destination
+    /// slice and returns how many bytes were initialized.
+    ///
+    /// Never writes uninitialized bytes into `out`; only `out[..done]` is
+    /// written, using initialized bytes from still-lent kernel buffers.
+    pub(crate) fn copy_to_uninit(
         &self,
         buffers: &crate::sys::ProvidedBuffers,
         from: usize,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> usize {
         let size = buffers.size();
         let mut done = 0;
         let mut at = from;
         while at < self.len && done < out.len() {
             let (which, offset) = (at / size, at % size);
+            debug_assert!(
+                which >= self.returned_bids,
+                "reading from a buffer already returned to the kernel"
+            );
             let in_buffer = (self.len - at).min(size - offset).min(out.len() - done);
             let bytes = &buffers.bytes(self.bids[which], offset + in_buffer)[offset..];
-            out[done..done + in_buffer].copy_from_slice(bytes);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out.as_mut_ptr().add(done).cast::<u8>(),
+                    in_buffer,
+                );
+            }
             done += in_buffer;
             at += in_buffer;
         }
         done
+    }
+
+    /// Copies up to `out.len()` bytes starting `from` bytes into the
+    /// arrival, across buffer boundaries, and returns how many.
+    ///
+    /// Sound to delegate to [`copy_to_uninit`](Self::copy_to_uninit) because
+    /// `copy_to_uninit` only writes initialized bytes into `out[..done]` and
+    /// never writes uninitialized bytes.
+    pub(crate) fn copy_to(
+        &self,
+        buffers: &crate::sys::ProvidedBuffers,
+        from: usize,
+        out: &mut [u8],
+    ) -> usize {
+        let out_uninit = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len())
+        };
+        self.copy_to_uninit(buffers, from, out_uninit)
+    }
+
+    /// Returns the raw pointer and byte length of the longest physically
+    /// contiguous unread prefix starting at `self.taken` inside `buffers`.
+    ///
+    /// Caller must ensure `self.taken < self.len`. All buffers before the last
+    /// buffer of an arrival are full (`buffers.size()` bytes), so adjacent
+    /// buffer ids (`bids[k] + 1 == bids[k + 1]`) form one contiguous byte run
+    /// inside `ProvidedBuffers::memory`.
+    pub(crate) fn contiguous_prefix(
+        &self,
+        buffers: &crate::sys::ProvidedBuffers,
+    ) -> (*const u8, usize) {
+        debug_assert!(self.taken < self.len);
+        let size = buffers.size();
+        let start = self.taken / size;
+        let offset = self.taken % size;
+        let last_which = (self.len - 1) / size;
+        debug_assert!(
+            start >= self.returned_bids,
+            "slicing a buffer already returned to the kernel"
+        );
+        debug_assert!(last_which < self.bids.len());
+
+        let mut end = start;
+        while end < last_which && self.bids[end].checked_add(1) == Some(self.bids[end + 1]) {
+            end += 1;
+        }
+        let end_offset_in_arrival = if end == last_which {
+            self.len
+        } else {
+            (end + 1) * size
+        };
+        let contig_len = end_offset_in_arrival - self.taken;
+        let ptr = buffers.contiguous_ptr(
+            self.bids[start],
+            offset,
+            contig_len,
+            &self.bids[start..=end],
+        );
+        (ptr, contig_len)
+    }
+
+    /// Returns every buffer in `self.bids` now completely behind `self.taken`
+    /// (or all remaining buffers once `self.taken >= self.len`) back to the
+    /// ring. Returns `true` if at least one buffer was given back.
+    pub(crate) fn return_consumed_bids(
+        &mut self,
+        buffers: &mut crate::sys::ProvidedBuffers,
+    ) -> bool {
+        let done_bufs = if self.taken >= self.len {
+            self.bids.len()
+        } else {
+            self.taken / buffers.size()
+        };
+        let mut returned = false;
+        while self.returned_bids < done_bufs {
+            buffers.give_back(self.bids[self.returned_bids]);
+            self.returned_bids += 1;
+            returned = true;
+        }
+        returned
     }
 }
 
@@ -175,6 +276,9 @@ impl Arrival {
 #[derive(Debug)]
 pub(crate) struct RecvMultiState {
     pub(crate) ready: std::collections::VecDeque<Arrival>,
+    /// Cached sum of `a.len - a.taken` across `ready`, maintained in O(1)
+    /// across arrivals and consumption so burst reaping stays linear.
+    pub(crate) queued_bytes: usize,
     /// Whether the kernel still holds the request. Cleared by the completion
     /// that carries no `MORE` flag, which is also the one that retires the
     /// source and stores its result.
@@ -209,6 +313,7 @@ impl RecvMultiState {
     ) -> Self {
         RecvMultiState {
             ready: Default::default(),
+            queued_bytes: 0,
             armed: true,
             bundled,
             ceiling,
@@ -219,7 +324,32 @@ impl RecvMultiState {
 
     /// Bytes queued and not yet taken by the owner.
     pub(crate) fn queued(&self) -> usize {
-        self.ready.iter().map(|a| a.len - a.taken).sum()
+        debug_assert_eq!(
+            self.queued_bytes,
+            self.ready.iter().map(|a| a.len - a.taken).sum::<usize>()
+        );
+        self.queued_bytes
+    }
+
+    /// Pops any empty front arrivals (`taken >= len`, including zero-byte
+    /// completions that still hold a buffer) from `ready` and returns their
+    /// unreturned buffers to `buffers`. Returns `true` if any buffer was given
+    /// back.
+    pub(crate) fn pop_empty_front(
+        ready: &mut std::collections::VecDeque<Arrival>,
+        buffers: &mut crate::sys::ProvidedBuffers,
+    ) -> bool {
+        let mut returned = false;
+        while ready
+            .front()
+            .is_some_and(|arrival| arrival.taken >= arrival.len)
+        {
+            let mut arrival = ready.pop_front().unwrap();
+            if arrival.return_consumed_bids(buffers) {
+                returned = true;
+            }
+        }
+        returned
     }
 }
 
@@ -229,12 +359,17 @@ impl Drop for RecvMultiState {
             return;
         }
         let mut buffers = self.buffers.borrow_mut();
+        let mut returned_any = false;
         for arrival in self.ready.drain(..) {
-            for bid in arrival.bids {
+            for &bid in &arrival.bids[arrival.returned_bids..] {
                 buffers.give_back(bid);
+                returned_any = true;
             }
         }
-        buffers.publish();
+        self.queued_bytes = 0;
+        if returned_any {
+            buffers.publish();
+        }
     }
 }
 
@@ -491,6 +626,13 @@ impl Source {
 
     pub(super) fn raw(&self) -> RawFd {
         self.inner.borrow().raw
+    }
+
+    /// The `SourceMap` slot of this source while it is still queued or in
+    /// flight in a ring. Releases the inner borrow before returning so the
+    /// caller can safely invoke reactor methods that borrow the same source.
+    pub(crate) fn enqueued_id(&self) -> Option<SourceId> {
+        self.inner.borrow().enqueued.as_ref().map(|e| e.id)
     }
 
     pub(crate) fn task_queue(&self) -> Option<TaskQueueHandle> {

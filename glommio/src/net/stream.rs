@@ -12,6 +12,7 @@ use nix::sys::socket::MsgFlags;
 use std::{
     cell::Cell,
     io::{self, IoSlice},
+    mem::MaybeUninit,
     net::Shutdown,
     os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
     rc::{Rc, Weak},
@@ -468,18 +469,36 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         super::yolo_recv(self.stream.as_raw_fd(), buf)
     }
 
-    /// Speculates with a plain `recv`, and registers for readiness only when
-    /// that comes back empty.
+    /// One non-blocking `recv` into an uninitialized slice; `None` when the
+    /// socket has nothing.
+    pub(crate) fn poll_read_speculative_uninit(
+        &mut self,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Option<io::Result<usize>> {
+        super::yolo_recv_uninit(self.stream.as_raw_fd(), buf)
+    }
+
+    /// Speculates with a plain `recv` into an uninitialized buffer, and
+    /// registers for readiness only when that comes back empty.
+    ///
+    /// Never passes `buf`'s pointer to an asynchronous `io_uring` submission
+    /// (`poll_read_ready` registers `POLL_ADD` only), so cancelling or
+    /// dropping the caller's future or reusing a different buffer on a later
+    /// poll is trivially sound.
+    ///
+    /// Never writes uninitialized bytes into `buf`: on `Poll::Ready(Ok(n))`,
+    /// `n <= buf.len()`, `buf[..n]` is initialized, and `buf[n..]` is left
+    /// untouched.
     ///
     /// Nothing is registered after a read that succeeded. Doing so used to be
     /// a bet that the next read would have to wait, so arming now would save
     /// arming then. It does not pay: the saving is one `recv` returning
     /// `EAGAIN`, and the price is an SQE, a kernel enter and a completion on
     /// every short read. The syscall is the cheaper of the two.
-    pub(crate) fn poll_read(
+    pub(crate) fn poll_read_uninit(
         &mut self,
         cx: &Context<'_>,
-        buf: &mut [u8],
+        buf: &mut [MaybeUninit<u8>],
     ) -> Poll<io::Result<usize>> {
         let no_pending_poll = self
             .source_rx
@@ -488,7 +507,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
             .unwrap_or(true);
 
         if no_pending_poll {
-            if let Some(result) = super::yolo_recv(self.stream.as_raw_fd(), buf) {
+            if let Some(result) = super::yolo_recv_uninit(self.stream.as_raw_fd(), buf) {
                 self.source_rx.take();
                 self.read_timeout.cancel_timer();
                 let result = poll_err!(result);
@@ -508,6 +527,21 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         source.add_waiter_single(cx.waker());
         self.read_timeout.maybe_set_timer(reactor, cx.waker());
         Poll::Pending
+    }
+
+    /// Initialized-buffer counterpart of [`poll_read_uninit`](Self::poll_read_uninit).
+    ///
+    /// Sound to cast `&mut [u8]` to `&mut [MaybeUninit<u8>]` because
+    /// `poll_read_uninit` never writes uninitialized bytes into `buf`.
+    pub(crate) fn poll_read(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
+        };
+        self.poll_read_uninit(cx, uninit)
     }
 
     /// Writes several buffers in one syscall.
@@ -747,7 +781,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 }
                 std::future::poll_fn(|cx| {
                     let settled = match &*multi.source_type() {
-                        SourceType::RecvMulti(state) => !state.ready.is_empty() || !state.armed,
+                        SourceType::RecvMulti(state) => state.queued() > 0 || !state.armed,
                         _ => unreachable!("rx_multi holds a multishot receive"),
                     };
                     if settled {
@@ -804,30 +838,141 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
     }
 
-    pub(crate) fn poll_read(
+    /// Copies up to `buf.len()` already-buffered bytes from `self.rx_buf` into
+    /// `buf`, advancing `self.rx_buf` via `consume` without modifying `RxBuf`.
+    ///
+    /// Never writes uninitialized bytes into `buf`; only `buf[..n]` is written.
+    fn read_from_rx_buf_uninit(&mut self, buf: &mut [MaybeUninit<u8>]) -> usize {
+        let avail = self.rx_buf.as_bytes();
+        let n = avail.len().min(buf.len());
+        if n > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(avail.as_ptr(), buf.as_mut_ptr().cast::<u8>(), n);
+            }
+            self.rx_buf.consume(n);
+        }
+        n
+    }
+
+    /// Reads bytes into an uninitialized slice without requiring caller
+    /// zero-initialization.
+    ///
+    /// Short-circuits `buf.is_empty()` to `Poll::Ready(Ok(0))` without touching
+    /// socket state, `rx_done`, or `rx_multi`. Never writes uninitialized bytes
+    /// into `buf`: on `Poll::Ready(Ok(n))`, `n <= buf.len()` and `buf[..n]` is
+    /// initialized while `buf[n..]` is left untouched.
+    ///
+    /// Preserves strict byte ordering (`rx_buf` -> `rx_multi`/`rx_source` ->
+    /// socket) and never passes `buf`'s pointer to an asynchronous `io_uring`
+    /// submission.
+    pub(crate) fn poll_read_uninit(
         &mut self,
         cx: &Context<'_>,
-        buf: &mut [u8],
+        buf: &mut [MaybeUninit<u8>],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         if self.rx_buf.is_empty() {
             if buf.len() >= self.rx_buf.buffer_size()
                 && self.rx_source.is_none()
                 && self.rx_multi.is_none()
                 && !self.rx_multi_parked
             {
-                return self.stream.poll_read(cx, buf);
+                return self.stream.poll_read_uninit(cx, buf);
             }
             if !self.rx_done.get() {
+                if self.rx_multi.is_some() {
+                    return self.poll_read_multishot_uninit(cx, buf);
+                }
+                if self.rx_multi_parked
+                    && self.rx_source.is_none()
+                    && buf.len() >= self.rx_buf.buffer_size()
+                {
+                    return self.poll_read_parked_uninit(cx, buf);
+                }
                 poll_err!(ready!(self.poll_replenish_buffer(cx)));
             }
         }
-        Poll::Ready(Ok(self.rx_buf.read(buf)))
+        Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)))
+    }
+
+    /// Initialized-buffer counterpart of [`poll_read_uninit`](Self::poll_read_uninit).
+    ///
+    /// Sound to cast `&mut [u8]` to `&mut [MaybeUninit<u8>]` because
+    /// `poll_read_uninit` never writes uninitialized bytes into `buf`.
+    pub(crate) fn poll_read(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
+        };
+        self.poll_read_uninit(cx, uninit)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity, advancing its length
+    /// without zero-initializing the spare region first.
+    ///
+    /// Returns `Poll::Ready(Ok(0))` immediately when `buf` has no spare
+    /// capacity so callers control buffer growth via `Vec::reserve`.
+    pub(crate) fn poll_read_vec(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        let spare = buf.spare_capacity_mut();
+        let spare_len = spare.len();
+        if spare_len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let n = ready!(self.poll_read_uninit(cx, spare))?;
+        assert!(n <= spare_len);
+        let new_len = buf.len() + n;
+        unsafe {
+            buf.set_len(new_len);
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    /// Reads bytes directly into `buf`'s next writable uninitialized chunk and
+    /// advances its write cursor.
+    ///
+    /// Re-queries `buf.chunk_mut()` on every poll, returns `Poll::Ready(Ok(0))`
+    /// when no writable capacity remains, and advances only after `poll_read_uninit`
+    /// initializes `n <= chunk_len` bytes.
+    #[cfg(feature = "bytes")]
+    pub(crate) fn poll_read_buf<T: bytes::BufMut>(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        if !buf.has_remaining_mut() {
+            return Poll::Ready(Ok(0));
+        }
+        let dst = buf.chunk_mut();
+        let chunk_len = dst.len();
+        if chunk_len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), chunk_len)
+        };
+        let n = ready!(self.poll_read_uninit(cx, slice))?;
+        assert!(n <= chunk_len);
+        unsafe {
+            buf.advance_mut(n);
+        }
+        Poll::Ready(Ok(n))
     }
 
     fn poll_replenish_buffer(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
-        let result = if self.rx_multi.is_some() {
-            poll_err!(ready!(self.poll_fill_multishot(cx)))
-        } else if self.rx_multi_parked {
+        debug_assert!(
+            self.rx_multi.is_none(),
+            "multishot streams replenish through poll_read_multishot_uninit or poll_fill_buf_multishot"
+        );
+        let result = if self.rx_multi_parked {
             poll_err!(ready!(self.poll_fill_parked(cx)))
         } else {
             let result = poll_err!(ready!(self.poll_fill(cx)));
@@ -881,16 +1026,9 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
     }
 
-    /// Fills the receive buffer from the multishot receive: every queued
-    /// arrival that fits, else whatever the kernel has already posted and the
-    /// reactor has not yet looked at, else waits. A request the kernel has
-    /// dropped is re-armed, after taking what the socket holds, unless it
-    /// ended in end of file or an error.
-    ///
-    /// Unlike [`poll_fill`](Self::poll_fill), this advances the receive
-    /// buffer itself, arrival by arrival: a pipeline's replies sit in the
-    /// queue as a dozen completions, and handing them out one per poll costs
-    /// a poll round each.
+    /// Drains queued multishot arrivals directly into `buf` without copying
+    /// through `self.rx_buf`, reaping the socket ring inline or waiting when
+    /// nothing is queued yet.
     ///
     /// A request that ran out of buffers is counted for the IO stats. A
     /// plain multishot says so with `ENOBUFS`; a bundled one ends, without
@@ -901,28 +1039,35 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// nothing either after running out, the request is not re-armed into
     /// the empty pool but parked, and plain reads fill until data comes. A
     /// request the reactor cancelled for queueing more than this stream can
-    /// take is re-armed here, which happens only once the queue is drained:
-    /// that is
-    /// the backpressure a connection nobody reads is given. The reactor
-    /// reports a multishot receive's errno as the kernel gave it, so the
-    /// throttle's cancellation arrives as `ECANCELED`, matched only on a
-    /// request the reactor did throttle. A real `ETIMEDOUT`, from a TCP user
-    /// or keepalive timeout, is the reader's even when it ends a request the
-    /// throttle was about to cancel.
+    /// take is re-armed once the queue is drained. The reactor reports a
+    /// multishot receive's errno as the kernel gave it, so the throttle's
+    /// cancellation arrives as `ECANCELED`, matched only on a request the
+    /// reactor did throttle. A real `ETIMEDOUT`, from a TCP user or keepalive
+    /// timeout, is the reader's even when it ends a request the throttle was
+    /// about to cancel.
     ///
-    /// Every way this returns ready cancels the read timeout, which a wait
-    /// before it may have armed.
-    fn poll_fill_multishot(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
-        let polled = self.poll_fill_multishot_inner(cx);
+    /// Every `Poll::Ready` exit cancels the read timeout, which a wait before
+    /// it may have armed.
+    fn poll_read_multishot_uninit(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        let polled = self.poll_read_multishot_uninit_inner(cx, buf);
         if polled.is_ready() {
             self.stream.read_timeout.cancel_timer();
         }
         polled
     }
 
-    fn poll_fill_multishot_inner(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
-        let taken = self.take_arrivals();
+    fn poll_read_multishot_uninit_inner(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        let (taken, returned_any) = self.drain_arrivals_uninit(buf);
         if taken > 0 {
+            self.maybe_proactive_rearm_multishot(returned_any);
             return Poll::Ready(Ok(taken));
         }
         let reactor = self.stream.reactor.upgrade().unwrap();
@@ -932,9 +1077,11 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             let Some(result) = multi.result() else {
                 if !reaped {
                     reaped = true;
-                    if poll_err!(reactor.reap_socket_completions()) > 0 {
-                        let taken = self.take_arrivals();
+                    let exempt = multi.enqueued_id();
+                    if poll_err!(reactor.reap_socket_completions_for(exempt)) > 0 {
+                        let (taken, returned_any) = self.drain_arrivals_uninit(buf);
                         if taken > 0 {
+                            self.maybe_proactive_rearm_multishot(returned_any);
                             return Poll::Ready(Ok(taken));
                         }
                         continue;
@@ -948,12 +1095,21 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 return Poll::Pending;
             };
             let (was_bundled, was_throttled) = match &*multi.source_type() {
-                SourceType::RecvMulti(state) => (state.bundled, state.throttled),
+                SourceType::RecvMulti(state) => {
+                    debug_assert!(
+                        state.ready.is_empty(),
+                        "dropping rx_multi with unread arrivals queued"
+                    );
+                    (state.bundled, state.throttled)
+                }
                 _ => unreachable!("rx_multi holds a multishot receive"),
             };
             self.rx_multi = None;
             let exhausted = match result {
-                Ok(0) => return Poll::Ready(Ok(0)),
+                Ok(0) => {
+                    self.rx_done.set(true);
+                    return Poll::Ready(Ok(0));
+                }
                 Ok(_) if was_bundled => true,
                 Ok(_) => false,
                 Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => true,
@@ -967,9 +1123,19 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                             continue;
                         }
                     }
+                    if buf.len() >= self.rx_buf.buffer_size() && self.rx_source.is_none() {
+                        let n = poll_err!(ready!(self.stream.poll_read_uninit(cx, buf)));
+                        if n == 0 {
+                            self.rx_done.set(true);
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
                     let result = poll_err!(ready!(self.poll_fill(cx)));
+                    if result == 0 {
+                        self.rx_done.set(true);
+                    }
                     self.rx_buf.handle_result(result);
-                    return Poll::Ready(Ok(result));
+                    return Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)));
                 }
                 Err(err) => return Poll::Ready(Err(err)),
             };
@@ -977,27 +1143,66 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 reactor.note_recv_buffers_exhausted();
             }
             let fd = self.stream.stream.as_raw_fd();
-            if let Some(result) = self.stream.poll_read_speculative(self.rx_buf.unfilled()) {
+            if let Some(result) = self.stream.poll_read_speculative_uninit(buf) {
                 let result = poll_err!(result);
                 if result > 0 {
                     self.rx_multi = reactor.recv_multi(fd, self.rx_buf.buffer_size());
+                } else {
+                    self.rx_done.set(true);
                 }
-                self.rx_buf.handle_result(result);
                 return Poll::Ready(Ok(result));
             }
             if exhausted {
                 self.rx_multi_parked = true;
-                return self.poll_fill_parked(cx);
+                if self.rx_source.is_none() && buf.len() >= self.rx_buf.buffer_size() {
+                    return self.poll_read_parked_uninit(cx, buf);
+                }
+                let result = poll_err!(ready!(self.poll_fill_parked(cx)));
+                if result == 0 {
+                    self.rx_done.set(true);
+                }
+                return Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)));
             }
             match reactor.recv_multi(fd, self.rx_buf.buffer_size()) {
                 Some(source) => self.rx_multi = Some(source),
                 None => {
+                    if buf.len() >= self.rx_buf.buffer_size() && self.rx_source.is_none() {
+                        let n = poll_err!(ready!(self.stream.poll_read_uninit(cx, buf)));
+                        if n == 0 {
+                            self.rx_done.set(true);
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
                     let result = poll_err!(ready!(self.poll_fill(cx)));
+                    if result == 0 {
+                        self.rx_done.set(true);
+                    }
                     self.rx_buf.handle_result(result);
-                    return Poll::Ready(Ok(result));
+                    return Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)));
                 }
             }
         }
+    }
+
+    /// Reads directly into `buf` while the multishot receive is parked for want
+    /// of buffers and no completion read (`rx_source`) is in flight, unparking
+    /// and re-arming multishot as soon as data arrives (or marking EOF on 0).
+    fn poll_read_parked_uninit(
+        &mut self,
+        cx: &Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        let result = poll_err!(ready!(self.stream.poll_read_uninit(cx, buf)));
+        self.rx_multi_parked = false;
+        if result > 0 {
+            if let Some(reactor) = self.stream.reactor.upgrade() {
+                self.rx_multi =
+                    reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+            }
+        } else {
+            self.rx_done.set(true);
+        }
+        Poll::Ready(Ok(result))
     }
 
     /// Fills by plain reads while the multishot receive is parked for want of
@@ -1064,41 +1269,141 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         self.rx_multi_parked = true;
     }
 
-    /// Moves queued arrivals into the receive buffer until it is full or the
-    /// queue is empty, and returns how many bytes that was.
-    fn take_arrivals(&mut self) -> usize {
-        let mut total = 0;
-        while let Some(n) = self.take_arrival() {
-            self.rx_buf.handle_result(n);
-            total += n;
-            if self.rx_buf.unfilled().is_empty() {
-                break;
-            }
-        }
-        total
-    }
-
-    /// Copies the oldest queued arrival into the receive buffer, as much as
-    /// fits, and gives the kernel its buffer back once it is drained.
-    fn take_arrival(&mut self) -> Option<usize> {
-        let multi = self.rx_multi.as_ref()?;
+    /// Drains queued arrivals from `multi` directly into `out`, returning
+    /// `(bytes_copied, returned_any_bids)`.
+    ///
+    /// Borrows `multi.source_type_mut()` and `state.buffers.borrow_mut()` once
+    /// across the whole drain, recycles each completed buffer incrementally via
+    /// [`Arrival::return_consumed_bids`], pops zero-byte arrivals cleanly, and
+    /// issues at most one `Release` [`ProvidedBuffers::publish`] store. Runs no
+    /// external trait or waker callbacks while borrows are held.
+    fn drain_multi_into_uninit(multi: &Source, out: &mut [MaybeUninit<u8>]) -> (usize, bool) {
         let mut source_type = multi.source_type_mut();
         let SourceType::RecvMulti(state) = &mut *source_type else {
             unreachable!("rx_multi holds a multishot receive");
         };
-        let arrival = state.ready.front_mut()?;
-        let room = self.rx_buf.unfilled();
-        let n = arrival.copy_to(&state.buffers.borrow(), arrival.taken, room);
-        arrival.taken += n;
-        if arrival.taken == arrival.len {
-            let arrival = state.ready.pop_front().unwrap();
-            let mut buffers = state.buffers.borrow_mut();
-            for bid in arrival.bids {
-                buffers.give_back(bid);
+        if state.ready.is_empty() {
+            return (0, false);
+        }
+        let mut buffers = state.buffers.borrow_mut();
+        let mut total = 0;
+        let mut returned_any = false;
+        while total < out.len() {
+            let Some(arrival) = state.ready.front_mut() else {
+                break;
+            };
+            if arrival.taken >= arrival.len {
+                let mut arrival = state.ready.pop_front().unwrap();
+                if arrival.return_consumed_bids(&mut buffers) {
+                    returned_any = true;
+                }
+                continue;
             }
+            let n = arrival.copy_to_uninit(&buffers, arrival.taken, &mut out[total..]);
+            arrival.taken += n;
+            state.queued_bytes -= n;
+            total += n;
+            if arrival.return_consumed_bids(&mut buffers) {
+                returned_any = true;
+            }
+            if arrival.taken == arrival.len {
+                state.ready.pop_front();
+            }
+        }
+        if sys::RecvMultiState::pop_empty_front(&mut state.ready, &mut buffers) {
+            returned_any = true;
+        }
+        if returned_any {
             buffers.publish();
         }
-        Some(n)
+        (total, returned_any)
+    }
+
+    /// Drains queued multishot arrivals directly into `out`.
+    fn drain_arrivals_uninit(&mut self, out: &mut [MaybeUninit<u8>]) -> (usize, bool) {
+        let Some(multi) = self.rx_multi.as_ref() else {
+            return (0, false);
+        };
+        Self::drain_multi_into_uninit(multi, out)
+    }
+
+    /// Proactively re-arms a disarmed multishot receive once draining has
+    /// emptied `state.ready` and returned at least one buffer to the ring,
+    /// provided the request ended in a re-armable state (`Ok(>0)`, `ENOBUFS`,
+    /// or throttled `ECANCELED`).
+    ///
+    /// Leaves EOF (`Ok(0)`), `EINVAL`, and real socket errors intact for the
+    /// next poll, and skips re-arming gracefully if the reactor is already
+    /// gone.
+    fn maybe_proactive_rearm_multishot(&mut self, returned_any: bool) {
+        if !returned_any {
+            return;
+        }
+        let Some(multi) = self.rx_multi.as_ref() else {
+            return;
+        };
+        let (empty_and_disarmed, was_bundled, was_throttled) = match &*multi.source_type() {
+            SourceType::RecvMulti(state) => (
+                state.ready.is_empty() && !state.armed,
+                state.bundled,
+                state.throttled,
+            ),
+            _ => unreachable!("rx_multi holds a multishot receive"),
+        };
+        if !empty_and_disarmed {
+            return;
+        }
+        let Some(result) = multi.result() else {
+            return;
+        };
+        let exhausted = match result {
+            Ok(n) if n > 0 => was_bundled,
+            Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => true,
+            Err(err) if was_throttled && err.raw_os_error() == Some(libc::ECANCELED) => false,
+            _ => return,
+        };
+        let Some(reactor) = self.stream.reactor.upgrade() else {
+            return;
+        };
+        self.rx_multi = None;
+        if exhausted {
+            reactor.note_recv_buffers_exhausted();
+        }
+        self.rx_multi =
+            reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+    }
+
+    /// Moves queued arrivals into `self.rx_buf` until it is full or the queue
+    /// is empty, returning `(bytes_copied, returned_any_bids)`.
+    ///
+    /// Releases all `RefCell` borrows on `rx_multi` and `ProvidedBuffers`
+    /// before invoking `RxBuf::unfilled` or `RxBuf::handle_result`.
+    fn take_arrivals(&mut self) -> (usize, bool) {
+        let Some(multi) = self.rx_multi.as_ref() else {
+            return (0, false);
+        };
+        let mut total = 0;
+        let mut returned_any = false;
+        loop {
+            let room = self.rx_buf.unfilled();
+            if room.is_empty() {
+                break;
+            }
+            let room_uninit = unsafe {
+                std::slice::from_raw_parts_mut(
+                    room.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                    room.len(),
+                )
+            };
+            let (copied, returned) = Self::drain_multi_into_uninit(multi, room_uninit);
+            returned_any |= returned;
+            if copied == 0 {
+                break;
+            }
+            self.rx_buf.handle_result(copied);
+            total += copied;
+        }
+        (total, returned_any)
     }
 
     pub(crate) fn poll_write(&mut self, cx: &Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
@@ -1160,18 +1465,270 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     }
 }
 
+/// Where [`GlommioStream::poll_fill_buf`] serves its slice from once a
+/// multishot receive has produced bytes or ended.
+enum FillBufReady {
+    /// Serve `self.rx_buf.as_bytes()` (either coalesced arrivals, speculative/
+    /// fallback fill, or empty slice at EOF).
+    RxBuf,
+    /// Serve a zero-copy slice directly from `ProvidedBuffers::memory`.
+    ///
+    /// The pointer and length were validated by [`Arrival::contiguous_prefix`]
+    /// against still-lent adjacent buffers owned by `self.rx_multi`.
+    MultiSlice(*const u8, usize),
+}
+
 impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
     /// Stays ready at end of stream, where a completion read would otherwise
     /// return `Pending` again.
+    ///
+    /// When a multishot receive is armed and `self.rx_buf` is empty, large
+    /// contiguous arrivals are served directly from `ProvidedBuffers::memory`
+    /// without copying through `self.rx_buf`, while multiple small
+    /// non-contiguous arrivals are coalesced into `self.rx_buf`.
     pub(crate) fn poll_fill_buf(&mut self, cx: &Context<'_>) -> Poll<io::Result<&[u8]>> {
-        if self.rx_buf.is_empty() && !self.rx_done.get() {
-            poll_err!(ready!(self.poll_replenish_buffer(cx)));
+        if !self.rx_buf.is_empty() || self.rx_done.get() {
+            return Poll::Ready(Ok(self.rx_buf.as_bytes()));
         }
+        if self.rx_multi.is_some() {
+            return self.poll_fill_buf_multishot(cx);
+        }
+        poll_err!(ready!(self.poll_replenish_buffer(cx)));
         Poll::Ready(Ok(self.rx_buf.as_bytes()))
     }
 
+    /// Cancels `read_timeout` on every `Poll::Ready` exit and constructs the
+    /// returned `&[u8]` slice.
+    ///
+    /// For [`FillBufReady::MultiSlice`], `ptr..ptr + len` lies within the
+    /// single `alloc_zeroed` `ProvidedBuffers::memory` allocation kept alive
+    /// by `self.rx_multi`'s `Rc<RefCell<ProvidedBuffers>>` for at least the
+    /// lifetime of `&mut self`, every buffer in the range is `lent` so the
+    /// kernel cannot write to it, all `RefCell` borrows were released before
+    /// returning, and `&mut self` prevents `consume`, `poll_read*`, or `Drop`
+    /// from giving those buffers back while the slice is live.
+    fn poll_fill_buf_multishot(&mut self, cx: &Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let polled = self.poll_fill_buf_multishot_inner(cx);
+        if polled.is_ready() {
+            self.stream.read_timeout.cancel_timer();
+        }
+        match polled {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(FillBufReady::RxBuf)) => Poll::Ready(Ok(self.rx_buf.as_bytes())),
+            Poll::Ready(Ok(FillBufReady::MultiSlice(ptr, len))) => {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                Poll::Ready(Ok(slice))
+            }
+        }
+    }
+
+    /// Inspects `self.rx_multi`'s queued arrivals and either prepares a
+    /// zero-copy [`FillBufReady::MultiSlice`] or coalesces multiple small
+    /// arrivals into `self.rx_buf`.
+    fn try_prepare_fill_buf_multishot(&mut self) -> Option<FillBufReady> {
+        let direct = {
+            let multi = self.rx_multi.as_ref()?;
+            let mut source_type = multi.source_type_mut();
+            let SourceType::RecvMulti(state) = &mut *source_type else {
+                unreachable!("rx_multi holds a multishot receive");
+            };
+            if state.ready.is_empty() {
+                return None;
+            }
+            if state
+                .ready
+                .front()
+                .is_some_and(|arrival| arrival.taken >= arrival.len)
+            {
+                let mut buffers = state.buffers.borrow_mut();
+                if sys::RecvMultiState::pop_empty_front(&mut state.ready, &mut buffers) {
+                    buffers.publish();
+                }
+            }
+            let front = state.ready.front()?;
+            let buffers = state.buffers.borrow();
+            let (ptr, contig) = front.contiguous_prefix(&buffers);
+            let remaining = front.len - front.taken;
+            let zero_copy = contig >= self.rx_buf.buffer_size()
+                || (state.ready.len() == 1 && contig == remaining);
+            zero_copy.then_some(FillBufReady::MultiSlice(ptr, contig))
+        };
+        if direct.is_some() {
+            return direct;
+        }
+        let (taken, returned_any) = self.take_arrivals();
+        if taken > 0 {
+            self.maybe_proactive_rearm_multishot(returned_any);
+            return Some(FillBufReady::RxBuf);
+        }
+        None
+    }
+
+    fn poll_fill_buf_multishot_inner(
+        &mut self,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<FillBufReady>> {
+        if let Some(action) = self.try_prepare_fill_buf_multishot() {
+            return Poll::Ready(Ok(action));
+        }
+        let reactor = self.stream.reactor.upgrade().unwrap();
+        let mut reaped = false;
+        loop {
+            let multi = self.rx_multi.as_ref().unwrap();
+            let Some(result) = multi.result() else {
+                if !reaped {
+                    reaped = true;
+                    let exempt = multi.enqueued_id();
+                    if poll_err!(reactor.reap_socket_completions_for(exempt)) > 0 {
+                        if let Some(action) = self.try_prepare_fill_buf_multishot() {
+                            return Poll::Ready(Ok(action));
+                        }
+                        continue;
+                    }
+                }
+                poll_err!(self.stream.read_timeout.check(&reactor));
+                multi.add_waiter_single(cx.waker());
+                self.stream
+                    .read_timeout
+                    .maybe_set_timer(&reactor, cx.waker());
+                return Poll::Pending;
+            };
+            let (was_bundled, was_throttled) = match &*multi.source_type() {
+                SourceType::RecvMulti(state) => {
+                    debug_assert!(
+                        state.ready.is_empty(),
+                        "dropping rx_multi with unread arrivals queued"
+                    );
+                    (state.bundled, state.throttled)
+                }
+                _ => unreachable!("rx_multi holds a multishot receive"),
+            };
+            self.rx_multi = None;
+            let exhausted = match result {
+                Ok(0) => {
+                    self.rx_done.set(true);
+                    return Poll::Ready(Ok(FillBufReady::RxBuf));
+                }
+                Ok(_) if was_bundled => true,
+                Ok(_) => false,
+                Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => true,
+                Err(err) if was_throttled && err.raw_os_error() == Some(libc::ECANCELED) => false,
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    reactor.refuse_recv_multi(was_bundled);
+                    if was_bundled {
+                        self.rx_multi = reactor
+                            .recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+                        if self.rx_multi.is_some() {
+                            continue;
+                        }
+                    }
+                    let result = poll_err!(ready!(self.poll_fill(cx)));
+                    if result == 0 {
+                        self.rx_done.set(true);
+                    }
+                    self.rx_buf.handle_result(result);
+                    return Poll::Ready(Ok(FillBufReady::RxBuf));
+                }
+                Err(err) => return Poll::Ready(Err(err)),
+            };
+            if exhausted {
+                reactor.note_recv_buffers_exhausted();
+            }
+            let fd = self.stream.stream.as_raw_fd();
+            if let Some(result) = self.stream.poll_read_speculative(self.rx_buf.unfilled()) {
+                let result = poll_err!(result);
+                if result > 0 {
+                    self.rx_multi = reactor.recv_multi(fd, self.rx_buf.buffer_size());
+                } else {
+                    self.rx_done.set(true);
+                }
+                self.rx_buf.handle_result(result);
+                return Poll::Ready(Ok(FillBufReady::RxBuf));
+            }
+            if exhausted {
+                self.rx_multi_parked = true;
+                let result = poll_err!(ready!(self.poll_fill_parked(cx)));
+                if result == 0 {
+                    self.rx_done.set(true);
+                }
+                return Poll::Ready(Ok(FillBufReady::RxBuf));
+            }
+            match reactor.recv_multi(fd, self.rx_buf.buffer_size()) {
+                Some(source) => self.rx_multi = Some(source),
+                None => {
+                    let result = poll_err!(ready!(self.poll_fill(cx)));
+                    if result == 0 {
+                        self.rx_done.set(true);
+                    }
+                    self.rx_buf.handle_result(result);
+                    return Poll::Ready(Ok(FillBufReady::RxBuf));
+                }
+            }
+        }
+    }
+
+    /// Consumes up to `amt` buffered bytes.
+    ///
+    /// When `self.rx_buf` holds unread bytes, consumes solely from `self.rx_buf`
+    /// without spilling an oversized `amt` into `self.rx_multi`'s queue.
+    /// Otherwise advances `self.rx_multi`'s queued arrivals, incrementally
+    /// returning completed buffers to the kernel ring with a single `publish`
+    /// and proactively re-arming if the request ended in a re-armable state.
     pub(crate) fn consume(&mut self, amt: usize) {
-        self.rx_buf.consume(amt);
+        if amt == 0 {
+            return;
+        }
+        if !self.rx_buf.is_empty() {
+            self.rx_buf.consume(amt);
+            return;
+        }
+        let Some(multi) = self.rx_multi.as_ref() else {
+            return;
+        };
+        let returned_any = {
+            let mut source_type = multi.source_type_mut();
+            let SourceType::RecvMulti(state) = &mut *source_type else {
+                unreachable!("rx_multi holds a multishot receive");
+            };
+            if state.ready.is_empty() {
+                return;
+            }
+            let mut buffers = state.buffers.borrow_mut();
+            let mut left = amt;
+            let mut returned_any = false;
+            while left > 0 {
+                let Some(arrival) = state.ready.front_mut() else {
+                    break;
+                };
+                let avail = arrival.len - arrival.taken;
+                if avail == 0 {
+                    let mut arrival = state.ready.pop_front().unwrap();
+                    if arrival.return_consumed_bids(&mut buffers) {
+                        returned_any = true;
+                    }
+                    continue;
+                }
+                let step = avail.min(left);
+                arrival.taken += step;
+                state.queued_bytes -= step;
+                left -= step;
+                if arrival.return_consumed_bids(&mut buffers) {
+                    returned_any = true;
+                }
+                if arrival.taken == arrival.len {
+                    state.ready.pop_front();
+                }
+            }
+            if sys::RecvMultiState::pop_empty_front(&mut state.ready, &mut buffers) {
+                returned_any = true;
+            }
+            if returned_any {
+                buffers.publish();
+            }
+            returned_any
+        };
+        self.maybe_proactive_rearm_multishot(returned_any);
     }
 }
 

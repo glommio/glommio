@@ -25,6 +25,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     cell::RefCell,
     io::{self, IoSlice},
+    mem::MaybeUninit,
     net::{self, Shutdown, SocketAddr, ToSocketAddrs},
     os::{
         fd::{AsFd, BorrowedFd},
@@ -945,6 +946,84 @@ impl<B: RxBuf> TcpStream<B> {
         self.stream.peek(buf).await.map_err(Into::into)
     }
 
+    /// Polls for reading bytes directly into an uninitialized slice without
+    /// requiring the caller to zero-fill `buf` first.
+    ///
+    /// When this returns `Poll::Ready(Ok(n))`, `n <= buf.len()` and the first
+    /// `n` bytes (`buf[..n]`) are guaranteed to have been initialized by this
+    /// call. An empty `buf` returns `Poll::Ready(Ok(0))` immediately.
+    ///
+    /// Dropping or cancelling the polling future between polls, or passing a
+    /// different buffer on a subsequent poll, is always sound: `buf` is never
+    /// handed to an asynchronous `io_uring` submission.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_uninit(cx, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice and returns the
+    /// initialized prefix `&mut [u8]`.
+    ///
+    /// An empty returned slice indicates end of stream (unless `buf` itself
+    /// was empty).
+    pub async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
+        assert!(n <= buf.len());
+        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+    }
+
+    /// Polls for reading bytes directly into `buf`'s spare capacity without
+    /// zero-initializing it, advancing `buf.len()` on completion.
+    ///
+    /// Returns `Poll::Ready(Ok(0))` immediately if `buf` has no spare
+    /// capacity; reserve capacity up front with [`Vec::reserve`].
+    pub fn poll_read_vec(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_vec(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity without
+    /// zero-initializing it, advancing `buf.len()` on completion.
+    ///
+    /// Returns `Ok(0)` immediately if `buf` has no spare capacity (or at end
+    /// of stream); reserve capacity up front with [`Vec::reserve`].
+    pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_vec(cx, buf)).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s next uninitialized
+    /// writable chunk, advancing `buf` on completion.
+    ///
+    /// Returns `Poll::Ready(Ok(0))` immediately when `buf` has no remaining
+    /// writable capacity.
+    #[cfg(feature = "bytes")]
+    pub fn poll_read_buf<T: bytes::BufMut>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_buf(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s next uninitialized writable chunk,
+    /// advancing `buf` on completion.
+    ///
+    /// Returns `Ok(0)` immediately when `buf` has no remaining writable
+    /// capacity (or at end of stream).
+    #[cfg(feature = "bytes")]
+    pub async fn read_buf<T: bytes::BufMut>(&mut self, buf: &mut T) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_buf(cx, buf)).await
+    }
+
     /// Returns the socket address of the remote peer of this TCP connection.
     ///
     /// # Examples
@@ -1100,6 +1179,61 @@ impl<B: RxBuf> TcpReadHalf<B> {
     /// [`TcpStream::peek`] does.
     pub async fn peek(&self, buf: &mut [u8]) -> Result<usize> {
         self.stream.peek(buf).await.map_err(Into::into)
+    }
+
+    /// Polls for reading bytes directly into an uninitialized slice, as
+    /// [`TcpStream::poll_read_uninit`] does.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_uninit(cx, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice, as
+    /// [`TcpStream::read_uninit`] does.
+    pub async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
+        assert!(n <= buf.len());
+        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+    }
+
+    /// Polls for reading bytes directly into `buf`'s spare capacity, as
+    /// [`TcpStream::poll_read_vec`] does.
+    pub fn poll_read_vec(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_vec(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity, as
+    /// [`TcpStream::read_vec`] does.
+    pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_vec(cx, buf)).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s next writable chunk, as
+    /// [`TcpStream::poll_read_buf`] does.
+    #[cfg(feature = "bytes")]
+    pub fn poll_read_buf<T: bytes::BufMut>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_buf(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s next writable chunk, as
+    /// [`TcpStream::read_buf`] does.
+    #[cfg(feature = "bytes")]
+    pub async fn read_buf<T: bytes::BufMut>(&mut self, buf: &mut T) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_buf(cx, buf)).await
     }
 
     /// Returns the socket address of the remote peer.
@@ -3593,6 +3727,116 @@ mod tests {
                 let err: io::Error = res.unwrap_err().into();
                 assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             }
+        });
+    }
+
+    /// `read_uninit`, `poll_read_uninit`, and `read_vec` initialize only the
+    /// returned prefix, short-circuit zero-length slices, tolerate mid-flight
+    /// cancellation with buffer replacement, honor `read_timeout`, and work
+    /// across `NonBuffered`, `Preallocated`, and `TcpReadHalf`.
+    #[test]
+    fn read_uninit_and_read_vec_across_modes_and_cancellation() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+
+            let mut empty: [MaybeUninit<u8>; 0] = [];
+            assert_eq!(server.read_uninit(&mut empty).await.unwrap().len(), 0);
+
+            {
+                let mut doomed = [MaybeUninit::<u8>::uninit(); 16];
+                assert!(
+                    futures_lite::future::poll_once(server.read_uninit(&mut doomed))
+                        .await
+                        .is_none()
+                );
+            }
+
+            client.write_all(b"hello").await.unwrap();
+            let mut poison = [MaybeUninit::new(0xCCu8); 16];
+            let got = server.read_uninit(&mut poison).await.unwrap();
+            assert_eq!(got, b"hello");
+            for tail in &poison[5..] {
+                assert_eq!(unsafe { tail.assume_init() }, 0xCC);
+            }
+
+            let mut v = Vec::new();
+            assert_eq!(server.read_vec(&mut v).await.unwrap(), 0);
+            v.reserve(32);
+            client.write_all(b"world!").await.unwrap();
+            let n = server.read_vec(&mut v).await.unwrap();
+            assert_eq!(n, 6);
+            assert_eq!(&v, b"world!");
+
+            server
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let mut timed = [MaybeUninit::<u8>::uninit(); 8];
+            let err = server.read_uninit(&mut timed).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            server.set_read_timeout(None).unwrap();
+
+            let (mut rx, tx) = server.buffered_with(Preallocated::new(32)).split();
+            {
+                let mut cancelled = [MaybeUninit::<u8>::uninit(); 4];
+                assert!(
+                    futures_lite::future::poll_once(rx.read_uninit(&mut cancelled))
+                        .await
+                        .is_none()
+                );
+            }
+            assert_eq!(rx.read_uninit(&mut empty).await.unwrap().len(), 0);
+
+            client.write_all(b"buffered-half").await.unwrap();
+            let mut out = Vec::with_capacity(32);
+            while out.len() < 13 {
+                let n = rx.read_vec(&mut out).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(&out, b"buffered-half");
+
+            drop(client);
+            let mut server = TcpStream::reunite(rx, tx).unwrap();
+            assert!(server.read_uninit(&mut timed).await.unwrap().is_empty());
+            assert!(server.read_uninit(&mut timed).await.unwrap().is_empty());
+        });
+    }
+
+    /// `read_buf` and `poll_read_buf` read directly into `bytes::BytesMut`
+    /// without zero-filling, short-circuit when no remaining writable capacity
+    /// exists, and advance cleanly on `TcpStream` and `TcpReadHalf`.
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn read_buf_bytes_mut_tcp_and_read_half() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+
+            let mut limited = bytes::BufMut::limit(bytes::BytesMut::with_capacity(16), 0);
+            assert_eq!(server.read_buf(&mut limited).await.unwrap(), 0);
+
+            let mut buf = bytes::BytesMut::with_capacity(64);
+            client.write_all(b"kafka-frame").await.unwrap();
+            while buf.len() < 11 {
+                let n = server.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(&buf[..], b"kafka-frame");
+
+            let (mut rx, _tx) = server.split();
+            client.write_all(b"-tail").await.unwrap();
+            while buf.len() < 16 {
+                let n = rx.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(&buf[..], b"kafka-frame-tail");
+
+            drop(client);
+            assert_eq!(rx.read_buf(&mut buf).await.unwrap(), 0);
         });
     }
 }

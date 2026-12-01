@@ -19,7 +19,7 @@ use pin_project_lite::pin_project;
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{self, IoSlice},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     net::Shutdown,
     os::{
         fd::{AsFd, BorrowedFd},
@@ -536,6 +536,84 @@ impl<B: RxBuf> UnixStream<B> {
         self.stream.peek(buf).await.map_err(Into::into)
     }
 
+    /// Polls for reading bytes directly into an uninitialized slice without
+    /// requiring the caller to zero-fill `buf` first.
+    ///
+    /// When this returns `Poll::Ready(Ok(n))`, `n <= buf.len()` and the first
+    /// `n` bytes (`buf[..n]`) are guaranteed to have been initialized by this
+    /// call. An empty `buf` returns `Poll::Ready(Ok(0))` immediately.
+    ///
+    /// Dropping or cancelling the polling future between polls, or passing a
+    /// different buffer on a subsequent poll, is always sound: `buf` is never
+    /// handed to an asynchronous `io_uring` submission.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_uninit(cx, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice and returns the
+    /// initialized prefix `&mut [u8]`.
+    ///
+    /// An empty returned slice indicates end of stream (unless `buf` itself
+    /// was empty).
+    pub async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
+        assert!(n <= buf.len());
+        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+    }
+
+    /// Polls for reading bytes directly into `buf`'s spare capacity without
+    /// zero-initializing it, advancing `buf.len()` on completion.
+    ///
+    /// Returns `Poll::Ready(Ok(0))` immediately if `buf` has no spare
+    /// capacity; reserve capacity up front with [`Vec::reserve`].
+    pub fn poll_read_vec(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_vec(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity without
+    /// zero-initializing it, advancing `buf.len()` on completion.
+    ///
+    /// Returns `Ok(0)` immediately if `buf` has no spare capacity (or at end
+    /// of stream); reserve capacity up front with [`Vec::reserve`].
+    pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_vec(cx, buf)).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s next uninitialized
+    /// writable chunk, advancing `buf` on completion.
+    ///
+    /// Returns `Poll::Ready(Ok(0))` immediately when `buf` has no remaining
+    /// writable capacity.
+    #[cfg(feature = "bytes")]
+    pub fn poll_read_buf<T: bytes::BufMut>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_buf(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s next uninitialized writable chunk,
+    /// advancing `buf` on completion.
+    ///
+    /// Returns `Ok(0)` immediately when `buf` has no remaining writable
+    /// capacity (or at end of stream).
+    #[cfg(feature = "bytes")]
+    pub async fn read_buf<T: bytes::BufMut>(&mut self, buf: &mut T) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_buf(cx, buf)).await
+    }
+
     /// Returns the socket address of the remote peer of this Unix connection.
     ///
     /// # Examples
@@ -663,6 +741,61 @@ impl<B: RxBuf> UnixReadHalf<B> {
     /// [`UnixStream::peek`] does.
     pub async fn peek(&self, buf: &mut [u8]) -> Result<usize> {
         self.stream.peek(buf).await.map_err(Into::into)
+    }
+
+    /// Polls for reading bytes directly into an uninitialized slice, as
+    /// [`UnixStream::poll_read_uninit`] does.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_uninit(cx, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice, as
+    /// [`UnixStream::read_uninit`] does.
+    pub async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let n = poll_fn(|cx| self.poll_read_uninit(cx, buf)).await?;
+        assert!(n <= buf.len());
+        Ok(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n) })
+    }
+
+    /// Polls for reading bytes directly into `buf`'s spare capacity, as
+    /// [`UnixStream::poll_read_vec`] does.
+    pub fn poll_read_vec(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_vec(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity, as
+    /// [`UnixStream::read_vec`] does.
+    pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_vec(cx, buf)).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s next writable chunk, as
+    /// [`UnixStream::poll_read_buf`] does.
+    #[cfg(feature = "bytes")]
+    pub fn poll_read_buf<T: bytes::BufMut>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_buf(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s next writable chunk, as
+    /// [`UnixStream::read_buf`] does.
+    #[cfg(feature = "bytes")]
+    pub async fn read_buf<T: bytes::BufMut>(&mut self, buf: &mut T) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_buf(cx, buf)).await
     }
 
     /// Returns the socket address of the remote peer.
@@ -1733,6 +1866,42 @@ mod tests {
                 socket.local_addr().unwrap().as_abstract_name(),
                 Some(format!("{name}-dgram").as_bytes())
             );
+        });
+    }
+
+    /// `read_uninit`, `read_vec`, and (with `bytes`) `read_buf` work across
+    /// `UnixStream` and `UnixReadHalf`.
+    #[test]
+    fn read_uninit_and_read_vec_unix_stream_and_half() {
+        test_executor!(async move {
+            let (mut writer, mut reader) = UnixStream::pair().unwrap();
+            writer.write_all(b"unix-uninit").await.unwrap();
+
+            let mut scratch = [MaybeUninit::new(0x55u8); 32];
+            let got = reader.read_uninit(&mut scratch).await.unwrap();
+            assert_eq!(got, b"unix-uninit");
+            for tail in &scratch[11..] {
+                assert_eq!(unsafe { tail.assume_init() }, 0x55);
+            }
+
+            let (mut rx, _tx) = reader.split();
+            writer.write_all(b"-vec").await.unwrap();
+            let mut v = Vec::with_capacity(16);
+            let n = rx.read_vec(&mut v).await.unwrap();
+            assert_eq!(n, 4);
+            assert_eq!(&v, b"-vec");
+
+            #[cfg(feature = "bytes")]
+            {
+                let mut bm = bytes::BytesMut::with_capacity(16);
+                writer.write_all(b"-buf").await.unwrap();
+                let n = rx.read_buf(&mut bm).await.unwrap();
+                assert_eq!(n, 4);
+                assert_eq!(&bm[..], b"-buf");
+            }
+
+            drop(writer);
+            assert!(rx.read_uninit(&mut scratch).await.unwrap().is_empty());
         });
     }
 }

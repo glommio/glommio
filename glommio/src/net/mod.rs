@@ -9,6 +9,7 @@ use nix::sys::socket::{self, MsgFlags, SockFlag, SockaddrLike};
 use std::{
     cell::Cell,
     io::{self, IoSlice},
+    mem::MaybeUninit,
     os::{
         fd::AsRawFd,
         unix::io::{BorrowedFd, RawFd},
@@ -88,6 +89,41 @@ fn yolo_peek(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<usize>> {
 
 fn yolo_recv(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<usize>> {
     unless_would_block(socket::recv(fd, buf, MsgFlags::MSG_DONTWAIT))
+}
+
+/// One non-blocking `recv` into an uninitialized slice; `None` when the socket
+/// has nothing ready (`EAGAIN`/`EWOULDBLOCK`).
+///
+/// Calls `libc::recv` directly without `MSG_TRUNC`, so a non-negative return
+/// `n` always satisfies `n <= buf.len()` and guarantees `buf[..n]` is
+/// initialized while leaving `buf[n..]` untouched (never writing uninitialized
+/// bytes into `buf`).
+fn yolo_recv_uninit(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> Option<io::Result<usize>> {
+    let ret = unsafe {
+        libc::recv(
+            fd,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            MsgFlags::MSG_DONTWAIT.bits(),
+        )
+    };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) => None,
+            #[allow(unreachable_patterns)]
+            Some(libc::EWOULDBLOCK) => None,
+            _ => Some(Err(err)),
+        }
+    } else {
+        let n = ret as usize;
+        assert!(
+            n <= buf.len(),
+            "libc::recv returned {n} bytes for a {}-byte buffer",
+            buf.len()
+        );
+        Some(Ok(n))
+    }
 }
 
 fn yolo_recvmsg<T: SockaddrLike>(

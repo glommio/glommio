@@ -21,7 +21,7 @@ use glommio::{
         TcpStream, UdpSocket, UnixListener, UnixStream,
     },
     timer::Timer,
-    GlommioError, LocalExecutor, LocalExecutorBuilder, Placement,
+    GlommioError, Latency, LocalExecutor, LocalExecutorBuilder, Placement, Shares,
 };
 use hickory_proto::{
     op::{Message, OpCode, ResponseCode},
@@ -41,7 +41,10 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
     path::PathBuf,
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -1212,9 +1215,9 @@ rusty_fork_test! {
     }
 
     /// Runs in an isolated process verifying that live native async DNS
-    /// lookups (UDP + TCP fallback) and 40+ mid-flight cancelled DNS lookups
-    /// against a blackholed local mock DNS server leak zero file descriptors
-    /// and spawn zero extra OS threads.
+    /// lookups (UDP + TCP fallback) and 60+ mid-flight cancelled DNS lookups
+    /// across eager UDP, dispatched UDP, and dispatched mid-TCP-fallback states
+    /// leak zero file descriptors and spawn zero extra OS threads.
     #[test]
     fn dns_mid_flight_cancellation_leaks_zero_fds_and_spawns_zero_os_threads() {
         let (std_udp, std_tcp, mock_addr) = bind_mock_dns_udp_and_tcp();
@@ -1233,9 +1236,13 @@ rusty_fork_test! {
                 let udp = UdpSocket::from(Socket::from(std_udp));
                 let tcp = glommio_tcp_listener(std_tcp);
                 let hold_queries = Rc::new(Cell::new(false));
+                let hold_tcp = Rc::new(Cell::new(false));
+                let held_tcp_queries = Rc::new(Cell::new(0usize));
+                let active_tcp_handlers = Rc::new(Cell::new(0usize));
 
                 let udp_task = glommio::spawn_local({
                     let hold_queries = Rc::clone(&hold_queries);
+                    let hold_tcp = Rc::clone(&hold_tcp);
                     async move {
                         let mut buf = [0u8; 2048];
                         loop {
@@ -1252,7 +1259,11 @@ rusty_fork_test! {
                             let mut resp = Message::response(req.metadata.id, OpCode::Query);
                             resp.add_query(q.clone());
                             let qname = q.name.to_ascii().to_ascii_lowercase();
-                            if qname == "tcp-warm.test." && q.query_type == RecordType::A {
+                            if hold_tcp.get() && qname.starts_with("cancel-tcp-") {
+                                if q.query_type == RecordType::A {
+                                    resp.metadata.truncation = true;
+                                }
+                            } else if qname == "tcp-warm.test." && q.query_type == RecordType::A {
                                 resp.metadata.truncation = true;
                             } else if q.query_type == RecordType::A {
                                 resp.add_answer(Record::from_rdata(
@@ -1266,36 +1277,62 @@ rusty_fork_test! {
                     }
                 });
 
-                let tcp_task = glommio::spawn_local(async move {
-                    loop {
-                        let Ok(mut stream) = tcp.accept().await else {
-                            break;
-                        };
-                        let mut len_buf = [0u8; 2];
-                        if stream.read_exact(&mut len_buf).await.is_err() {
-                            continue;
+                let tcp_task = glommio::spawn_local({
+                    let hold_tcp = Rc::clone(&hold_tcp);
+                    let held_tcp_queries = Rc::clone(&held_tcp_queries);
+                    let active_tcp_handlers = Rc::clone(&active_tcp_handlers);
+                    async move {
+                        loop {
+                            let Ok(mut stream) = tcp.accept().await else {
+                                break;
+                            };
+                            if hold_tcp.get() {
+                                active_tcp_handlers.set(active_tcp_handlers.get() + 1);
+                                let held_tcp_queries = Rc::clone(&held_tcp_queries);
+                                let active_tcp_handlers = Rc::clone(&active_tcp_handlers);
+                                glommio::spawn_local(async move {
+                                    let mut len_buf = [0u8; 2];
+                                    if stream.read_exact(&mut len_buf).await.is_ok() {
+                                        let len = u16::from_be_bytes(len_buf) as usize;
+                                        let mut req_buf = vec![0u8; len];
+                                        if stream.read_exact(&mut req_buf).await.is_ok() {
+                                            held_tcp_queries.set(held_tcp_queries.get() + 1);
+                                            let mut eof = [0u8; 1];
+                                            let _ = stream.read(&mut eof).await;
+                                        }
+                                    }
+                                    drop(stream);
+                                    active_tcp_handlers.set(active_tcp_handlers.get() - 1);
+                                })
+                                .detach();
+                                continue;
+                            }
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).await.is_err() {
+                                continue;
+                            }
+                            let len = u16::from_be_bytes(len_buf) as usize;
+                            let mut req_buf = vec![0u8; len];
+                            if stream.read_exact(&mut req_buf).await.is_err() {
+                                continue;
+                            }
+                            let Ok(req) = Message::from_vec(&req_buf) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                            let wire = resp.to_vec().unwrap();
+                            let mut framed = Vec::with_capacity(2 + wire.len());
+                            framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                            framed.extend_from_slice(&wire);
+                            let _ = stream.write_all(&framed).await;
                         }
-                        let len = u16::from_be_bytes(len_buf) as usize;
-                        let mut req_buf = vec![0u8; len];
-                        if stream.read_exact(&mut req_buf).await.is_err() {
-                            continue;
-                        }
-                        let Ok(req) = Message::from_vec(&req_buf) else {
-                            continue;
-                        };
-                        let q = req.queries[0].clone();
-                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
-                        resp.add_query(q.clone());
-                        resp.add_answer(Record::from_rdata(
-                            q.name.clone(),
-                            60,
-                            RData::A(A(Ipv4Addr::LOCALHOST)),
-                        ));
-                        let wire = resp.to_vec().unwrap();
-                        let mut framed = Vec::with_capacity(2 + wire.len());
-                        framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-                        framed.extend_from_slice(&wire);
-                        let _ = stream.write_all(&framed).await;
                     }
                 });
 
@@ -1330,14 +1367,45 @@ rusty_fork_test! {
                     drop(batch);
                 }
 
+                hold_queries.set(false);
+                hold_tcp.set(true);
+
+                let mut tcp_cancel_tasks = Vec::with_capacity(16);
+                for i in 0..16 {
+                    tcp_cancel_tasks.push(glommio::spawn_local(async move {
+                        let _ = lookup_host(format!("cancel-tcp-{i}.test:80")).await;
+                    }));
+                }
+
+                let tcp_wait_deadline = Instant::now() + Duration::from_secs(2);
+                while held_tcp_queries.get() < 16 {
+                    assert!(
+                        Instant::now() < tcp_wait_deadline,
+                        "expected 16 mid-TCP-fallback queries to reach server, got {}",
+                        held_tcp_queries.get()
+                    );
+                    Timer::new(Duration::from_millis(2)).await;
+                }
+                Timer::new(Duration::from_millis(5)).await;
+                for task in tcp_cancel_tasks {
+                    task.cancel().await;
+                }
+
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while count_open_fds() != baseline_fds && Instant::now() < deadline {
+                while (active_tcp_handlers.get() != 0 || count_open_fds() != baseline_fds)
+                    && Instant::now() < deadline
+                {
                     Timer::new(Duration::from_millis(5)).await;
                 }
                 assert_eq!(
+                    active_tcp_handlers.get(),
+                    0,
+                    "mock TCP handlers did not observe client EOF after mid-TCP cancellation"
+                );
+                assert_eq!(
                     count_open_fds(),
                     baseline_fds,
-                    "mid-flight DNS cancellations leaked FDs (baseline {baseline_fds})"
+                    "mid-flight UDP/TCP DNS cancellations leaked FDs (baseline {baseline_fds})"
                 );
                 assert_eq!(
                     count_os_threads(),
@@ -1723,5 +1791,128 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
         servfail_task.cancel().await;
         good_udp_task.cancel().await;
         good_tcp_task.cancel().await;
+    });
+}
+
+/// Verifies that a continuous flood of spoofed/mismatched-TXID UDP packets
+/// cannot bypass `DnsConfig::with_timeout` or starve sibling latency-sensitive
+/// timers on a `Placement::Fixed` executor core.
+#[test]
+fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
+    let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_udp.local_addr().unwrap();
+    let flood_udp = mock_udp.try_clone().unwrap();
+
+    let cfg = DnsConfig::custom([mock_addr])
+        .with_timeout(Duration::from_millis(120))
+        .with_attempts(1)
+        .with_use_hosts_file(false)
+        .with_cache_capacity(0);
+
+    let ex = LocalExecutorBuilder::new(pinned_placement())
+        .dns_config(cfg)
+        .make()
+        .unwrap();
+
+    ex.run(async move {
+        let udp = UdpSocket::from(Socket::from(mock_udp));
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let spoof_sent = Arc::new(AtomicUsize::new(0));
+        let sibling_ticks = Rc::new(Cell::new(0usize));
+        let ticker_stop = Rc::new(Cell::new(false));
+
+        let ticker_tq = glommio::executor().create_task_queue(
+            Shares::default(),
+            Latency::Matters(Duration::from_millis(5)),
+            "dns-flood-ticker",
+        );
+        let ticker_task = glommio::spawn_local_into(
+            {
+                let sibling_ticks = Rc::clone(&sibling_ticks);
+                let ticker_stop = Rc::clone(&ticker_stop);
+                async move {
+                    while !ticker_stop.get() {
+                        Timer::new(Duration::from_millis(5)).await;
+                        sibling_ticks.set(sibling_ticks.get() + 1);
+                    }
+                }
+            },
+            ticker_tq,
+        )
+        .unwrap();
+
+        let flood_thread: Rc<std::cell::RefCell<Option<std::thread::JoinHandle<()>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+
+        let receiver_task = glommio::spawn_local({
+            let stop_flood = Arc::clone(&stop_flood);
+            let spoof_sent = Arc::clone(&spoof_sent);
+            let flood_thread = Rc::clone(&flood_thread);
+            async move {
+                let mut buf = [0u8; 2048];
+                let mut targets: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(2);
+                while targets.len() < 2 {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut spoof =
+                        Message::response(req.metadata.id.wrapping_add(1), OpCode::Query);
+                    spoof.add_query(q.clone());
+                    spoof.add_answer(Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(198, 51, 100, 13))),
+                    ));
+                    targets.push((peer, spoof.to_vec().unwrap()));
+                }
+
+                let handle = std::thread::spawn(move || {
+                    while !stop_flood.load(Ordering::Relaxed) {
+                        for (peer, wire) in &targets {
+                            let _ = flood_udp.send_to(wire, peer);
+                            spoof_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+                *flood_thread.borrow_mut() = Some(handle);
+            }
+        });
+
+        let start = Instant::now();
+        let lookup_res = lookup_host("flood.test:80").await;
+        let elapsed = start.elapsed();
+
+        stop_flood.store(true, Ordering::Relaxed);
+        ticker_stop.set(true);
+        receiver_task.cancel().await;
+        if let Some(handle) = flood_thread.borrow_mut().take() {
+            let _ = handle.join();
+        }
+        ticker_task.cancel().await;
+
+        let err = assert_io_err(lookup_res.map(|_| ()), ErrorKind::TimedOut);
+        assert_eq!(err.raw_os_error(), Some(libc::ETIMEDOUT));
+        assert!(
+            elapsed >= Duration::from_millis(95),
+            "spoofed UDP flood timed out unexpectedly early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "spoofed UDP flood bypassed deadline: {elapsed:?}"
+        );
+        assert!(
+            spoof_sent.load(Ordering::Relaxed) >= 50,
+            "expected sustained spoofed UDP packet flood, sent {}",
+            spoof_sent.load(Ordering::Relaxed)
+        );
+        assert!(
+            sibling_ticks.get() >= 3,
+            "spoofed UDP flood starved sibling timer ticks on pinned core (got {})",
+            sibling_ticks.get()
+        );
     });
 }

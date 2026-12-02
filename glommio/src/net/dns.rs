@@ -72,6 +72,14 @@ const MAX_NEGATIVE_TTL: Duration = Duration::from_secs(300);
 /// Maximum number of CNAME redirection hops followed for a single query.
 const MAX_CNAME_HOPS: usize = 8;
 
+/// Minimum interval between `stat(2)` checks on `/etc/resolv.conf` and
+/// `/etc/hosts` for live reload detection.
+const SYSTEM_RELOAD_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Number of rejected UDP packets received before unconditionally yielding
+/// cooperatively to sibling tasks on the same executor shard.
+const UDP_REJECT_YIELD_INTERVAL: usize = 16;
+
 /// Default Unix path to the resolver configuration file.
 const SYSTEM_RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
@@ -243,9 +251,38 @@ fn read_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostIp {
+    ip: IpAddr,
+    scope_id: u32,
+}
+
+impl HostIp {
+    fn new(ip: IpAddr, scope_id: u32) -> Self {
+        Self { ip, scope_id }
+    }
+
+    fn with_port(self, port: u16) -> SocketAddr {
+        match self.ip {
+            IpAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
+            IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, self.scope_id)),
+        }
+    }
+}
+
+fn parse_hosts_ip(token: &str) -> Option<HostIp> {
+    if let Ok(ip) = token.parse::<IpAddr>() {
+        return Some(HostIp::new(ip, 0));
+    }
+    let (addr_part, zone) = token.split_once('%')?;
+    let v6 = addr_part.parse::<Ipv6Addr>().ok()?;
+    let scope_id = resolve_ipv6_scope_id(zone).ok()?;
+    Some(HostIp::new(IpAddr::V6(v6), scope_id))
+}
+
 #[derive(Debug, Clone, Default)]
 struct HostsTable {
-    entries: HashMap<Name, Vec<IpAddr>>,
+    entries: HashMap<Name, Vec<HostIp>>,
 }
 
 impl HostsTable {
@@ -256,8 +293,8 @@ impl HostsTable {
             table.entries.insert(
                 name.to_lowercase(),
                 vec![
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    HostIp::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    HostIp::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
                 ],
             );
         }
@@ -284,20 +321,18 @@ impl HostsTable {
             let Some(ip_tok) = tokens.next() else {
                 continue;
             };
-            let Ok(ip) = ip_tok.parse::<IpAddr>() else {
+            let Some(host_ip) = parse_hosts_ip(ip_tok) else {
                 continue;
             };
             for host_tok in tokens {
-                let Ok(mut name) =
-                    Name::from_utf8(host_tok).or_else(|_| Name::from_str_relaxed(host_tok))
-                else {
+                let Ok(mut name) = Name::from_str_relaxed(host_tok) else {
                     continue;
                 };
                 name.set_fqdn(true);
                 let key = name.to_lowercase();
                 let list = table.entries.entry(key).or_default();
-                if !list.contains(&ip) {
-                    list.push(ip);
+                if !list.contains(&host_ip) {
+                    list.push(host_ip);
                 }
             }
         }
@@ -311,7 +346,7 @@ impl HostsTable {
         }
     }
 
-    fn lookup(&self, fqdn: &Name) -> Option<&[IpAddr]> {
+    fn lookup(&self, fqdn: &Name) -> Option<&[HostIp]> {
         let mut normalized = fqdn.clone();
         normalized.set_fqdn(true);
         self.entries
@@ -352,8 +387,7 @@ fn parse_search_domains<'a>(domains: impl IntoIterator<Item = &'a str>) -> Vec<N
         if trimmed.is_empty() || trimmed == "--" || trimmed == "." {
             continue;
         }
-        if let Ok(mut name) = Name::from_utf8(trimmed).or_else(|_| Name::from_str_relaxed(trimmed))
-        {
+        if let Ok(mut name) = Name::from_str_relaxed(trimmed) {
             name.set_fqdn(true);
             out.push(name);
         }
@@ -555,6 +589,9 @@ struct LoadedSystemState {
 pub(crate) struct ShardDnsResolver {
     config: DnsConfig,
     loaded: Option<LoadedSystemState>,
+    effective: Option<Rc<EffectiveConfig>>,
+    last_system_check: Option<Instant>,
+    reload_cooldown: Duration,
     cache: DnsCache,
     config_epoch: u64,
     rng_state: u64,
@@ -568,6 +605,9 @@ impl ShardDnsResolver {
         Self {
             config,
             loaded: None,
+            effective: None,
+            last_system_check: None,
+            reload_cooldown: SYSTEM_RELOAD_COOLDOWN,
             cache: DnsCache::new(capacity),
             config_epoch: 0,
             rng_state: 0,
@@ -577,15 +617,19 @@ impl ShardDnsResolver {
     }
 
     #[cfg(all(test, not(miri)))]
-    fn with_paths(
+    fn with_paths_and_cooldown(
         config: DnsConfig,
         resolv_path: std::path::PathBuf,
         hosts_path: std::path::PathBuf,
+        reload_cooldown: Duration,
     ) -> Self {
         let capacity = config.cache_capacity;
         Self {
             config,
             loaded: None,
+            effective: None,
+            last_system_check: None,
+            reload_cooldown,
             cache: DnsCache::new(capacity),
             config_epoch: 0,
             rng_state: 0,
@@ -594,8 +638,7 @@ impl ShardDnsResolver {
         }
     }
 
-    fn prepare_lookup(&mut self) -> EffectiveConfig {
-        self.sync_system_files();
+    fn build_effective_config(&self) -> EffectiveConfig {
         let loaded = self.loaded.as_ref();
 
         let (nameservers, base_search, base_ndots, base_timeout, base_attempts, use_vc, no_aaaa) =
@@ -652,12 +695,42 @@ impl ShardDnsResolver {
         }
     }
 
-    fn sync_system_files(&mut self) {
+    fn prepare_lookup(&mut self, now: Instant) -> Rc<EffectiveConfig> {
+        let needs_resolv = matches!(self.config.source, DnsConfigSource::System);
+        let needs_hosts = self.config.use_hosts_file;
+
+        if !needs_resolv && !needs_hosts {
+            if let Some(eff) = &self.effective {
+                return Rc::clone(eff);
+            }
+            let eff = Rc::new(self.build_effective_config());
+            self.effective = Some(Rc::clone(&eff));
+            return eff;
+        }
+
+        if let Some(eff) = &self.effective {
+            if self
+                .last_system_check
+                .is_some_and(|last| now.saturating_duration_since(last) < self.reload_cooldown)
+            {
+                return Rc::clone(eff);
+            }
+        }
+
+        let changed = self.sync_system_files(now);
+        if changed || self.effective.is_none() {
+            self.effective = Some(Rc::new(self.build_effective_config()));
+        }
+        Rc::clone(self.effective.as_ref().expect("effective config populated"))
+    }
+
+    fn sync_system_files(&mut self, now: Instant) -> bool {
         let needs_resolv = matches!(self.config.source, DnsConfigSource::System);
         let needs_hosts = self.config.use_hosts_file;
         if !needs_resolv && !needs_hosts {
-            return;
+            return false;
         }
+        self.last_system_check = Some(now);
 
         let resolv_path = self.resolv_path.as_path();
         let hosts_path = self.hosts_path.as_path();
@@ -682,6 +755,7 @@ impl ShardDnsResolver {
                     resolv,
                     hosts,
                 });
+                true
             }
             Some(state) => {
                 let mut changed = false;
@@ -699,6 +773,7 @@ impl ShardDnsResolver {
                     self.config_epoch = self.config_epoch.wrapping_add(1);
                     self.cache.clear();
                 }
+                changed
             }
         }
     }
@@ -843,6 +918,9 @@ where
     let mut fut = std::pin::pin!(fut);
     let mut timer: Option<Timer> = None;
     poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return Poll::Ready(Err(timed_out_error()));
+        }
         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
             return Poll::Ready(res);
         }
@@ -942,6 +1020,12 @@ fn clamp_positive_ttl(ttl_secs: u32) -> Duration {
     } else {
         Duration::from_secs(u64::from(ttl_secs)).min(MAX_POSITIVE_TTL)
     }
+}
+
+fn has_soa_authority(msg: &Message) -> bool {
+    msg.authorities
+        .iter()
+        .any(|record| record.dns_class == DNSClass::IN && matches!(record.data, RData::SOA(_)))
 }
 
 fn extract_negative_ttl(msg: &Message) -> Duration {
@@ -1059,7 +1143,7 @@ fn build_search_candidates(
     search: &[Name],
     ndots: u8,
 ) -> io::Result<(Name, Vec<Name>)> {
-    if host.is_empty() || host == "." {
+    if host.is_empty() || host == "." || host.bytes().any(|b| b.is_ascii_whitespace() || b == 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid hostname",
@@ -1067,13 +1151,13 @@ fn build_search_candidates(
     }
 
     if host.ends_with('.') {
-        let mut fqdn = Name::from_utf8(host)
+        let mut fqdn = Name::from_str_relaxed(host)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
         fqdn.set_fqdn(true);
         return Ok((fqdn.clone(), vec![fqdn]));
     }
 
-    let base = Name::from_utf8(host)
+    let base = Name::from_str_relaxed(host)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let mut root_name = base.clone();
     root_name.set_fqdn(true);
@@ -1139,17 +1223,27 @@ async fn exchange_udp_once(
     .await?;
 
     let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
+    let mut rejected = 0usize;
     loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out_error());
+        }
         let (n, peer) = with_deadline(deadline, async {
             socket.recv_from(&mut buf).await.map_err(glommio_err_to_io)
         })
         .await?;
 
-        if !peer_matches(peer, nameserver) {
-            continue;
+        if peer_matches(peer, nameserver) {
+            if let Some(msg) = validate_response(&buf[..n], txid, qname, qtype) {
+                return Ok(msg);
+            }
         }
-        if let Some(msg) = validate_response(&buf[..n], txid, qname, qtype) {
-            return Ok(msg);
+
+        rejected = rejected.saturating_add(1);
+        if rejected.is_multiple_of(UDP_REJECT_YIELD_INTERVAL) {
+            futures_lite::future::yield_now().await;
+        } else {
+            crate::yield_if_needed().await;
         }
     }
 }
@@ -1208,6 +1302,16 @@ async fn exchange_tcp_once(
     Ok(msg)
 }
 
+/// Returns `true` when an upstream server rejects an EDNS0 query with
+/// `FORMERR` or extended RCODE 16 (`BADVERS` / `BADSIG` share wire code 16,
+/// and `hickory-proto` decodes 16 as [`ResponseCode::BADSIG`]).
+fn is_edns_rejected(rcode: ResponseCode) -> bool {
+    matches!(
+        rcode,
+        ResponseCode::FormErr | ResponseCode::BADVERS | ResponseCode::BADSIG
+    ) || u16::from(rcode) == 16
+}
+
 async fn exchange_nameserver(
     resolver: &Rc<RefCell<ShardDnsResolver>>,
     nameserver: SocketAddr,
@@ -1224,16 +1328,20 @@ async fn exchange_nameserver(
     let wire_edns = build_query_wire(txid, qname, qtype, true)?;
 
     if use_vc {
-        let msg = exchange_tcp_once(nameserver, &wire_edns, txid, qname, qtype, deadline).await?;
+        let mut msg =
+            exchange_tcp_once(nameserver, &wire_edns, txid, qname, qtype, deadline).await?;
+        if is_edns_rejected(msg.metadata.response_code) {
+            let plain_txid = resolver.borrow_mut().next_txid();
+            let wire_plain = build_query_wire(plain_txid, qname, qtype, false)?;
+            msg = exchange_tcp_once(nameserver, &wire_plain, plain_txid, qname, qtype, deadline)
+                .await?;
+        }
         return check_definitive_rcode(nameserver, msg);
     }
 
     let mut msg = exchange_udp_once(nameserver, &wire_edns, txid, qname, qtype, deadline).await?;
 
-    if matches!(
-        msg.metadata.response_code,
-        ResponseCode::FormErr | ResponseCode::BADVERS
-    ) {
+    if is_edns_rejected(msg.metadata.response_code) {
         let plain_txid = resolver.borrow_mut().next_txid();
         let wire_plain = build_query_wire(plain_txid, qname, qtype, false)?;
         msg =
@@ -1298,10 +1406,10 @@ async fn resolve_record_type(
     qtype: RecordType,
 ) -> io::Result<CachedOutcome> {
     let initial_key = CacheKey::new(qname, qtype);
-    if let Some((cached, _)) = resolver
+    let initial_cached = resolver
         .borrow_mut()
-        .cache_get(&initial_key, Instant::now())
-    {
+        .cache_get(&initial_key, Instant::now());
+    if let Some((cached, _)) = initial_cached {
         return Ok(cached);
     }
 
@@ -1313,9 +1421,8 @@ async fn resolve_record_type(
     loop {
         if current_name != initial_key.name {
             let hop_key = CacheKey::new(&current_name, qtype);
-            if let Some((cached, rem_ttl)) =
-                resolver.borrow_mut().cache_get(&hop_key, Instant::now())
-            {
+            let cached_hop = resolver.borrow_mut().cache_get(&hop_key, Instant::now());
+            if let Some((cached, rem_ttl)) = cached_hop {
                 let effective_ttl = match chain_ttl_cap {
                     Some(cap) => cap.min(rem_ttl),
                     None => rem_ttl,
@@ -1370,11 +1477,23 @@ async fn resolve_record_type(
                     }
                     AnswerExtraction::FollowCname { target, min_ttl } => {
                         let hop_ttl = clamp_positive_ttl(min_ttl);
-                        chain_ttl_cap = Some(match chain_ttl_cap {
-                            Some(cap) => cap.min(hop_ttl),
+                        let cap = match chain_ttl_cap {
+                            Some(prev) => prev.min(hop_ttl),
                             None => hop_ttl,
-                        });
-                        if hops >= MAX_CNAME_HOPS {
+                        };
+                        chain_ttl_cap = Some(cap);
+                        if has_soa_authority(&msg) {
+                            let effective_ttl = cap.min(extract_negative_ttl(&msg));
+                            resolver.borrow_mut().cache_insert(
+                                cfg.epoch,
+                                initial_key,
+                                CachedOutcome::NoData,
+                                effective_ttl,
+                                now,
+                            );
+                            return Ok(CachedOutcome::NoData);
+                        }
+                        if hops > MAX_CNAME_HOPS {
                             return Ok(CachedOutcome::NoData);
                         }
                         current_name = target;
@@ -1472,7 +1591,7 @@ async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedA
     let resolver = crate::executor::try_dns_resolver()
         .ok_or_else(|| io::Error::other("DNS resolution requires an active LocalExecutor"))?;
 
-    let cfg = resolver.borrow_mut().prepare_lookup();
+    let cfg = resolver.borrow_mut().prepare_lookup(Instant::now());
     if cfg.timeout.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1483,8 +1602,9 @@ async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedA
     let (root_name, candidates) = build_search_candidates(&host, &cfg.search, cfg.ndots)?;
 
     if let Some(hosts) = &cfg.hosts {
-        if let Some(ips) = hosts.lookup(&root_name) {
-            let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+        if let Some(entries) = hosts.lookup(&root_name) {
+            let addrs: Vec<SocketAddr> =
+                entries.iter().map(|entry| entry.with_port(port)).collect();
             return Ok(ResolvedAddrs::from_vec(addrs));
         }
     }
@@ -1492,9 +1612,9 @@ async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedA
     for candidate in &candidates {
         if let Some(hosts) = &cfg.hosts {
             if candidate != &root_name {
-                if let Some(ips) = hosts.lookup(candidate) {
+                if let Some(entries) = hosts.lookup(candidate) {
                     let addrs: Vec<SocketAddr> =
-                        ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+                        entries.iter().map(|entry| entry.with_port(port)).collect();
                     return Ok(ResolvedAddrs::from_vec(addrs));
                 }
             }
@@ -2154,7 +2274,95 @@ mod tests {
                 45,
             )),
         ));
+        assert!(has_soa_authority(&nx));
+        assert!(!has_soa_authority(&resp));
         assert_eq!(extract_negative_ttl(&nx), Duration::from_secs(45));
+
+        let mut badvers = Message::response(0x3333, OpCode::Query);
+        badvers.metadata.response_code = ResponseCode::BADVERS;
+        badvers.add_query(Query::query(
+            Name::from_ascii("edns.test.").unwrap(),
+            RecordType::A,
+        ));
+        badvers.set_edns(Edns::new());
+        let badvers_wire = badvers.to_vec().unwrap();
+        let badvers_decoded = Message::from_vec(&badvers_wire).unwrap();
+        assert_eq!(u16::from(badvers_decoded.metadata.response_code), 16);
+        assert!(is_edns_rejected(badvers_decoded.metadata.response_code));
+        assert!(is_edns_rejected(ResponseCode::FormErr));
+        assert!(is_edns_rejected(ResponseCode::BADVERS));
+        assert!(is_edns_rejected(ResponseCode::BADSIG));
+        assert!(!is_edns_rejected(ResponseCode::NoError));
+        assert!(!is_edns_rejected(ResponseCode::NXDomain));
+        assert!(!is_edns_rejected(ResponseCode::ServFail));
+
+        let mut chain8 = Message::response(0x4444, OpCode::Query);
+        chain8.add_query(Query::query(
+            Name::from_ascii("c0.test.").unwrap(),
+            RecordType::A,
+        ));
+        for i in 0..MAX_CNAME_HOPS {
+            chain8.add_answer(Record::from_rdata(
+                Name::from_ascii(format!("c{i}.test.")).unwrap(),
+                60,
+                RData::CNAME(CNAME(
+                    Name::from_ascii(format!("c{}.test.", i + 1)).unwrap(),
+                )),
+            ));
+        }
+        chain8.add_answer(Record::from_rdata(
+            Name::from_ascii(format!("c{MAX_CNAME_HOPS}.test.")).unwrap(),
+            30,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 8))),
+        ));
+        let mut c8_visited = Vec::new();
+        let mut c8_hops = 0;
+        assert_eq!(
+            extract_answer_ips(
+                &chain8,
+                &Name::from_ascii("c0.test.").unwrap(),
+                RecordType::A,
+                &mut c8_visited,
+                &mut c8_hops,
+            ),
+            AnswerExtraction::Records {
+                ips: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))],
+                min_ttl: 30,
+            }
+        );
+        assert_eq!(c8_hops, MAX_CNAME_HOPS);
+
+        let mut chain9 = Message::response(0x4445, OpCode::Query);
+        chain9.add_query(Query::query(
+            Name::from_ascii("d0.test.").unwrap(),
+            RecordType::A,
+        ));
+        for i in 0..=MAX_CNAME_HOPS {
+            chain9.add_answer(Record::from_rdata(
+                Name::from_ascii(format!("d{i}.test.")).unwrap(),
+                60,
+                RData::CNAME(CNAME(
+                    Name::from_ascii(format!("d{}.test.", i + 1)).unwrap(),
+                )),
+            ));
+        }
+        chain9.add_answer(Record::from_rdata(
+            Name::from_ascii(format!("d{}.test.", MAX_CNAME_HOPS + 1)).unwrap(),
+            30,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 9))),
+        ));
+        let mut c9_visited = Vec::new();
+        let mut c9_hops = 0;
+        assert_eq!(
+            extract_answer_ips(
+                &chain9,
+                &Name::from_ascii("d0.test.").unwrap(),
+                RecordType::A,
+                &mut c9_visited,
+                &mut c9_hops,
+            ),
+            AnswerExtraction::NoData
+        );
 
         let mut rng_state = 0u64;
         let ids: Vec<u16> = (0..16).map(|_| generate_txid(&mut rng_state)).collect();
@@ -2162,28 +2370,63 @@ mod tests {
         assert!(!is_sequential, "TXIDs must not be sequential: {ids:?}");
     }
 
-    /// Pure unit tests for `/etc/hosts`, `/etc/resolv.conf`, search domain /
-    /// `ndots` candidate ordering, and shard-local TTL cache expiry & capacity
-    /// eviction. Miri-safe.
+    /// Pure unit tests for `/etc/hosts` (including scoped IPv6 and underscore
+    /// hostnames), `/etc/resolv.conf`, search domain / `ndots` candidate
+    /// ordering, and shard-local TTL cache expiry & capacity eviction.
+    /// Miri-safe.
     #[test]
     fn hosts_resolv_conf_search_candidates_and_cache_eviction() {
+        let lo_scope = resolve_ipv6_scope_id("lo").unwrap();
         let hosts = HostsTable::parse(
-            "\u{feff}# comment\n127.0.0.1 localhost myhost.local # inline\n::1 localhost\n10.0.0.5 app.internal APP\n",
+            "\u{feff}# comment\n127.0.0.1 localhost myhost.local my_app # inline\n::1 localhost\n10.0.0.5 app.internal APP\nfe80::1%lo link_lo\nfe80::2%7 link_num\nfe80::3%nonexistent_if_xyz skipped_link\n",
         );
         let lh = Name::from_ascii("LOCALHOST.").unwrap();
         assert_eq!(
             hosts.lookup(&lh),
             Some(
                 &[
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    HostIp::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    HostIp::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
                 ][..]
             )
         );
         assert_eq!(
             hosts.lookup(&Name::from_ascii("app.").unwrap()),
-            Some(&[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))][..])
+            Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 0)][..])
         );
+        assert_eq!(
+            hosts.lookup(&Name::from_str_relaxed("my_app.").unwrap()),
+            Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)][..])
+        );
+        let link_lo = hosts
+            .lookup(&Name::from_str_relaxed("link_lo.").unwrap())
+            .unwrap();
+        assert_eq!(
+            link_lo,
+            &[HostIp::new(
+                IpAddr::V6("fe80::1".parse().unwrap()),
+                lo_scope
+            )]
+        );
+        assert_eq!(
+            link_lo[0].with_port(8080),
+            SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                8080,
+                0,
+                lo_scope
+            ))
+        );
+        let link_num = hosts
+            .lookup(&Name::from_str_relaxed("link_num.").unwrap())
+            .unwrap();
+        assert_eq!(
+            link_num[0].with_port(443),
+            SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 443, 0, 7))
+        );
+        assert!(hosts
+            .lookup(&Name::from_str_relaxed("skipped_link.").unwrap())
+            .is_none());
 
         let resolv = parse_resolv_conf_bytes(
             b"nameserver 192.0.2.53\nnameserver 2001:db8::53\nsearch svc.local corp.local --\noptions ndots:2 timeout:3 attempts:4 edns0\n",
@@ -2209,6 +2452,38 @@ mod tests {
                 Name::from_ascii("web.dev.corp.local.").unwrap(),
                 Name::from_ascii("web.dev.").unwrap(),
             ]
+        );
+
+        let (under_root, under_cands) =
+            build_search_candidates("my_app", &resolv.search, 1).unwrap();
+        assert_eq!(under_root, Name::from_str_relaxed("my_app.").unwrap());
+        assert_eq!(
+            under_cands,
+            vec![
+                Name::from_str_relaxed("my_app.svc.local.").unwrap(),
+                Name::from_str_relaxed("my_app.corp.local.").unwrap(),
+                Name::from_str_relaxed("my_app.").unwrap(),
+            ]
+        );
+        let (under_fqdn_root, under_fqdn_cands) =
+            build_search_candidates("web_1.local.", &resolv.search, 2).unwrap();
+        assert_eq!(
+            under_fqdn_root,
+            Name::from_str_relaxed("web_1.local.").unwrap()
+        );
+        assert_eq!(under_fqdn_cands, vec![under_fqdn_root]);
+
+        assert_eq!(
+            build_search_candidates("bad host", &resolv.search, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            build_search_candidates("bad\0host", &resolv.search, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
         );
 
         let (_, cands_abs_first) =
@@ -2273,8 +2548,11 @@ mod tests {
         assert_ne!(custom, sys);
     }
 
-    /// Verifies that `ShardDnsResolver` lazily reloads `/etc/resolv.conf` and
-    /// `/etc/hosts` when their file metadata changes and flushes its TTL cache.
+    /// Verifies that `ShardDnsResolver` throttles `/etc/resolv.conf` and
+    /// `/etc/hosts` metadata checks behind `reload_cooldown`, caches
+    /// `Rc<EffectiveConfig>` across unchanged lookups, reloads and flushes its
+    /// TTL cache once the cooldown elapses after a file change, and skips
+    /// filesystem checks completely for custom configs with hosts disabled.
     #[cfg(not(miri))]
     #[test]
     fn system_file_change_reloads_and_flushes_cache() {
@@ -2287,21 +2565,24 @@ mod tests {
         std::fs::write(&resolv_path, "nameserver 192.0.2.1\n").unwrap();
         std::fs::write(&hosts_path, "127.0.0.1 host-a.local\n").unwrap();
 
-        let mut resolver = ShardDnsResolver::with_paths(
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(5);
+        let mut resolver = ShardDnsResolver::with_paths_and_cooldown(
             DnsConfig::system(),
             resolv_path.clone(),
             hosts_path.clone(),
+            cooldown,
         );
         assert!(resolver.loaded.is_none());
 
-        let cfg1 = resolver.prepare_lookup();
+        let cfg1 = resolver.prepare_lookup(t0);
         assert_eq!(cfg1.nameservers, vec!["192.0.2.1:53".parse().unwrap()]);
         assert_eq!(
             cfg1.hosts
                 .as_ref()
                 .unwrap()
                 .lookup(&Name::from_ascii("host-a.local.").unwrap()),
-            Some(&[IpAddr::V4(Ipv4Addr::LOCALHOST)][..])
+            Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)][..])
         );
 
         let key = CacheKey::new(&Name::from_ascii("cached.test.").unwrap(), RecordType::A);
@@ -2310,25 +2591,44 @@ mod tests {
             key.clone(),
             CachedOutcome::Records(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
             Duration::from_secs(60),
-            Instant::now(),
+            t0,
         );
         assert_eq!(resolver.cache.len(), 1);
 
         std::fs::write(&resolv_path, "nameserver 192.0.2.2\noptions ndots:3\n").unwrap();
-        let cfg2 = resolver.prepare_lookup();
+        let cfg_throttled = resolver.prepare_lookup(t0 + Duration::from_secs(2));
+        assert!(
+            Rc::ptr_eq(&cfg1, &cfg_throttled),
+            "lookup within cooldown must reuse cached EffectiveConfig without re-statting"
+        );
+        assert_eq!(
+            resolver.cache.len(),
+            1,
+            "cache must remain intact while reload check is throttled"
+        );
+
+        let cfg2 = resolver.prepare_lookup(t0 + cooldown);
+        assert!(!Rc::ptr_eq(&cfg1, &cfg2));
         assert_eq!(cfg2.nameservers, vec!["192.0.2.2:53".parse().unwrap()]);
         assert_eq!(cfg2.ndots, 3);
         assert_eq!(
             resolver.cache.len(),
             0,
-            "cache must flush when resolv.conf changes"
+            "cache must flush when resolv.conf changes after cooldown"
         );
+
+        let cfg2_unchanged = resolver.prepare_lookup(t0 + cooldown * 2);
+        assert!(
+            Rc::ptr_eq(&cfg2, &cfg2_unchanged),
+            "re-statting unchanged files must keep the same Rc<EffectiveConfig>"
+        );
+
         resolver.cache_insert(
             cfg1.epoch,
             key.clone(),
             CachedOutcome::Records(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]),
             Duration::from_secs(60),
-            Instant::now(),
+            t0 + cooldown * 2,
         );
         assert_eq!(
             resolver.cache.len(),
@@ -2341,21 +2641,38 @@ mod tests {
             key,
             CachedOutcome::Records(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]),
             Duration::from_secs(60),
-            Instant::now(),
+            t0 + cooldown * 2,
         );
         std::fs::write(&hosts_path, "127.0.0.2 host-b.local\n").unwrap();
-        let cfg3 = resolver.prepare_lookup();
+        let cfg3 = resolver.prepare_lookup(t0 + cooldown * 3);
         assert_eq!(
             cfg3.hosts
                 .as_ref()
                 .unwrap()
                 .lookup(&Name::from_ascii("host-b.local.").unwrap()),
-            Some(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))][..])
+            Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0)][..])
         );
         assert_eq!(
             resolver.cache.len(),
             0,
             "cache must flush when hosts file changes"
+        );
+
+        let mut custom = ShardDnsResolver::with_paths_and_cooldown(
+            DnsConfig::custom(["127.0.0.1:5353".parse().unwrap()])
+                .with_search_domains(["svc.local"])
+                .with_use_hosts_file(false),
+            dir.join("missing-resolv"),
+            dir.join("missing-hosts"),
+            Duration::ZERO,
+        );
+        let c1 = custom.prepare_lookup(t0);
+        let c2 = custom.prepare_lookup(t0 + Duration::from_secs(60));
+        assert!(custom.loaded.is_none());
+        assert!(custom.last_system_check.is_none());
+        assert!(
+            Rc::ptr_eq(&c1, &c2),
+            "custom config with hosts disabled must reuse cached EffectiveConfig"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2552,6 +2869,239 @@ mod tests {
 
             udp_task.cancel().await;
             tcp_task.cancel().await;
+        });
+    }
+
+    /// Regression test covering cached cross-zone CNAME hops (no `RefCell`
+    /// double-borrow panic), EDNS0 RCODE 16 (`BADVERS` / `BADSIG`) fallback to
+    /// plain DNS, underscore hostnames, uniform 8-hop vs 9-hop cross-zone CNAME
+    /// bounds, and recursive NODATA CNAME + SOA short-circuiting.
+    #[cfg(not(miri))]
+    #[test]
+    fn native_async_dns_cached_cname_badvers_underscore_and_cname_bounds() {
+        use std::cell::Cell;
+
+        let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = std_udp.local_addr().unwrap();
+
+        let cfg = DnsConfig::custom([server_addr])
+            .with_timeout(Duration::from_millis(250))
+            .with_attempts(1)
+            .with_use_hosts_file(false)
+            .with_cache_capacity(128);
+
+        let ex = crate::LocalExecutorBuilder::default()
+            .dns_config(cfg)
+            .make()
+            .unwrap();
+
+        ex.run(async move {
+            let udp = UdpSocket::from(Socket::from(std_udp));
+            let target_queries = Rc::new(Cell::new(0usize));
+            let badvers_edns_seen = Rc::new(Cell::new(0usize));
+            let badvers_plain_seen = Rc::new(Cell::new(0usize));
+            let nodata_target_queries = Rc::new(Cell::new(0usize));
+
+            let udp_task = crate::spawn_local({
+                let target_queries = Rc::clone(&target_queries);
+                let badvers_edns_seen = Rc::clone(&badvers_edns_seen);
+                let badvers_plain_seen = Rc::clone(&badvers_plain_seen);
+                let nodata_target_queries = Rc::clone(&nodata_target_queries);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+
+                        let make_soa = || {
+                            Record::from_rdata(
+                                Name::from_ascii("test.").unwrap(),
+                                60,
+                                RData::SOA(SOA::new(
+                                    Name::from_ascii("ns.test.").unwrap(),
+                                    Name::from_ascii("admin.test.").unwrap(),
+                                    1,
+                                    3600,
+                                    600,
+                                    86400,
+                                    60,
+                                )),
+                            )
+                        };
+
+                        if qname == "target.cname.test." {
+                            target_queries.set(target_queries.get() + 1);
+                            if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::new(127, 0, 0, 21))),
+                                ));
+                            } else {
+                                resp.add_authority(make_soa());
+                            }
+                        } else if qname == "alias.cname.test." {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                30,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("target.cname.test.").unwrap(),
+                                )),
+                            ));
+                        } else if qname == "badvers.test." {
+                            if req.edns.is_some() {
+                                badvers_edns_seen.set(badvers_edns_seen.get() + 1);
+                                resp.metadata.response_code = ResponseCode::BADVERS;
+                                resp.set_edns(Edns::new());
+                            } else {
+                                badvers_plain_seen.set(badvers_plain_seen.get() + 1);
+                                if q.query_type == RecordType::A {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::A(A(Ipv4Addr::new(127, 0, 0, 22))),
+                                    ));
+                                } else {
+                                    resp.add_authority(make_soa());
+                                }
+                            }
+                        } else if qname == "my_app.test." {
+                            if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::new(127, 0, 0, 23))),
+                                ));
+                            } else {
+                                resp.add_authority(make_soa());
+                            }
+                        } else if qname == "nodata-alias.test." {
+                            if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::new(127, 0, 0, 30))),
+                                ));
+                            } else {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::CNAME(CNAME(
+                                        Name::from_ascii("nodata-target.test.").unwrap(),
+                                    )),
+                                ));
+                                resp.add_authority(make_soa());
+                            }
+                        } else if qname == "nodata-target.test." {
+                            nodata_target_queries.set(nodata_target_queries.get() + 1);
+                            resp.add_authority(make_soa());
+                        } else if let Some(idx_str) = qname
+                            .strip_prefix("hop")
+                            .and_then(|s| s.strip_suffix(".test."))
+                        {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx < MAX_CNAME_HOPS {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::CNAME(CNAME(
+                                            Name::from_ascii(format!("hop{}.test.", idx + 1))
+                                                .unwrap(),
+                                        )),
+                                    ));
+                                } else if idx == MAX_CNAME_HOPS && q.query_type == RecordType::A {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::A(A(Ipv4Addr::new(127, 0, 0, 28))),
+                                    ));
+                                }
+                            }
+                        } else if let Some(idx_str) = qname
+                            .strip_prefix("long")
+                            .and_then(|s| s.strip_suffix(".test."))
+                        {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx <= MAX_CNAME_HOPS {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::CNAME(CNAME(
+                                            Name::from_ascii(format!("long{}.test.", idx + 1))
+                                                .unwrap(),
+                                        )),
+                                    ));
+                                } else if idx == MAX_CNAME_HOPS + 1 && q.query_type == RecordType::A
+                                {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::A(A(Ipv4Addr::new(127, 0, 0, 29))),
+                                    ));
+                                }
+                            }
+                        } else {
+                            resp.metadata.response_code = ResponseCode::NXDomain;
+                        }
+
+                        let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                }
+            });
+
+            let target: Vec<SocketAddr> =
+                lookup_host("target.cname.test:80").await.unwrap().collect();
+            assert_eq!(target, vec![SocketAddr::from(([127, 0, 0, 21], 80))]);
+            let queries_before_alias = target_queries.get();
+            assert_eq!(queries_before_alias, 2);
+
+            let alias: Vec<SocketAddr> =
+                lookup_host("alias.cname.test:80").await.unwrap().collect();
+            assert_eq!(alias, vec![SocketAddr::from(([127, 0, 0, 21], 80))]);
+            assert_eq!(
+                target_queries.get(),
+                queries_before_alias,
+                "cached CNAME target must be served without upstream re-query"
+            );
+
+            let badvers: Vec<SocketAddr> = lookup_host("badvers.test:80").await.unwrap().collect();
+            assert_eq!(badvers, vec![SocketAddr::from(([127, 0, 0, 22], 80))]);
+            assert!(
+                badvers_edns_seen.get() >= 1 && badvers_plain_seen.get() >= 1,
+                "BADVERS (RCODE 16) must trigger plain-DNS retry without EDNS"
+            );
+
+            let underscore: Vec<SocketAddr> =
+                lookup_host("my_app.test:80").await.unwrap().collect();
+            assert_eq!(underscore, vec![SocketAddr::from(([127, 0, 0, 23], 80))]);
+
+            let hop8: Vec<SocketAddr> = lookup_host("hop0.test:80").await.unwrap().collect();
+            assert_eq!(hop8, vec![SocketAddr::from(([127, 0, 0, 28], 80))]);
+
+            assert!(
+                lookup_host("long0.test:80").await.is_err(),
+                "9-hop cross-zone CNAME chain must exceed MAX_CNAME_HOPS"
+            );
+
+            let nodata_alias: Vec<SocketAddr> =
+                lookup_host("nodata-alias.test:80").await.unwrap().collect();
+            assert_eq!(nodata_alias, vec![SocketAddr::from(([127, 0, 0, 30], 80))]);
+            assert_eq!(
+                nodata_target_queries.get(),
+                0,
+                "recursive NODATA CNAME with SOA must not issue redundant follow-up query"
+            );
+
+            udp_task.cancel().await;
         });
     }
 }

@@ -35,8 +35,8 @@ use crate::{
         self,
         blocking::{BlockingThreadOp, BlockingThreadPool},
         dma_buffer::{BufferStorage, DmaBuffer},
-        DirectIo, EnqueuedSource, EnqueuedStatus, InnerSource, IoBuffer, PollableStatus,
-        SockAddrStorage, Source, SourceType, Statx, TimeoutSpec,
+        DirectIo, EnqueuedSource, EnqueuedStatus, InnerSource, IoBuffer, PinnedTimespec,
+        PollableStatus, SockAddrStorage, Source, SourceType, Statx, TimeoutSpec,
     },
     GlommioError, IoRequirements, IoStats, ReactorErrorKind, RingIoStats, TaskQueueHandle,
 };
@@ -474,8 +474,14 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
 ///
 /// # Safety
 ///
-/// Every pointer passed to the opcodes below belongs to a `Source` that the
-/// `SourceMap` keeps alive until the completion is reaped.
+/// Every pointer passed to the opcodes below remains live until the kernel can
+/// no longer read it:
+/// - Regular request pointers belong to a `Source` that `SourceMap` keeps alive
+///   until its completion CQE is reaped (or ring teardown).
+/// - `LinkTimeout` timespec pointers belong to an `Rc<PinnedTimespec>` that
+///   `SourceMap` keeps alive under its tagged `LINK_TIMEOUT_USER_DATA_BIT`
+///   `user_data` until the `LinkTimeout`'s own CQE is reaped (or ring
+///   teardown), independent of the linked `Source`.
 ///
 /// # Notes
 ///
@@ -806,7 +812,8 @@ fn records_latency(src: &InnerSource) -> bool {
 /// Extract a chain of events from the queue.
 ///
 /// Whatever follows a cancelled operation in its chain goes with it: a link
-/// timeout points into the cancelled source's memory, and the eventfd write
+/// timeout has no operation left to bound (and its `SourceMap`-owned
+/// `Rc<PinnedTimespec>` is released immediately here), and the eventfd write
 /// behind a throughput timer would fire with no timer to wait for.
 fn extract_one_chain(
     source_map: &mut SourceMap,
@@ -819,12 +826,18 @@ fn extract_one_chain(
         .drain(chain)
         .filter(move |op| {
             if cancelled {
-                debug_assert_eq!(op.user_data, 0, "a source linked behind a cancelled one");
+                debug_assert!(
+                    op.user_data == 0 || is_link_timeout_user_data(op.user_data),
+                    "a source linked behind a cancelled one"
+                );
+                if is_link_timeout_user_data(op.user_data) {
+                    source_map.remove_link_timeout(op.user_data);
+                }
                 return false;
             }
-            if op.user_data > 0 {
+            if op.user_data > 0 && !is_link_timeout_user_data(op.user_data) {
                 let id = from_user_data(op.user_data);
-                let status = source_map.peek_source_mut(from_user_data(op.user_data), |mut x| {
+                let status = source_map.peek_source_mut(id, |mut x| {
                     if records_latency(&x) {
                         x.wakers.submitted_at = Some(*now.get_or_insert_with(Instant::now));
                     }
@@ -855,9 +868,18 @@ fn extract_one_chain(
 /// with no operation to guard. Bails if it doesn't fit and lets the caller
 /// flush first.
 ///
-/// The `sq.push` inside the unsafe block is sound because `op`'s buffers
-/// belong to sources the `SourceMap` keeps alive until the completion is
-/// reaped, and the capacity check above means the push cannot fail.
+/// # Safety
+///
+/// The `sq.push` inside the unsafe block is sound because:
+/// - Regular request buffers belong to sources `SourceMap` keeps alive until
+///   their completion CQE is reaped (or ring teardown drops all `IoUring`
+///   instances strictly before `SourceMap`).
+/// - `LinkTimeout` timespec pointers belong to `Rc<PinnedTimespec>` handles
+///   retained directly in `SourceMap::link_timeouts` until the `LinkTimeout`'s
+///   own CQE is reaped (or ring teardown), so even a partial `io_uring_enter`
+///   under kernel OOM that splits the linked pair cannot free the timespec
+///   before the kernel prepares the stranded `LinkTimeout` SQE.
+/// - The capacity check above ensures `sq.push` cannot fail.
 fn submit_event_chain(
     source_map: &mut SourceMap,
     ring: &mut IoUring,
@@ -983,7 +1005,10 @@ fn queue_multishot_arrival(
 
 /// Processes a single completion event, if any.
 ///
-/// No user data is `POLL_REMOVE` or `CANCEL`; we won't process it.
+/// Entries with `user_data == 0` are internal untracked operations (such as
+/// `POLL_REMOVE`, `CANCEL`, or RAII `CLOSE`) and retire without waking.
+/// Entries tagged with [`LINK_TIMEOUT_USER_DATA_BIT`] release their
+/// `SourceMap`-owned `Rc<PinnedTimespec>` and retire without waking.
 fn process_one_event<F, R>(
     cqe: Option<cqueue::Entry>,
     try_process: F,
@@ -997,6 +1022,16 @@ where
 {
     if let Some(value) = cqe {
         if value.user_data() == 0 {
+            return Some(Processed {
+                woke: false,
+                retired: true,
+                deferred_throttle: None,
+            });
+        }
+        if is_link_timeout_user_data(value.user_data()) {
+            source_map
+                .borrow_mut()
+                .remove_link_timeout(value.user_data());
             return Some(Processed {
                 woke: false,
                 retired: true,
@@ -1063,19 +1098,71 @@ where
     None
 }
 
-type SourceMap = FreeList<Pin<Rc<RefCell<InnerSource>>>>;
+/// High bit of `io_uring` `user_data` reserved for `IORING_OP_LINK_TIMEOUT`
+/// SQEs whose `Rc<PinnedTimespec>` is retained in `SourceMap::link_timeouts`
+/// until the timeout's own CQE retires (or `extract_one_chain` drains a
+/// cancelled chain).
+const LINK_TIMEOUT_USER_DATA_BIT: u64 = 1 << 63;
+
+/// Tracks in-flight `io_uring` sources and independently owns the
+/// `Rc<PinnedTimespec>` handles for queued/in-flight `IORING_OP_LINK_TIMEOUT`
+/// SQEs so partial kernel submits or early `Source` drops/reconfigurations
+/// cannot free a timespec before the timeout SQE retires.
+#[derive(Debug, Default)]
+struct SourceMap {
+    sources: FreeList<Pin<Rc<RefCell<InnerSource>>>>,
+    link_timeouts: Vec<Option<Rc<PinnedTimespec>>>,
+    free_link_timeouts: Vec<usize>,
+}
+
 pub(crate) type SourceId = Idx<Pin<Rc<RefCell<InnerSource>>>>;
+
 fn from_user_data(user_data: u64) -> SourceId {
+    debug_assert!(
+        user_data != 0 && !is_link_timeout_user_data(user_data),
+        "expected source user_data, got {user_data:#x}"
+    );
     SourceId::from_raw((user_data - 1) as usize)
 }
+
 fn to_user_data(id: SourceId) -> u64 {
-    id.to_raw() as u64 + 1
+    let ud = (id.to_raw() as u64)
+        .checked_add(1)
+        .expect("source id overflowed u64");
+    assert_eq!(
+        ud & LINK_TIMEOUT_USER_DATA_BIT,
+        0,
+        "source id collided with link-timeout user_data bit"
+    );
+    ud
+}
+
+fn to_link_timeout_user_data(slot: usize) -> u64 {
+    let slot = u64::try_from(slot).expect("link-timeout slot overflowed u64");
+    assert_eq!(
+        slot & LINK_TIMEOUT_USER_DATA_BIT,
+        0,
+        "link-timeout slot collided with tag bit"
+    );
+    slot | LINK_TIMEOUT_USER_DATA_BIT
+}
+
+fn is_link_timeout_user_data(user_data: u64) -> bool {
+    (user_data & LINK_TIMEOUT_USER_DATA_BIT) != 0
+}
+
+fn from_link_timeout_user_data(user_data: u64) -> usize {
+    debug_assert!(
+        is_link_timeout_user_data(user_data),
+        "expected link-timeout user_data, got {user_data:#x}"
+    );
+    (user_data & !LINK_TIMEOUT_USER_DATA_BIT) as usize
 }
 
 impl SourceMap {
     fn add_source(&mut self, source: &Source, queue: ReactorQueue) -> SourceId {
         let item = source.inner.clone();
-        let id = self.alloc(item);
+        let id = self.sources.alloc(item);
         let status = EnqueuedStatus::Enqueued;
         source
             .inner
@@ -1085,18 +1172,69 @@ impl SourceMap {
         id
     }
 
+    fn get(&self, id: SourceId) -> Option<&Pin<Rc<RefCell<InnerSource>>>> {
+        self.sources.get(id)
+    }
+
     fn peek_source_mut<R, Fn: for<'a> FnOnce(RefMut<'a, InnerSource>) -> R>(
         &mut self,
         id: SourceId,
         f: Fn,
     ) -> R {
-        f(self[id].borrow_mut())
+        f(self.sources[id].borrow_mut())
     }
 
     fn consume_source(&mut self, id: SourceId) -> Pin<Rc<RefCell<InnerSource>>> {
-        let source = self.dealloc(id);
+        let source = self.sources.dealloc(id);
         source.borrow_mut().enqueued.take();
         source
+    }
+
+    /// Registers `ts` for a queued `IORING_OP_LINK_TIMEOUT` SQE and returns
+    /// its tagged `user_data` value.
+    fn add_link_timeout(&mut self, ts: Rc<PinnedTimespec>) -> u64 {
+        let slot = if let Some(slot) = self.free_link_timeouts.pop() {
+            debug_assert!(self.link_timeouts[slot].is_none());
+            self.link_timeouts[slot] = Some(ts);
+            slot
+        } else {
+            let slot = self.link_timeouts.len();
+            self.link_timeouts.push(Some(ts));
+            slot
+        };
+        to_link_timeout_user_data(slot)
+    }
+
+    /// Releases the `Rc<PinnedTimespec>` retained for a `LinkTimeout` SQE
+    /// identified by its tagged `user_data` and recycles the slot.
+    fn remove_link_timeout(&mut self, user_data: u64) {
+        let slot = from_link_timeout_user_data(user_data);
+        let removed = self.link_timeouts[slot]
+            .take()
+            .expect("link-timeout slot already empty");
+        self.free_link_timeouts.push(slot);
+        drop(removed);
+    }
+
+    #[cfg(test)]
+    fn occupied(&self) -> usize {
+        self.sources.occupied()
+    }
+
+    #[cfg(test)]
+    fn link_timeout_occupied(&self) -> usize {
+        self.link_timeouts
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+}
+
+impl std::ops::Index<SourceId> for SourceMap {
+    type Output = Pin<Rc<RefCell<InnerSource>>>;
+
+    fn index(&self, id: SourceId) -> &Self::Output {
+        &self.sources[id]
     }
 }
 
@@ -4135,6 +4273,19 @@ impl Reactor {
     }
 }
 
+/// Queues `source` into `ring`'s submission queue, registering it in
+/// `source_map`.
+///
+/// # Safety
+///
+/// When `source` has a linked timeout configured, a cloned
+/// `Rc<PinnedTimespec>` is stored in `source_map` under a tagged
+/// `LINK_TIMEOUT_USER_DATA_BIT` `user_data` and passed to the trailing
+/// `IORING_OP_LINK_TIMEOUT` descriptor. `source_map` retains that handle until
+/// the `LinkTimeout`'s own CQE retires (or `extract_one_chain` drains a
+/// cancelled chain, or ring teardown drops all `IoUring` instances before
+/// `source_map`), ensuring `ts_ptr` remains valid even if a partial kernel
+/// submit splits the linked pair or `source` is dropped or reconfigured early.
 fn queue_request_into_ring(
     ring: &mut (impl UringCommon + ?Sized),
     source: &Source,
@@ -4149,8 +4300,8 @@ fn queue_request_into_ring(
     let q = ring.submission_queue();
     let id = source_map.add_source(source, Rc::clone(&q));
 
-    let timeout_ptr = source.timeout_ptr();
-    let flags = if timeout_ptr.is_some() {
+    let timeout = source.timeout_rc();
+    let flags = if timeout.is_some() {
         squeue::Flags::IO_LINK
     } else {
         squeue::Flags::empty()
@@ -4164,12 +4315,14 @@ fn queue_request_into_ring(
         user_data: to_user_data(id),
     });
 
-    if let Some(ts_ptr) = timeout_ptr {
+    if let Some(ts) = timeout {
+        let ts_ptr = ts.as_raw_ptr();
+        let ud = source_map.add_link_timeout(ts);
         queue.submissions.push_back(UringDescriptor {
             args: UringOpDescriptor::LinkTimeout(ts_ptr),
             flags: squeue::Flags::empty(),
             fd: -1,
-            user_data: 0,
+            user_data: ud,
         });
     }
 }
@@ -5869,11 +6022,14 @@ mod tests {
         source
     }
 
-    /// The link timeout is queued right behind its operation.
+    /// The link timeout is queued right behind its operation and retires both
+    /// the source and its `SourceMap` link-timeout slot cleanly.
     #[test]
     fn timed_source_submits_with_its_link_timeout() {
         let (mut ring, source_map) = ring_with_map();
         let _source = timed_nop(&mut ring, &source_map);
+        assert_eq!(source_map.borrow().occupied(), 1);
+        assert_eq!(source_map.borrow().link_timeout_occupied(), 1);
 
         let q = ring.submission_queue();
         assert_eq!(
@@ -5881,10 +6037,19 @@ mod tests {
             ring.submit_one_event(&mut q.borrow_mut().submissions)
         );
         assert_eq!(2, ring.submit_sqes().unwrap());
+        let mut completed = ring.consume_completion_queue(&mut 0);
+        while ring.in_kernel() > 0 {
+            let _ = ring.ring.submit_and_wait(1);
+            completed += ring.consume_completion_queue(&mut 0);
+        }
+        assert_eq!(2, completed);
+        assert_eq!(ring.in_kernel(), 0);
+        assert_eq!(source_map.borrow().occupied(), 0);
+        assert_eq!(source_map.borrow().link_timeout_occupied(), 0);
     }
 
-    /// The link timeout points into the source, so it cannot be submitted
-    /// once the source is gone.
+    /// A cancelled source takes its trailing link timeout along before it
+    /// reaches the ring and releases its `SourceMap` link-timeout slot.
     #[test]
     fn dropped_timed_source_takes_its_link_timeout_along() {
         let (mut ring, source_map) = ring_with_map();
@@ -5896,6 +6061,8 @@ mod tests {
             ring.submit_one_event(&mut q.borrow_mut().submissions)
         );
         assert_eq!(0, ring.submit_sqes().unwrap());
+        assert_eq!(source_map.borrow().occupied(), 0);
+        assert_eq!(source_map.borrow().link_timeout_occupied(), 0);
     }
 
     /// Returns the `(st_dev, st_ino)` identity of an open file descriptor, or
@@ -5959,6 +6126,8 @@ mod tests {
             ring.submit_one_event(&mut q.borrow_mut().submissions)
         );
         assert_eq!(0, ring.submit_sqes().unwrap());
+        assert_eq!(source_map.borrow().occupied(), 0);
+        assert_eq!(source_map.borrow().link_timeout_occupied(), 0);
     }
 
     /// Dropping a `Dispatched` owned connect source keeps the descriptor open
@@ -6342,11 +6511,101 @@ mod tests {
             task::Waker,
         };
 
+        /// Minimal `UringCommon` stub backed by a real `UringQueueState` so
+        /// submit-path probes exercise the real `queue_request_into_ring`,
+        /// `peek_one_chain`, `extract_one_chain`, `fill_sqe`, and
+        /// `process_one_event` without opening a kernel `io_uring` instance
+        /// (allowing isolated Miri execution).
+        struct MockRing {
+            queue: ReactorQueue,
+        }
+
+        impl MockRing {
+            fn new() -> Self {
+                Self {
+                    queue: UringQueueState::with_capacity(4),
+                }
+            }
+
+            fn extract_next_chain(&self, map: &mut SourceMap) -> SmallVec<[UringDescriptor; 1]> {
+                let mut queue = self.queue.borrow_mut();
+                let chain = peek_one_chain(&queue.submissions, 4)
+                    .expect("expected a queued submission chain");
+                let mut now = None;
+                extract_one_chain(map, &mut queue.submissions, chain, &mut now)
+            }
+        }
+
+        impl UringCommon for MockRing {
+            fn submission_queue(&mut self) -> ReactorQueue {
+                self.queue.clone()
+            }
+
+            fn submit_sqes(&mut self) -> io::Result<usize> {
+                unreachable!("MockRing does not submit to a kernel ring")
+            }
+
+            fn waiting_kernel_submission(&mut self) -> usize {
+                unreachable!("MockRing does not track kernel SQEs")
+            }
+
+            fn in_kernel(&self) -> usize {
+                unreachable!("MockRing does not track in-kernel SQEs")
+            }
+
+            fn waiting_kernel_collection(&mut self) -> usize {
+                unreachable!("MockRing does not track kernel CQEs")
+            }
+
+            fn needs_kernel_enter(&mut self) -> bool {
+                unreachable!("MockRing does not enter the kernel")
+            }
+
+            fn can_sleep(&mut self) -> bool {
+                unreachable!("MockRing cannot sleep")
+            }
+
+            fn submit_one_event(&mut self, _queue: &mut VecDeque<UringDescriptor>) -> Option<bool> {
+                unreachable!("MockRing exercises extract_one_chain and fill_sqe directly")
+            }
+
+            fn consume_one_event(&mut self) -> Option<bool> {
+                unreachable!("MockRing exercises process_one_event directly")
+            }
+
+            fn name(&self) -> &'static str {
+                "mock"
+            }
+
+            fn io_stats_mut(&mut self) -> &mut RingIoStats {
+                unreachable!("MockRing does not track I/O stats")
+            }
+
+            fn io_stats_for_task_queue_mut(
+                &mut self,
+                _handle: TaskQueueHandle,
+            ) -> &mut RingIoStats {
+                unreachable!("MockRing does not track task-queue stats")
+            }
+
+            fn submitter(&mut self) -> io_uring::Submitter<'_> {
+                unreachable!("MockRing has no io_uring submitter")
+            }
+        }
+
         /// Extracts the `addr` field (`__u64`) from a `#[repr(C)]` `io_uring_sqe`
         /// (`squeue::Entry`) to verify the address encoded by `fill_sqe`.
         fn sqe_addr(entry: &squeue::Entry) -> u64 {
             let raw: [u64; 8] = unsafe { std::mem::transmute_copy(entry) };
             raw[2]
+        }
+
+        /// Extracts the `user_data` field (`__u64`) from a `#[repr(C)]`
+        /// `io_uring_sqe` (`squeue::Entry`) to verify the tag encoded by
+        /// `fill_sqe`.
+        fn sqe_user_data(entry: &squeue::Entry) -> u64 {
+            let raw: [u64; 8] = unsafe { std::mem::transmute_copy(entry) };
+            raw[4]
         }
 
         /// Builds a synthetic `io_uring_cqe` (`cqueue::Entry`) with the given
@@ -6372,43 +6631,11 @@ mod tests {
             source
         }
 
-        /// Mirrors `queue_request_into_ring` without opening a real `io_uring`
-        /// instance so submit-path aliasing and lifecycle probes run under
-        /// isolated Miri.
-        fn enqueue_connect(
-            source: &Source,
-            source_map: &mut SourceMap,
-            queue: &mut VecDeque<UringDescriptor>,
-        ) -> u64 {
-            let q = UringQueueState::with_capacity(4);
-            let id = source_map.add_source(source, q);
-            let timeout_ptr = source.timeout_ptr();
-            let flags = if timeout_ptr.is_some() {
-                squeue::Flags::IO_LINK
-            } else {
-                squeue::Flags::empty()
-            };
-            queue.push_back(UringDescriptor {
-                args: UringOpDescriptor::Connect,
-                fd: source.raw(),
-                flags,
-                user_data: to_user_data(id),
-            });
-            if let Some(ts_ptr) = timeout_ptr {
-                queue.push_back(UringDescriptor {
-                    args: UringOpDescriptor::LinkTimeout(ts_ptr),
-                    flags: squeue::Flags::empty(),
-                    fd: -1,
-                    user_data: 0,
-                });
-            }
-            to_user_data(id)
-        }
-
         /// Verifies that `ConnectAddr`'s raw pointer encoded by the real submit
-        /// path (`add_source` + `extract_one_chain` + `fill_sqe`) remains valid
-        /// under strict provenance, Stacked Borrows, and Tree Borrows across
-        /// subsequent `&mut InnerSource` retags and a `Dispatched` drop until
+        /// path (`queue_request_into_ring` + `peek_one_chain` +
+        /// `extract_one_chain` + `fill_sqe`) remains valid under strict
+        /// provenance, Stacked Borrows, and Tree Borrows across subsequent
+        /// `&mut InnerSource` retags and a `Dispatched` drop until
         /// `process_one_event` retires the CQE.
         #[test]
         fn connect_addr_survives_real_submit_path_and_dispatched_drop() {
@@ -6419,15 +6646,17 @@ mod tests {
             };
             assert!(expected_len as usize >= std::mem::size_of::<libc::sockaddr_in>());
 
+            let mut ring = MockRing::new();
             let mut map = SourceMap::default();
-            let mut queue = VecDeque::new();
-            let ud = enqueue_connect(&source, &mut map, &mut queue);
+            queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
 
-            let mut now = None;
-            let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+            let ops = ring.extract_next_chain(&mut map);
             assert_eq!(ops.len(), 1);
+            let ud = ops[0].user_data;
+            assert!(ud > 0 && !is_link_timeout_user_data(ud));
             let entry = fill_sqe(&ops[0], |_| None, &mut map);
             assert_eq!(sqe_addr(&entry), addr_ptr.addr() as u64);
+            assert_eq!(sqe_user_data(&entry), ud);
 
             source.add_waiter_single(Waker::noop());
             {
@@ -6444,6 +6673,7 @@ mod tests {
             );
 
             drop(source);
+            assert_eq!(ring.queue.borrow().cancellations.len(), 1);
 
             let sin = unsafe { std::ptr::read(addr_ptr.cast::<libc::sockaddr_in>()) };
             assert_eq!(u16::from_be(sin.sin_port), 8080);
@@ -6461,30 +6691,40 @@ mod tests {
                 0,
             );
             assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
         }
 
         /// Verifies that a linked `LinkTimeout` pointer survives the real
-        /// submit path (`add_source` + `extract_one_chain` + `fill_sqe`),
-        /// subsequent `&mut InnerSource` retags (`add_waiter_single` /
-        /// `wakers.result`), and a `Dispatched` `Source::drop` under strict
-        /// provenance, Stacked Borrows, and Tree Borrows until CQE retirement.
+        /// submit path (`queue_request_into_ring` + `peek_one_chain` +
+        /// `extract_one_chain` + `fill_sqe`), subsequent `&mut InnerSource`
+        /// retags (`add_waiter_single` / `wakers.result`), a `Dispatched`
+        /// `Source::drop`, and retirement of the main operation's CQE under
+        /// strict provenance, Stacked Borrows, and Tree Borrows until the
+        /// `LinkTimeout`'s own CQE retires.
         #[test]
         fn link_timeout_pointer_survives_real_submit_path_and_dispatched_drop() {
             let source = connect_source(None, -1, Some(Duration::new(60, 250_000)));
+            let mut ring = MockRing::new();
             let mut map = SourceMap::default();
-            let mut queue = VecDeque::new();
-            let ud = enqueue_connect(&source, &mut map, &mut queue);
+            queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
+            assert_eq!(map.occupied(), 1);
+            assert_eq!(map.link_timeout_occupied(), 1);
 
-            let mut now = None;
-            let ops = extract_one_chain(&mut map, &mut queue, 0..2, &mut now);
+            let ops = ring.extract_next_chain(&mut map);
             assert_eq!(ops.len(), 2);
+            let connect_ud = ops[0].user_data;
+            let timeout_ud = ops[1].user_data;
+            assert!(connect_ud > 0 && !is_link_timeout_user_data(connect_ud));
+            assert!(is_link_timeout_user_data(timeout_ud));
             let ts_ptr = match ops[1].args {
                 UringOpDescriptor::LinkTimeout(ptr) => ptr,
                 ref other => panic!("expected LinkTimeout descriptor, got {other:?}"),
             };
 
-            let _connect_entry = fill_sqe(&ops[0], |_| None, &mut map);
+            let connect_entry = fill_sqe(&ops[0], |_| None, &mut map);
             let timeout_entry = fill_sqe(&ops[1], |_| None, &mut map);
+            assert_eq!(sqe_user_data(&connect_entry), connect_ud);
+            assert_eq!(sqe_user_data(&timeout_entry), timeout_ud);
             assert_eq!(sqe_addr(&timeout_entry), ts_ptr.addr() as u64);
 
             source.add_waiter_single(Waker::noop());
@@ -6502,20 +6742,266 @@ mod tests {
             assert_eq!((ts.tv_sec, ts.tv_nsec), (60, 250_000));
 
             let map = Rc::new(RefCell::new(map));
+            let main_processed = process_one_event(
+                Some(synthetic_cqe(connect_ud, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("connect CQE must be processed");
+            assert!(main_processed.retired);
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 1);
+
+            let ts = unsafe { std::ptr::read(ts_ptr) };
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (60, 250_000));
+
+            let lt_processed = process_one_event(
+                Some(synthetic_cqe(timeout_ud, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("link-timeout CQE must be processed");
+            assert!(!lt_processed.woke);
+            assert!(lt_processed.retired);
+            assert!(lt_processed.deferred_throttle.is_none());
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
+        }
+
+        /// Simulates a partial kernel `io_submit_sqes` under memory pressure
+        /// where the kernel consumes only `Connect` and leaves the trailing
+        /// `LinkTimeout` SQE stranded in the submission ring. Even after
+        /// `Connect`'s CQE retires and the `Source` drops, `SourceMap` keeps
+        /// the `Rc<PinnedTimespec>` alive so the next `io_uring_enter` reading
+        /// `sqe->addr` inside `__io_timeout_prep` stays sound under strict
+        /// provenance, Stacked Borrows, and Tree Borrows until the
+        /// `LinkTimeout`'s own `-EINVAL` CQE retires.
+        #[test]
+        fn link_timeout_survives_partial_kernel_submit_under_oom() {
+            let source = connect_source(None, -1, Some(Duration::new(30, 500_000)));
+            let mut ring = MockRing::new();
+            let mut map = SourceMap::default();
+            queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
+            assert_eq!(map.occupied(), 1);
+            assert_eq!(map.link_timeout_occupied(), 1);
+
+            let ops = ring.extract_next_chain(&mut map);
+            assert_eq!(ops.len(), 2);
+            let connect_ud = ops[0].user_data;
+            let timeout_ud = ops[1].user_data;
+            assert!(is_link_timeout_user_data(timeout_ud));
+            let ts_ptr = match ops[1].args {
+                UringOpDescriptor::LinkTimeout(ptr) => ptr,
+                ref other => panic!("expected LinkTimeout descriptor, got {other:?}"),
+            };
+
+            let _connect_entry = fill_sqe(&ops[0], |_| None, &mut map);
+            let timeout_entry = fill_sqe(&ops[1], |_| None, &mut map);
+            assert_eq!(sqe_user_data(&timeout_entry), timeout_ud);
+            assert_eq!(sqe_addr(&timeout_entry), ts_ptr.addr() as u64);
+
+            let map = Rc::new(RefCell::new(map));
+            let main_processed = process_one_event(
+                Some(synthetic_cqe(connect_ud, 0)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("connect CQE must be processed");
+            assert!(main_processed.retired);
+            assert!(matches!(source.result(), Some(Ok(0))));
+
+            drop(source);
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 1);
+
+            let sqe_ts_ptr = ts_ptr.with_addr(sqe_addr(&timeout_entry) as usize);
+            let ts = unsafe { std::ptr::read(sqe_ts_ptr) };
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (30, 500_000));
+
+            let lt_processed = process_one_event(
+                Some(synthetic_cqe(timeout_ud, -libc::EINVAL)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("stranded link-timeout CQE must be processed");
+            assert!(!lt_processed.woke);
+            assert!(lt_processed.retired);
+            assert!(lt_processed.deferred_throttle.is_none());
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
+        }
+
+        /// Reconfiguring a source's timeout with `set_timeout` after its main
+        /// operation retires but before the trailing `LinkTimeout` CQE is
+        /// reaped replaces only `InnerSource::timeout`'s `Rc` handle;
+        /// `SourceMap` keeps the original `Rc<PinnedTimespec>` alive until
+        /// that `LinkTimeout` CQE retires.
+        #[test]
+        fn set_timeout_after_completion_preserves_inflight_link_timeout() {
+            let source = connect_source(None, -1, Some(Duration::new(15, 750_000)));
+            let mut ring = MockRing::new();
+            let mut map = SourceMap::default();
+            queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
+
+            let ops = ring.extract_next_chain(&mut map);
+            assert_eq!(ops.len(), 2);
+            let connect_ud = ops[0].user_data;
+            let timeout_ud = ops[1].user_data;
+            let ts_ptr = match ops[1].args {
+                UringOpDescriptor::LinkTimeout(ptr) => ptr,
+                ref other => panic!("expected LinkTimeout descriptor, got {other:?}"),
+            };
+
+            let _connect_entry = fill_sqe(&ops[0], |_| None, &mut map);
+            let timeout_entry = fill_sqe(&ops[1], |_| None, &mut map);
+            assert_eq!(sqe_addr(&timeout_entry), ts_ptr.addr() as u64);
+
+            let map = Rc::new(RefCell::new(map));
             process_one_event(
-                Some(synthetic_cqe(ud, -libc::ECANCELED)),
+                Some(synthetic_cqe(connect_ud, 0)),
                 |_| None,
                 |_, r| r,
                 map.clone(),
                 0,
             );
             assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 1);
+
+            assert_eq!(
+                source.set_timeout(Duration::new(90, 125_000)),
+                Some(Duration::new(15, 750_000))
+            );
+
+            let sqe_ts_ptr = ts_ptr.with_addr(sqe_addr(&timeout_entry) as usize);
+            let ts = unsafe { std::ptr::read(sqe_ts_ptr) };
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (15, 750_000));
+
+            process_one_event(
+                Some(synthetic_cqe(timeout_ud, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
+        }
+
+        /// Verifies normal timed completions in both CQE orders (main op first
+        /// then `LinkTimeout` `-ECANCELED`, and `LinkTimeout` `-ETIME` first
+        /// then main op `-ECANCELED` transmuted to `ETIMEDOUT`), as well as
+        /// `SourceMap` link-timeout slot reuse across operations.
+        #[test]
+        fn normal_timed_completion_retires_both_source_and_link_timeout() {
+            let mut ring = MockRing::new();
+            let map = Rc::new(RefCell::new(SourceMap::default()));
+
+            let source1 = connect_source(None, -1, Some(Duration::from_secs(10)));
+            queue_request_into_ring(
+                &mut ring,
+                &source1,
+                UringOpDescriptor::Connect,
+                &mut map.borrow_mut(),
+            );
+            let ops1 = ring.extract_next_chain(&mut map.borrow_mut());
+            assert_eq!(ops1.len(), 2);
+            let connect_ud1 = ops1[0].user_data;
+            let timeout_ud1 = ops1[1].user_data;
+            assert_eq!(timeout_ud1, to_link_timeout_user_data(0));
+            let _ = fill_sqe(&ops1[0], |_| None, &mut map.borrow_mut());
+            let _ = fill_sqe(&ops1[1], |_| None, &mut map.borrow_mut());
+
+            let p1 = process_one_event(
+                Some(synthetic_cqe(connect_ud1, 0)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("connect CQE must be processed");
+            assert!(p1.retired);
+            assert!(matches!(source1.result(), Some(Ok(0))));
+            drop(source1);
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 1);
+
+            let lt1 = process_one_event(
+                Some(synthetic_cqe(timeout_ud1, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("link-timeout CQE must be processed");
+            assert!(!lt1.woke);
+            assert!(lt1.retired);
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
+
+            let source2 = connect_source(None, -1, Some(Duration::from_secs(20)));
+            queue_request_into_ring(
+                &mut ring,
+                &source2,
+                UringOpDescriptor::Connect,
+                &mut map.borrow_mut(),
+            );
+            let ops2 = ring.extract_next_chain(&mut map.borrow_mut());
+            assert_eq!(ops2.len(), 2);
+            let connect_ud2 = ops2[0].user_data;
+            let timeout_ud2 = ops2[1].user_data;
+            assert_eq!(
+                timeout_ud2,
+                to_link_timeout_user_data(0),
+                "freed link-timeout slot 0 must be reused"
+            );
+            let _ = fill_sqe(&ops2[0], |_| None, &mut map.borrow_mut());
+            let _ = fill_sqe(&ops2[1], |_| None, &mut map.borrow_mut());
+
+            let lt2 = process_one_event(
+                Some(synthetic_cqe(timeout_ud2, -libc::ETIME)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("link-timeout CQE must be processed");
+            assert!(!lt2.woke);
+            assert!(lt2.retired);
+            assert_eq!(map.borrow().occupied(), 1);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
+
+            let p2 = process_one_event(
+                Some(synthetic_cqe(connect_ud2, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            )
+            .expect("connect CQE must be processed");
+            assert!(p2.retired);
+            let err = source2
+                .result()
+                .expect("timed-out connect must have result")
+                .expect_err("timed-out connect must fail");
+            assert_eq!(err.raw_os_error(), Some(libc::ETIMEDOUT));
+            drop(source2);
+            assert_eq!(map.borrow().occupied(), 0);
+            assert_eq!(map.borrow().link_timeout_occupied(), 0);
         }
 
         /// Verifies that standalone `IORING_OP_TIMEOUT` pointers (both finite
         /// heap-pinned `TimeoutSpec::Pinned` and static `TimeoutSpec::Max`)
-        /// survive `add_source`, `extract_one_chain`, `fill_sqe`, `result()`,
-        /// `add_waiter_single`, and a `Dispatched` drop until CQE retirement.
+        /// survive `queue_request_into_ring`, `extract_one_chain`, `fill_sqe`,
+        /// `result()`, `add_waiter_single`, and a `Dispatched` drop until CQE
+        /// retirement.
         #[test]
         fn timeout_source_pointer_survives_real_submit_path_and_dispatched_drop() {
             for (spec, expected_sec, expected_nsec) in [
@@ -6538,23 +7024,21 @@ mod tests {
                     other => panic!("unexpected source type: {other:?}"),
                 };
 
+                let mut ring = MockRing::new();
                 let mut map = SourceMap::default();
-                let mut queue = VecDeque::new();
-                let q = UringQueueState::with_capacity(4);
-                let id = map.add_source(&source, q);
-                let ud = to_user_data(id);
-                queue.push_back(UringDescriptor {
-                    args: UringOpDescriptor::Timeout(ts_ptr, 0),
-                    fd: -1,
-                    flags: squeue::Flags::empty(),
-                    user_data: ud,
-                });
+                queue_request_into_ring(
+                    &mut ring,
+                    &source,
+                    UringOpDescriptor::Timeout(ts_ptr, 0),
+                    &mut map,
+                );
 
-                let mut now = None;
-                let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                let ops = ring.extract_next_chain(&mut map);
                 assert_eq!(ops.len(), 1);
+                let ud = ops[0].user_data;
                 let entry = fill_sqe(&ops[0], |_| None, &mut map);
                 assert_eq!(sqe_addr(&entry), ts_ptr.addr() as u64);
+                assert_eq!(sqe_user_data(&entry), ud);
 
                 assert!(source.result().is_none());
                 source.add_waiter_single(Waker::noop());
@@ -6576,40 +7060,45 @@ mod tests {
                     0,
                 );
                 assert_eq!(map.borrow().occupied(), 0);
+                assert_eq!(map.borrow().link_timeout_occupied(), 0);
             }
         }
 
         /// Dropping an `Enqueued` source with a linked timeout cancels and
         /// drains the entire linked chain in `extract_one_chain`, leaving zero
-        /// entries for `fill_sqe` and freeing the `SourceMap` slot cleanly.
+        /// entries for `fill_sqe` and freeing both the `SourceMap` source slot
+        /// and its `LinkTimeout` slot cleanly.
         #[test]
         fn enqueued_drop_drains_linked_chain_without_fill_sqe() {
             let source = connect_source(None, -1, Some(Duration::from_secs(60)));
+            let mut ring = MockRing::new();
             let mut map = SourceMap::default();
-            let mut queue = VecDeque::new();
-            enqueue_connect(&source, &mut map, &mut queue);
-            assert_eq!(queue.len(), 2);
+            queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
+            assert_eq!(ring.queue.borrow().submissions.len(), 2);
             assert_eq!(map.occupied(), 1);
+            assert_eq!(map.link_timeout_occupied(), 1);
 
             drop(source);
 
-            let mut now = None;
-            let ops = extract_one_chain(&mut map, &mut queue, 0..2, &mut now);
+            let ops = ring.extract_next_chain(&mut map);
             assert!(ops.is_empty());
-            assert!(queue.is_empty());
+            assert!(ring.queue.borrow().submissions.is_empty());
+            assert!(ring.queue.borrow().cancellations.is_empty());
             assert_eq!(map.occupied(), 0);
+            assert_eq!(map.link_timeout_occupied(), 0);
         }
 
-        /// Modifying a source's timeout after it has been enqueued would drop
-        /// the heap-pinned timespec while a queued or in-flight `LinkTimeout`
-        /// holds its raw pointer, so `set_timeout` rejects the call.
+        /// Modifying a source's timeout after it has been enqueued would
+        /// desynchronize `InnerSource::timeout` (which controls `ECANCELED` to
+        /// `ETIMEDOUT` transmutation) from the already-queued operation and
+        /// linked timeout, so `set_timeout` rejects the call.
         #[test]
         #[should_panic(expected = "cannot modify timeout while source is enqueued")]
         fn set_timeout_while_enqueued_panics() {
             let source = connect_source(None, -1, Some(Duration::from_secs(60)));
+            let mut ring = MockRing::new();
             let mut map = SourceMap::default();
-            let mut queue = VecDeque::new();
-            enqueue_connect(&source, &mut map, &mut queue);
+            queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
             let _ = source.set_timeout(Duration::from_secs(30));
         }
 
@@ -6646,15 +7135,21 @@ mod tests {
             rusty_fork_test! {
                 /// Dropping an `Enqueued` owned connect source closes its FD
                 /// immediately; a newly opened FD reusing that FD number stays
-                /// open after `extract_one_chain` drains the cancelled chain.
+                /// open after `extract_one_chain` drains the cancelled chain
+                /// and releases the trailing `LinkTimeout` slot.
                 #[test]
                 fn enqueued_connect_drop_closes_fd_and_reused_fd_stays_open() {
                     let fd = temp_fd("enq");
                     let raw = fd.as_raw_fd();
                     let source = connect_source(Some(fd), raw, Some(Duration::from_secs(60)));
+                    let mut ring = MockRing::new();
                     let mut map = SourceMap::default();
-                    let mut queue = VecDeque::new();
-                    enqueue_connect(&source, &mut map, &mut queue);
+                    queue_request_into_ring(
+                        &mut ring,
+                        &source,
+                        UringOpDescriptor::Connect,
+                        &mut map,
+                    );
 
                     drop(source);
                     assert!(!is_open(raw), "enqueued fd must close immediately on drop");
@@ -6662,10 +7157,10 @@ mod tests {
                     let reuse = temp_fd("enq-reuse");
                     assert_eq!(reuse.as_raw_fd(), raw, "fd number reused");
 
-                    let mut now = None;
-                    let ops = extract_one_chain(&mut map, &mut queue, 0..2, &mut now);
+                    let ops = ring.extract_next_chain(&mut map);
                     assert!(ops.is_empty());
                     assert_eq!(map.occupied(), 0);
+                    assert_eq!(map.link_timeout_occupied(), 0);
                     assert!(
                         is_open(reuse.as_raw_fd()),
                         "reused fd must stay open after cancelled chain drains"
@@ -6680,12 +7175,17 @@ mod tests {
                     let fd = temp_fd("disp");
                     let raw = fd.as_raw_fd();
                     let source = connect_source(Some(fd), raw, None);
+                    let mut ring = MockRing::new();
                     let mut map = SourceMap::default();
-                    let mut queue = VecDeque::new();
-                    let ud = enqueue_connect(&source, &mut map, &mut queue);
+                    queue_request_into_ring(
+                        &mut ring,
+                        &source,
+                        UringOpDescriptor::Connect,
+                        &mut map,
+                    );
 
-                    let mut now = None;
-                    let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                    let ops = ring.extract_next_chain(&mut map);
+                    let ud = ops[0].user_data;
                     let _entry = fill_sqe(&ops[0], |_| None, &mut map);
 
                     drop(source);
@@ -6719,12 +7219,17 @@ mod tests {
                         let fd = temp_fd("done");
                         let raw = fd.as_raw_fd();
                         let source = connect_source(Some(fd), raw, None);
+                        let mut ring = MockRing::new();
                         let mut map = SourceMap::default();
-                        let mut queue = VecDeque::new();
-                        let ud = enqueue_connect(&source, &mut map, &mut queue);
+                        queue_request_into_ring(
+                            &mut ring,
+                            &source,
+                            UringOpDescriptor::Connect,
+                            &mut map,
+                        );
 
-                        let mut now = None;
-                        let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                        let ops = ring.extract_next_chain(&mut map);
+                        let ud = ops[0].user_data;
                         let _entry = fill_sqe(&ops[0], |_| None, &mut map);
 
                         let map = Rc::new(RefCell::new(map));
@@ -6767,12 +7272,12 @@ mod tests {
                 let fd = temp_fd("fail");
                 let raw = fd.as_raw_fd();
                 let source = connect_source(Some(fd), raw, None);
+                let mut ring = MockRing::new();
                 let mut map = SourceMap::default();
-                let mut queue = VecDeque::new();
-                let ud = enqueue_connect(&source, &mut map, &mut queue);
+                queue_request_into_ring(&mut ring, &source, UringOpDescriptor::Connect, &mut map);
 
-                let mut now = None;
-                let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                let ops = ring.extract_next_chain(&mut map);
+                let ud = ops[0].user_data;
                 let _entry = fill_sqe(&ops[0], |_| None, &mut map);
 
                 let map = Rc::new(RefCell::new(map));

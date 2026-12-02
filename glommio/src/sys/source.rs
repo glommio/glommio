@@ -156,7 +156,7 @@ impl Drop for ConnectAddr {
 /// retagging when `InnerSource` is borrowed mutably during submission, waiter
 /// registration, cancellation, or completion while the kernel still holds the
 /// timespec pointer, and preserves niche optimization for
-/// `Option<PinnedTimespec>`.
+/// `Option<PinnedTimespec>` and `Option<Rc<PinnedTimespec>>`.
 pub(crate) struct PinnedTimespec {
     ptr: NonNull<KernelTimespec>,
 }
@@ -229,9 +229,20 @@ impl Drop for PinnedTimespec {
     /// # Safety
     ///
     /// `self.ptr` was produced by `Box::into_raw` in [`PinnedTimespec::new`]
-    /// and is never aliased or freed elsewhere; [`PinnedTimespec`] is only
-    /// dropped either before submission or after its owning
-    /// [`Source`](super::Source) has retired from the kernel.
+    /// and is never freed elsewhere. While an SQE references `self.ptr`,
+    /// ownership is retained until the kernel can no longer read it:
+    /// - For standalone `IORING_OP_TIMEOUT` (`TimeoutSpec::Pinned`),
+    ///   `SourceMap` retains the owning [`Source`](super::Source) until its
+    ///   completion CQE is reaped (or cancelled before submission / ring
+    ///   teardown).
+    /// - For `IORING_OP_LINK_TIMEOUT`, `SourceMap` retains its own cloned
+    ///   `Rc<PinnedTimespec>` keyed by the timeout SQE's tagged `user_data`
+    ///   until the `LinkTimeout`'s own CQE is reaped (or a cancelled chain is
+    ///   drained before submission, or ring teardown drops all `IoUring`
+    ///   instances strictly before `SourceMap`). Dropping or reconfiguring the
+    ///   main `Source` early (including after a partial kernel submit under
+    ///   OOM) therefore cannot run this destructor while `self.ptr` is still
+    ///   referenced by an SQE.
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.ptr.as_ptr()));
@@ -729,7 +740,7 @@ pub(crate) struct InnerSource {
     /// Whether blocking I/O completion should wake a latency-sensitive executor.
     pub(crate) latency_sensitive: bool,
 
-    pub(crate) timeout: Option<PinnedTimespec>,
+    pub(crate) timeout: Option<Rc<PinnedTimespec>>,
 
     pub(crate) enqueued: Option<EnqueuedSource>,
 
@@ -783,24 +794,32 @@ impl Source {
         }
     }
 
+    /// Configures a linked timeout duration for this source, returning any
+    /// previously configured duration.
+    ///
+    /// Panics if the source is currently enqueued so `InnerSource::timeout`
+    /// stays synchronized with whether a linked timeout was queued (and
+    /// whether `ECANCELED` should be transmuted to `ETIMEDOUT`). Any
+    /// previously queued `IORING_OP_LINK_TIMEOUT` keeps its own cloned
+    /// `Rc<PinnedTimespec>` in `SourceMap` until its own CQE retires, so
+    /// re-calling `set_timeout` after the main operation completes cannot free
+    /// an in-flight timespec.
     pub(crate) fn set_timeout(&self, d: Duration) -> Option<Duration> {
         let mut inner = self.inner.borrow_mut();
         assert!(
             inner.enqueued.is_none(),
             "cannot modify timeout while source is enqueued"
         );
-        let old = inner.timeout.replace(PinnedTimespec::from_duration(d));
-        old.map(Duration::from)
+        let old = inner
+            .timeout
+            .replace(Rc::new(PinnedTimespec::from_duration(d)));
+        old.map(|ts| ts.as_duration())
     }
 
-    /// Returns the raw pointer to this source's heap-pinned linked timeout
+    /// Returns a shared handle to this source's heap-pinned linked timeout
     /// timespec, if one is configured.
-    pub(super) fn timeout_ptr(&self) -> Option<*const KernelTimespec> {
-        self.inner
-            .borrow()
-            .timeout
-            .as_ref()
-            .map(PinnedTimespec::as_raw_ptr)
+    pub(super) fn timeout_rc(&self) -> Option<Rc<PinnedTimespec>> {
+        self.inner.borrow().timeout.clone()
     }
 
     pub(crate) fn source_type(&self) -> Ref<'_, SourceType> {
@@ -1182,12 +1201,18 @@ mod tests {
     }
 
     /// `PinnedTimespec`'s raw pointer stays valid under Stacked Borrows and
-    /// Tree Borrows across later `RefCell<InnerSource>` mutable borrows, and
-    /// preserves niche optimization for `Option<PinnedTimespec>`.
+    /// Tree Borrows across later `RefCell<InnerSource>` mutable borrows,
+    /// `set_timeout` replacement, and `Source::drop` while a cloned
+    /// `Rc<PinnedTimespec>` is held, and preserves niche optimization for
+    /// `Option<PinnedTimespec>` and `Option<Rc<PinnedTimespec>>`.
     #[test]
     fn pinned_timespec_pointer_survives_inner_source_mutable_borrows() {
         assert_eq!(
             std::mem::size_of::<Option<PinnedTimespec>>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<std::rc::Rc<PinnedTimespec>>>(),
             std::mem::size_of::<usize>()
         );
         assert_eq!(
@@ -1202,14 +1227,15 @@ mod tests {
             None,
             None,
         );
-        assert!(source.timeout_ptr().is_none());
+        assert!(source.timeout_rc().is_none());
         assert_eq!(source.set_timeout(Duration::from_millis(250)), None);
         assert_eq!(
             source.set_timeout(Duration::new(60, 123_456_789)),
             Some(Duration::from_millis(250))
         );
 
-        let ptr = source.timeout_ptr().expect("timeout must be set");
+        let held = source.timeout_rc().expect("timeout must be set");
+        let ptr = held.as_raw_ptr();
         {
             let mut inner = source.inner.borrow_mut();
             inner.wakers.result = Some(Ok(0));
@@ -1217,9 +1243,16 @@ mod tests {
         }
         source.add_waiter_single(std::task::Waker::noop());
 
+        assert_eq!(
+            source.set_timeout(Duration::from_secs(5)),
+            Some(Duration::new(60, 123_456_789))
+        );
+        drop(source);
+
         let ts = unsafe { std::ptr::read(ptr) };
         assert_eq!(ts.tv_sec, 60);
         assert_eq!(ts.tv_nsec, 123_456_789);
+        drop(held);
     }
 
     /// Both finite (`TimeoutSpec::Pinned`) and unbounded (`TimeoutSpec::Max`)

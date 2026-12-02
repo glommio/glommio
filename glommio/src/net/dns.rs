@@ -1233,4 +1233,142 @@ mod tests {
 
         assert_eq!(worker_cpus, initial_cpus);
     }
+
+    /// A slow DNS lookup gated inside the resolver neither blocks the pinned
+    /// executor core nor stalls sibling `Timer` tasks, and completes both
+    /// `lookup_host` and `TcpStream::connect` cleanly once unblocked.
+    #[cfg(not(miri))]
+    #[test]
+    fn slow_dns_allows_sibling_timers_to_tick_on_pinned_core() {
+        use futures_lite::{
+            future::zip,
+            io::{AsyncReadExt, AsyncWriteExt},
+        };
+
+        record_initial_affinity();
+        let placement = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
+            .ok()
+            .and_then(|mask| {
+                (0..nix::sched::CpuSet::count()).find(|&cpu| mask.is_set(cpu).unwrap_or(false))
+            })
+            .map_or(crate::Placement::Unbound, crate::Placement::Fixed);
+
+        crate::LocalExecutorBuilder::new(placement)
+            .spawn(move || async move {
+                let listener = crate::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let live_addr = listener.local_addr().unwrap();
+                let port = live_addr.port();
+
+                let lookup_entered = Arc::new(AtomicBool::new(false));
+                let lookup_done = Arc::new(AtomicBool::new(false));
+                let (lookup_tx, lookup_rx) = flume::bounded::<()>(1);
+                let lookup_task = {
+                    let _guard = set_test_resolver({
+                        let lookup_entered = Arc::clone(&lookup_entered);
+                        move |_, _| {
+                            lookup_entered.store(true, Ordering::SeqCst);
+                            let _ = lookup_rx.recv();
+                            Ok(vec![live_addr])
+                        }
+                    });
+                    let lookup_done = Arc::clone(&lookup_done);
+                    let task = crate::spawn_local(async move {
+                        let addrs: Vec<SocketAddr> = lookup_host(("gated-lookup.test", port))
+                            .await
+                            .unwrap()
+                            .collect();
+                        lookup_done.store(true, Ordering::SeqCst);
+                        addrs
+                    });
+                    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !lookup_entered.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < wait_deadline,
+                            "gated lookup_host resolver never started"
+                        );
+                        crate::timer::Timer::new(Duration::from_millis(1)).await;
+                    }
+                    task
+                };
+
+                let mut lookup_ticks = 0usize;
+                for _ in 0..5 {
+                    assert!(
+                        !lookup_done.load(Ordering::SeqCst),
+                        "lookup_host finished before gate was released"
+                    );
+                    crate::timer::Timer::new(Duration::from_millis(2)).await;
+                    lookup_ticks += 1;
+                }
+                assert_eq!(lookup_ticks, 5);
+
+                lookup_tx.send(()).unwrap();
+                let resolved = lookup_task.await;
+                assert_eq!(resolved, vec![live_addr]);
+                assert!(lookup_done.load(Ordering::SeqCst));
+
+                let connect_entered = Arc::new(AtomicBool::new(false));
+                let connect_done = Arc::new(AtomicBool::new(false));
+                let (connect_tx, connect_rx) = flume::bounded::<()>(1);
+                let connect_task = {
+                    let _guard = set_test_resolver({
+                        let connect_entered = Arc::clone(&connect_entered);
+                        move |_, _| {
+                            connect_entered.store(true, Ordering::SeqCst);
+                            let _ = connect_rx.recv();
+                            Ok(vec![live_addr])
+                        }
+                    });
+                    let connect_done = Arc::clone(&connect_done);
+                    let task = crate::spawn_local(async move {
+                        let stream = crate::net::TcpStream::connect(("gated-connect.test", port))
+                            .await
+                            .unwrap();
+                        connect_done.store(true, Ordering::SeqCst);
+                        stream
+                    });
+                    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !connect_entered.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < wait_deadline,
+                            "gated TcpStream::connect resolver never started"
+                        );
+                        crate::timer::Timer::new(Duration::from_millis(1)).await;
+                    }
+                    task
+                };
+
+                let sibling_ticks = std::rc::Rc::new(std::cell::Cell::new(0usize));
+                let sibling = crate::spawn_local({
+                    let sibling_ticks = std::rc::Rc::clone(&sibling_ticks);
+                    let connect_done = Arc::clone(&connect_done);
+                    async move {
+                        for _ in 0..5 {
+                            assert!(
+                                !connect_done.load(Ordering::SeqCst),
+                                "TcpStream::connect finished before DNS gate was released"
+                            );
+                            crate::timer::Timer::new(Duration::from_millis(2)).await;
+                            sibling_ticks.set(sibling_ticks.get() + 1);
+                        }
+                    }
+                });
+                sibling.await;
+                assert_eq!(sibling_ticks.get(), 5);
+
+                connect_tx.send(()).unwrap();
+                let (server_res, mut client) = zip(listener.accept(), connect_task).await;
+                let mut server = server_res.unwrap();
+                assert!(connect_done.load(Ordering::SeqCst));
+                assert_eq!(client.peer_addr().unwrap(), live_addr);
+
+                client.write_all(b"ok").await.unwrap();
+                let mut buf = [0u8; 2];
+                server.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ok");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

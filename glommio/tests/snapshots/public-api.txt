@@ -2327,6 +2327,67 @@ pub async fn glommio::io::remove<P: core::convert::AsRef<std::path::Path>>(path:
 pub async fn glommio::io::rename<P: core::convert::AsRef<std::path::Path>, Q: core::convert::AsRef<std::path::Path>>(old_path: P, new_path: Q) -> glommio::Result<()>
 pub fn glommio::io::stdin() -> glommio::io::buffered_file_stream::Stdin
 pub mod glommio::net
+#[non_exhaustive] pub enum glommio::net::DnsError
+pub glommio::net::DnsError::NoNameservers
+pub glommio::net::DnsError::NoRecords
+pub glommio::net::DnsError::ServerFailure
+pub glommio::net::DnsError::ServerFailure::rcode: u16
+pub glommio::net::DnsError::ServerFailure::server: core::net::socket_addr::SocketAddr
+pub glommio::net::DnsError::Timeout
+impl core::clone::Clone for glommio::net::DnsError
+pub fn glommio::net::DnsError::clone(&self) -> glommio::net::DnsError
+impl core::cmp::Eq for glommio::net::DnsError
+impl core::cmp::PartialEq for glommio::net::DnsError
+pub fn glommio::net::DnsError::eq(&self, other: &glommio::net::DnsError) -> bool
+impl core::error::Error for glommio::net::DnsError
+impl core::fmt::Debug for glommio::net::DnsError
+pub fn glommio::net::DnsError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for glommio::net::DnsError
+pub fn glommio::net::DnsError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for glommio::net::DnsError
+impl core::marker::Freeze for glommio::net::DnsError
+impl core::marker::Send for glommio::net::DnsError
+impl core::marker::Sync for glommio::net::DnsError
+impl core::marker::Unpin for glommio::net::DnsError
+impl core::marker::UnsafeUnpin for glommio::net::DnsError
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::net::DnsError
+impl core::panic::unwind_safe::UnwindSafe for glommio::net::DnsError
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::net::DnsError where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::net::DnsError where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::net::DnsError where U: core::convert::From<T>
+pub fn glommio::net::DnsError::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::net::DnsError where U: core::convert::Into<T>
+pub type glommio::net::DnsError::Error = core::convert::Infallible
+pub fn glommio::net::DnsError::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::net::DnsError where U: core::convert::TryFrom<T>
+pub type glommio::net::DnsError::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::net::DnsError::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for glommio::net::DnsError where T: core::clone::Clone
+pub type glommio::net::DnsError::Owned = T
+pub fn glommio::net::DnsError::clone_into(&self, target: &mut T)
+pub fn glommio::net::DnsError::to_owned(&self) -> T
+impl<T> alloc::string::ToString for glommio::net::DnsError where T: core::fmt::Display + ?core::marker::Sized
+pub fn glommio::net::DnsError::to_string(&self) -> alloc::string::String
+impl<T> core::any::Any for glommio::net::DnsError where T: 'static + ?core::marker::Sized
+pub fn glommio::net::DnsError::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::net::DnsError where T: ?core::marker::Sized
+pub fn glommio::net::DnsError::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::net::DnsError where T: ?core::marker::Sized
+pub fn glommio::net::DnsError::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for glommio::net::DnsError where T: core::clone::Clone
+pub unsafe fn glommio::net::DnsError::clone_to_uninit(&self, dest: *mut u8)
+impl<T> core::convert::From<T> for glommio::net::DnsError
+pub fn glommio::net::DnsError::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::net::DnsError
+pub type glommio::net::DnsError::Init = T
+pub const glommio::net::DnsError::ALIGN: usize
+pub unsafe fn glommio::net::DnsError::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::net::DnsError::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::net::DnsError::drop(ptr: usize)
+pub unsafe fn glommio::net::DnsError::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::net::DnsError
+impl<T> tracing::instrument::WithSubscriber for glommio::net::DnsError
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::DnsError where T: ?core::marker::Sized
 pub struct glommio::net::AcceptedTcpStream
 impl glommio::net::AcceptedTcpStream
 pub fn glommio::net::AcceptedTcpStream::bind_to_executor(self) -> glommio::net::TcpStream
@@ -2429,14 +2490,14 @@ impl<T> tracing::instrument::WithSubscriber for glommio::net::AcceptedUnixStream
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::AcceptedUnixStream where T: ?core::marker::Sized
 pub struct glommio::net::DnsConfig
 impl glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::attempts(self, attempts: usize) -> Self
+pub fn glommio::net::DnsConfig::cache_capacity(self, capacity: usize) -> Self
 pub fn glommio::net::DnsConfig::custom<I>(nameservers: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = core::net::socket_addr::SocketAddr>
+pub fn glommio::net::DnsConfig::ndots(self, ndots: u8) -> Self
+pub fn glommio::net::DnsConfig::search_domains<I, S>(self, domains: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::Into<alloc::string::String>
 pub fn glommio::net::DnsConfig::system() -> Self
-pub fn glommio::net::DnsConfig::with_attempts(self, attempts: usize) -> Self
-pub fn glommio::net::DnsConfig::with_cache_capacity(self, capacity: usize) -> Self
-pub fn glommio::net::DnsConfig::with_ndots(self, ndots: u8) -> Self
-pub fn glommio::net::DnsConfig::with_search_domains<I, S>(self, domains: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::Into<alloc::string::String>
-pub fn glommio::net::DnsConfig::with_timeout(self, timeout: core::time::Duration) -> Self
-pub fn glommio::net::DnsConfig::with_use_hosts_file(self, enabled: bool) -> Self
+pub fn glommio::net::DnsConfig::timeout(self, timeout: core::time::Duration) -> Self
+pub fn glommio::net::DnsConfig::use_hosts_file(self, enabled: bool) -> Self
 impl core::clone::Clone for glommio::net::DnsConfig
 pub fn glommio::net::DnsConfig::clone(&self) -> glommio::net::DnsConfig
 impl core::cmp::Eq for glommio::net::DnsConfig

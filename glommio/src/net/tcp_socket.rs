@@ -39,6 +39,246 @@ use std::{
 
 use crate::Result;
 
+/// Parameters for TCP keepalive probes (`SO_KEEPALIVE`, `TCP_KEEPIDLE`,
+/// `TCP_KEEPINTVL`, and `TCP_KEEPCNT`).
+///
+/// Pass `Some(keepalive)` to [`TcpStream::set_keepalive`],
+/// [`TcpWriteHalf::set_keepalive`], [`TcpListener::set_keepalive`], or
+/// [`TcpListenerBuilder::keepalive`] to enable keepalive probes, or `None` to
+/// disable `SO_KEEPALIVE`.
+///
+/// Any parameter left unset (`None`) preserves the socket's existing kernel
+/// setting (the OS default on a fresh socket). Linux enforces whole-second
+/// granularity for `TCP_KEEPIDLE` and `TCP_KEEPINTVL`, rejecting values below
+/// 1 second or above the kernel's configured limits with `EINVAL`
+/// ([`io::ErrorKind::InvalidInput`]).
+///
+/// # Examples
+///
+/// ```
+/// use glommio::net::TcpKeepalive;
+/// use std::time::Duration;
+///
+/// let keepalive = TcpKeepalive::new()
+///     .with_time(Duration::from_secs(60))
+///     .with_interval(Duration::from_secs(10))
+///     .with_retries(5);
+/// assert_eq!(keepalive.time(), Some(Duration::from_secs(60)));
+/// assert_eq!(keepalive.interval(), Some(Duration::from_secs(10)));
+/// assert_eq!(keepalive.retries(), Some(5));
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TcpKeepalive {
+    time: Option<Duration>,
+    interval: Option<Duration>,
+    retries: Option<u32>,
+}
+
+impl TcpKeepalive {
+    /// Creates an empty keepalive configuration that enables `SO_KEEPALIVE`
+    /// using the socket's existing kernel parameters.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            time: None,
+            interval: None,
+            retries: None,
+        }
+    }
+
+    /// Sets the idle duration before the first keepalive probe is sent
+    /// (`TCP_KEEPIDLE`).
+    ///
+    /// Linux measures this option in whole seconds; sub-second parts are
+    /// truncated, and durations shorter than 1 second are rejected with
+    /// [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub const fn with_time(mut self, time: Duration) -> Self {
+        self.time = Some(time);
+        self
+    }
+
+    /// Sets the interval between consecutive keepalive probes
+    /// (`TCP_KEEPINTVL`).
+    ///
+    /// Linux measures this option in whole seconds; sub-second parts are
+    /// truncated, and durations shorter than 1 second are rejected with
+    /// [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub const fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = Some(interval);
+        self
+    }
+
+    /// Sets the number of unacknowledged keepalive probes before the
+    /// connection is dropped (`TCP_KEEPCNT`).
+    ///
+    /// Zero is rejected with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub const fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = Some(retries);
+        self
+    }
+
+    /// Returns the configured idle duration (`TCP_KEEPIDLE`), if set.
+    pub const fn time(&self) -> Option<Duration> {
+        self.time
+    }
+
+    /// Returns the configured probe interval (`TCP_KEEPINTVL`), if set.
+    pub const fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    /// Returns the configured probe retry count (`TCP_KEEPCNT`), if set.
+    pub const fn retries(&self) -> Option<u32> {
+        self.retries
+    }
+}
+
+/// Validates every configured field of `keepalive` before touching socket
+/// state, converting durations to positive whole-second `c_int` values and
+/// retry counts to positive `c_int` values.
+pub(crate) fn validate_tcp_keepalive(
+    keepalive: TcpKeepalive,
+) -> io::Result<(
+    Option<libc::c_int>,
+    Option<libc::c_int>,
+    Option<libc::c_int>,
+)> {
+    let parse_secs = |dur: Duration, label: &str| -> io::Result<libc::c_int> {
+        let secs = dur.as_secs();
+        if secs == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("TCP keepalive {label} must be at least 1 second"),
+            ));
+        }
+        libc::c_int::try_from(secs).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("TCP keepalive {label} exceeds maximum supported value"),
+            )
+        })
+    };
+
+    let time = keepalive
+        .time
+        .map(|d| parse_secs(d, "time"))
+        .transpose()?;
+    let interval = keepalive
+        .interval
+        .map(|d| parse_secs(d, "interval"))
+        .transpose()?;
+    let retries = keepalive
+        .retries
+        .map(|r| {
+            if r == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TCP keepalive retries must be at least 1",
+                ));
+            }
+            libc::c_int::try_from(r).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TCP keepalive retries exceeds maximum supported value",
+                )
+            })
+        })
+        .transpose()?;
+
+    Ok((time, interval, retries))
+}
+
+fn set_sockopt_int(
+    fd: BorrowedFd<'_>,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    let ret = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            name,
+            (&value as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn get_sockopt_int(
+    fd: BorrowedFd<'_>,
+    level: libc::c_int,
+    name: libc::c_int,
+) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            level,
+            name,
+            (&mut value as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if ret == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Applies or disables `SO_KEEPALIVE` and its TCP parameters on `fd`.
+///
+/// Validates all parameters up front and sets `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
+/// and `TCP_KEEPCNT` before enabling `SO_KEEPALIVE` so a rejected parameter
+/// never leaves `SO_KEEPALIVE` unexpectedly turned on.
+pub(crate) fn set_tcp_keepalive(
+    fd: BorrowedFd<'_>,
+    keepalive: Option<TcpKeepalive>,
+) -> io::Result<()> {
+    let Some(keepalive) = keepalive else {
+        return set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0);
+    };
+
+    let (time, interval, retries) = validate_tcp_keepalive(keepalive)?;
+    if let Some(secs) = time {
+        set_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, secs)?;
+    }
+    if let Some(secs) = interval {
+        set_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, secs)?;
+    }
+    if let Some(cnt) = retries {
+        set_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt)?;
+    }
+    set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)
+}
+
+/// Queries `SO_KEEPALIVE` on `fd`, returning `Ok(None)` when disabled or
+/// `Ok(Some(TcpKeepalive))` populated with the active kernel parameters.
+pub(crate) fn get_tcp_keepalive(fd: BorrowedFd<'_>) -> io::Result<Option<TcpKeepalive>> {
+    if get_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE)? == 0 {
+        return Ok(None);
+    }
+    let idle = get_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)?;
+    let interval = get_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)?;
+    let retries = get_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)?;
+    Ok(Some(
+        TcpKeepalive::new()
+            .with_time(Duration::from_secs(idle as u64))
+            .with_interval(Duration::from_secs(interval as u64))
+            .with_retries(retries as u32),
+    ))
+}
+
 #[derive(Debug)]
 /// A TCP socket server, listening for connections.
 ///
@@ -116,6 +356,7 @@ pub struct TcpListenerBuilder {
     reuse_port: bool,
     reuse_address: bool,
     backlog: u32,
+    keepalive: Option<TcpKeepalive>,
 }
 
 impl Default for TcpListenerBuilder {
@@ -132,6 +373,7 @@ impl TcpListenerBuilder {
             reuse_port: true,
             reuse_address: true,
             backlog: 1024,
+            keepalive: None,
         }
     }
 
@@ -175,6 +417,16 @@ impl TcpListenerBuilder {
         self
     }
 
+    /// TCP keepalive configuration to set on the listening socket before
+    /// `listen(2)`, inherited by every connection accepted from it on Linux.
+    ///
+    /// Off (`None`) by default.
+    #[must_use = "the builder does nothing until it is bound"]
+    pub fn keepalive(mut self, keepalive: Option<TcpKeepalive>) -> Self {
+        self.keepalive = keepalive;
+        self
+    }
+
     /// Creates a TCP listener bound to `addr` with these options.
     ///
     /// Binding with port number 0 will request an available port from the OS.
@@ -183,6 +435,9 @@ impl TcpListenerBuilder {
     /// The socket is non-blocking whatever the options, since an accept is
     /// first tried directly and a blocking one would park the executor.
     pub fn bind<A: ToSocketAddrs>(&self, addr: A) -> Result<TcpListener> {
+        if let Some(keepalive) = self.keepalive {
+            validate_tcp_keepalive(keepalive)?;
+        }
         let addr = addr
             .to_socket_addrs()?
             .next()
@@ -197,6 +452,9 @@ impl TcpListenerBuilder {
         let addr = socket2::SockAddr::from(addr);
         sk.set_reuse_port(self.reuse_port)?;
         sk.set_reuse_address(self.reuse_address)?;
+        if let Some(keepalive) = self.keepalive {
+            set_tcp_keepalive(sk.as_fd(), Some(keepalive))?;
+        }
         sk.set_nonblocking(true)?;
         sk.bind(&addr)?;
         sk.listen(i32::try_from(self.backlog).unwrap_or(i32::MAX))?;
@@ -500,6 +758,20 @@ impl TcpListener {
     /// ```
     pub fn set_ttl(&self, ttl: u32) -> Result<()> {
         Ok(self.listener.set_ttl(ttl)?)
+    }
+
+    /// Enables or disables TCP keepalive probes on this listening socket.
+    ///
+    /// On Linux, connections subsequently accepted from this listener inherit
+    /// these keepalive settings. Passing `None` disables `SO_KEEPALIVE`.
+    pub fn set_keepalive(&self, keepalive: Option<TcpKeepalive>) -> Result<()> {
+        Ok(set_tcp_keepalive(self.listener.as_fd(), keepalive)?)
+    }
+
+    /// Returns the active TCP keepalive configuration on this listening
+    /// socket, or `None` if `SO_KEEPALIVE` is disabled.
+    pub fn keepalive(&self) -> Result<Option<TcpKeepalive>> {
+        Ok(get_tcp_keepalive(self.listener.as_fd())?)
     }
 }
 
@@ -988,6 +1260,51 @@ impl<B: RxBuf> TcpStream<B> {
         Ok(self.stream.stream().set_ttl(ttl)?)
     }
 
+    /// Enables or disables TCP keepalive probes (`SO_KEEPALIVE`) and
+    /// optionally configures `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and
+    /// `TCP_KEEPCNT` on this socket.
+    ///
+    /// Passing `None` disables `SO_KEEPALIVE`. Passing `Some(keepalive)`
+    /// validates every specified parameter up front, applies the TCP probe
+    /// parameters before enabling `SO_KEEPALIVE`, and fails with
+    /// [`io::ErrorKind::InvalidInput`] without enabling `SO_KEEPALIVE` if any
+    /// parameter is rejected.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use glommio::{
+    ///     net::{TcpKeepalive, TcpStream},
+    ///     LocalExecutor,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// let ex = LocalExecutor::default();
+    /// ex.run(async move {
+    ///     let stream = TcpStream::connect("127.0.0.1:10000").await.unwrap();
+    ///     let ka = TcpKeepalive::new()
+    ///         .with_time(Duration::from_secs(60))
+    ///         .with_interval(Duration::from_secs(10))
+    ///         .with_retries(5);
+    ///     stream.set_keepalive(Some(ka)).unwrap();
+    ///     assert_eq!(stream.keepalive().unwrap(), Some(ka));
+    ///     stream.set_keepalive(None).unwrap();
+    ///     assert_eq!(stream.keepalive().unwrap(), None);
+    /// });
+    /// ```
+    pub fn set_keepalive(&self, keepalive: Option<TcpKeepalive>) -> Result<()> {
+        Ok(set_tcp_keepalive(self.stream.stream().as_fd(), keepalive)?)
+    }
+
+    /// Returns the active TCP keepalive configuration on this socket, or
+    /// `None` if `SO_KEEPALIVE` is disabled.
+    ///
+    /// When `SO_KEEPALIVE` is enabled, the returned [`TcpKeepalive`] is
+    /// populated with the kernel's current `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
+    /// and `TCP_KEEPCNT` values.
+    pub fn keepalive(&self) -> Result<Option<TcpKeepalive>> {
+        Ok(get_tcp_keepalive(self.stream.stream().as_fd())?)
+    }
+
     /// Receives data on the socket from the remote address to which it is
     /// connected, without removing that data from the queue.
     ///
@@ -1440,6 +1757,18 @@ impl TcpWriteHalf {
     /// Returns `IP_TTL`.
     pub fn ttl(&self) -> Result<u32> {
         self.stream.stream().ttl().map_err(Into::into)
+    }
+
+    /// Enables or disables TCP keepalive probes, as
+    /// [`TcpStream::set_keepalive`] does.
+    pub fn set_keepalive(&self, keepalive: Option<TcpKeepalive>) -> Result<()> {
+        Ok(set_tcp_keepalive(self.stream.stream().as_fd(), keepalive)?)
+    }
+
+    /// Returns the active TCP keepalive configuration, or `None` if
+    /// `SO_KEEPALIVE` is disabled.
+    pub fn keepalive(&self) -> Result<Option<TcpKeepalive>> {
+        Ok(get_tcp_keepalive(self.stream.stream().as_fd())?)
     }
 
     /// Returns the socket address of the remote peer.
@@ -4662,5 +4991,116 @@ mod tests {
                     "leaked provided buffers after ENOBUFS drop"
                 );
             });
+    }
+
+    /// Enabling, inspecting, updating, and disabling `SO_KEEPALIVE` through
+    /// `TcpStream` and `TcpWriteHalf` round-trips kernel parameters accurately.
+    #[test]
+    fn tcp_stream_and_write_half_keepalive_round_trip() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let _accepted = listener.accept().await.unwrap();
+
+            assert_eq!(stream.keepalive().unwrap(), None);
+
+            stream.set_keepalive(Some(TcpKeepalive::new())).unwrap();
+            let defaults = stream.keepalive().unwrap().expect("keepalive enabled");
+            assert!(defaults.time().unwrap() >= Duration::from_secs(1));
+            assert!(defaults.interval().unwrap() >= Duration::from_secs(1));
+            assert!(defaults.retries().unwrap() >= 1);
+
+            let custom = TcpKeepalive::new()
+                .with_time(Duration::from_secs(42))
+                .with_interval(Duration::from_secs(7))
+                .with_retries(4);
+            stream.set_keepalive(Some(custom)).unwrap();
+            assert_eq!(stream.keepalive().unwrap(), Some(custom));
+
+            let (_rx, tx) = stream.split();
+            assert_eq!(tx.keepalive().unwrap(), Some(custom));
+            let updated = TcpKeepalive::new()
+                .with_time(Duration::from_secs(90))
+                .with_interval(Duration::from_secs(15))
+                .with_retries(3);
+            tx.set_keepalive(Some(updated)).unwrap();
+            assert_eq!(tx.keepalive().unwrap(), Some(updated));
+            tx.set_keepalive(None).unwrap();
+            assert_eq!(tx.keepalive().unwrap(), None);
+        });
+    }
+
+    /// Invalid keepalive parameters (zero, sub-second, overflow, or exceeding
+    /// Linux kernel bounds) fail with `InvalidInput` and never leave
+    /// `SO_KEEPALIVE` unexpectedly enabled on a socket that had it disabled.
+    #[test]
+    fn tcp_keepalive_rejects_invalid_params_without_enabling() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let _accepted = listener.accept().await.unwrap();
+
+            let invalid_cases = [
+                TcpKeepalive::new().with_time(Duration::ZERO),
+                TcpKeepalive::new().with_time(Duration::from_millis(500)),
+                TcpKeepalive::new().with_time(Duration::MAX),
+                TcpKeepalive::new().with_interval(Duration::ZERO),
+                TcpKeepalive::new().with_interval(Duration::from_millis(999)),
+                TcpKeepalive::new().with_interval(Duration::MAX),
+                TcpKeepalive::new().with_retries(0),
+                TcpKeepalive::new().with_retries(u32::MAX),
+                TcpKeepalive::new()
+                    .with_time(Duration::from_secs(30))
+                    .with_retries(1000),
+            ];
+
+            for case in invalid_cases {
+                let err = stream.set_keepalive(Some(case)).unwrap_err();
+                let io_err: io::Error = err.into();
+                assert_eq!(
+                    io_err.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "expected InvalidInput for {case:?}, got {io_err:?}"
+                );
+                assert_eq!(
+                    stream.keepalive().unwrap(),
+                    None,
+                    "failed set_keepalive({case:?}) left SO_KEEPALIVE enabled"
+                );
+            }
+        });
+    }
+
+    /// Keepalive configured via `TcpListenerBuilder::keepalive` and
+    /// `TcpListener::set_keepalive` is readable on the listener and inherited
+    /// by accepted connections on Linux.
+    #[test]
+    fn tcp_listener_keepalive_inherited_by_accepted_stream() {
+        test_executor!(async move {
+            let ka = TcpKeepalive::new()
+                .with_time(Duration::from_secs(35))
+                .with_interval(Duration::from_secs(6))
+                .with_retries(4);
+            let listener = TcpListenerBuilder::new()
+                .keepalive(Some(ka))
+                .bind("127.0.0.1:0")
+                .unwrap();
+            assert_eq!(listener.keepalive().unwrap(), Some(ka));
+
+            let addr = listener.local_addr().unwrap();
+            let _client = TcpStream::connect(addr).await.unwrap();
+            let accepted = listener.accept().await.unwrap();
+            assert_eq!(accepted.keepalive().unwrap(), Some(ka));
+
+            listener.set_keepalive(None).unwrap();
+            assert_eq!(listener.keepalive().unwrap(), None);
+
+            let bad = TcpListenerBuilder::new()
+                .keepalive(Some(TcpKeepalive::new().with_retries(0)))
+                .bind("127.0.0.1:0");
+            assert!(bad.is_err());
+        });
     }
 }

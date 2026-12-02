@@ -218,7 +218,8 @@ mod unix;
 pub use self::{
     stream::{Buffered, NonBuffered, OwnedRxBuf, Preallocated, RxBuf},
     tcp_socket::{
-        AcceptedTcpStream, TcpListener, TcpListenerBuilder, TcpReadHalf, TcpStream, TcpWriteHalf,
+        AcceptedTcpStream, TcpKeepalive, TcpListener, TcpListenerBuilder, TcpReadHalf, TcpStream,
+        TcpWriteHalf,
     },
     udp_socket::UdpSocket,
     unix::{

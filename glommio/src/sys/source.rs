@@ -24,6 +24,7 @@ use std::{
     },
     path::Path,
     pin::Pin,
+    ptr::NonNull,
     rc::Rc,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -68,6 +69,49 @@ impl TryFrom<&Path> for NativePath {
     }
 }
 
+/// A heap-allocated socket address whose raw pointer remains valid across
+/// `RefCell<InnerSource>` borrows for the entire lifetime of an in-flight
+/// `IORING_OP_CONNECT` submission.
+///
+/// Storing the allocation behind [`NonNull`] instead of [`Box`] prevents
+/// Stacked Borrows retagging when `InnerSource` is borrowed mutably during
+/// cancellation or completion while the kernel still holds the address
+/// pointer.
+pub(crate) struct ConnectAddr {
+    ptr: NonNull<nix::sys::socket::SockaddrStorage>,
+    len: libc::socklen_t,
+}
+
+impl ConnectAddr {
+    pub(crate) fn new(addr: nix::sys::socket::SockaddrStorage) -> Self {
+        use nix::sys::socket::SockaddrLike;
+        let len = addr.len();
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(addr))) };
+        Self { ptr, len }
+    }
+
+    pub(crate) fn as_raw_parts(&self) -> (*const libc::sockaddr, libc::socklen_t) {
+        (self.ptr.as_ptr().cast::<libc::sockaddr>(), self.len)
+    }
+}
+
+impl fmt::Debug for ConnectAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectAddr")
+            .field("ptr", &self.ptr)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl Drop for ConnectAddr {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
 #[derive(Debug)]
 /// Clippy is unhappy with some of the fields on these enums never being read,
 /// but they are certainly used, and read by debug
@@ -103,7 +147,10 @@ pub(crate) enum SourceType {
     ForeignNotifier(u64, bool),
     Statx(Box<RefCell<Statx>>),
     Timeout(TimeSpec64, u32),
-    Connect(nix::sys::socket::SockaddrStorage),
+    /// A connect operation that optionally owns the connecting socket
+    /// descriptor until the kernel retires the SQE, preventing synchronous
+    /// `close(fd)` from racing with an in-flight `IORING_OP_CONNECT`.
+    Connect(Option<OwnedFd>, ConnectAddr),
     Accept(SockAddrStorage),
     Rename(NativePath, NativePath),
     CreateDir(NativePath),
@@ -588,6 +635,32 @@ impl Source {
         }
     }
 
+    /// Takes ownership of the connected socket descriptor after an owned
+    /// `IORING_OP_CONNECT` has retired successfully.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source is still enqueued in a ring, has not completed
+    /// with `Ok(_)`, is not a `Connect` source, or has no owned descriptor
+    /// attached.
+    pub(crate) fn take_connect_fd(&self) -> OwnedFd {
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            inner.enqueued.is_none(),
+            "cannot take connect fd while operation is still in flight"
+        );
+        assert!(
+            matches!(inner.wakers.result, Some(Ok(_))),
+            "cannot take connect fd from an incomplete or failed connect source"
+        );
+        match &mut inner.source_type {
+            SourceType::Connect(fd, _) => fd
+                .take()
+                .expect("connect source has no owned file descriptor"),
+            other => panic!("expected Connect source type, found {other:?}"),
+        }
+    }
+
     pub(crate) fn buffer(&self) -> Ref<'_, IoBuffer> {
         Ref::map(self.source_type(), |stype| match stype {
             SourceType::Read(_, Some(buffer)) => buffer,
@@ -775,6 +848,9 @@ impl Drop for Source {
             Some(EnqueuedSource { id, queue, status }) => match status {
                 EnqueuedStatus::Enqueued => {
                     *status = EnqueuedStatus::Canceled;
+                    if let SourceType::Connect(fd, _) = source_type {
+                        drop(fd.take());
+                    }
                 }
                 EnqueuedStatus::Dispatched => {
                     queue.borrow_mut().cancel_request(*id);
@@ -794,8 +870,9 @@ impl Drop for Source {
 
 #[cfg(test)]
 mod tests {
-    use super::Arrival;
-    use crate::sys::ProvidedBuffers;
+    use super::{Arrival, ConnectAddr, Source, SourceType};
+    use crate::{sys::ProvidedBuffers, IoRequirements};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     /// `Arrival::contiguous_run_end` caches the current contiguous run boundary
     /// across repeated short consumes within the run, validates lentness once
@@ -868,5 +945,39 @@ mod tests {
             contig_run_end: 0,
         };
         let _ = arrival.contiguous_run_end(&buffers, 0, 2);
+    }
+
+    /// `ConnectAddr`'s raw pointer stays valid under Stacked Borrows across
+    /// later `RefCell<InnerSource>` mutable borrows (as happen during
+    /// cancellation and completion while the kernel still reads the address).
+    #[test]
+    fn connect_addr_pointer_survives_inner_source_mutable_borrows() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+        let storage = nix::sys::socket::SockaddrStorage::from(addr);
+        let expected_len = nix::sys::socket::SockaddrLike::len(&storage);
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Connect(None, ConnectAddr::new(storage)),
+            None,
+            None,
+        );
+
+        let (ptr, len) = match &*source.source_type() {
+            SourceType::Connect(_, connect_addr) => connect_addr.as_raw_parts(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+        assert_eq!(len, expected_len);
+
+        {
+            let mut inner = source.inner.borrow_mut();
+            inner.wakers.result = Some(Ok(0));
+            if let SourceType::Connect(fd, _) = &mut inner.source_type {
+                assert!(fd.is_none());
+            }
+        }
+
+        let family = unsafe { (*ptr).sa_family };
+        assert_eq!(i32::from(family), libc::AF_INET);
     }
 }

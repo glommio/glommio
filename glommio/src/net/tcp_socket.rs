@@ -28,7 +28,7 @@ use std::{
     mem::MaybeUninit,
     net::{self, Shutdown, SocketAddr, ToSocketAddrs},
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
     },
     pin::Pin,
@@ -673,8 +673,9 @@ impl TcpStream {
             .ok_or_else(|| io::Error::other("empty address"))?;
         let socket = make_tcp_socket(&addr)?;
         let reactor = crate::executor().reactor();
-        let source = reactor.connect(socket.as_raw_fd(), SockaddrStorage::from(addr));
+        let source = reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr));
         source.collect_rw().await?;
+        let socket = Socket::from(source.take_connect_fd());
 
         Ok(TcpStream {
             stream: GlommioStream::from(socket),
@@ -720,10 +721,14 @@ impl TcpStream {
             .ok_or_else(|| io::Error::other("empty address"))?;
         let socket = make_tcp_socket(&addr)?;
         let reactor = crate::executor().reactor();
-        let source =
-            reactor.connect_timeout(socket.as_raw_fd(), SockaddrStorage::from(addr), duration);
+        let source = reactor.connect_owned_timeout(
+            OwnedFd::from(socket),
+            SockaddrStorage::from(addr),
+            duration,
+        );
 
         source.collect_rw().await?;
+        let socket = Socket::from(source.take_connect_fd());
 
         Ok(TcpStream {
             stream: GlommioStream::from(socket),

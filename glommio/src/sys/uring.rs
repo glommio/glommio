@@ -5,10 +5,7 @@
 //!
 use alloc::alloc::Layout;
 use log::warn;
-use nix::{
-    poll::PollFlags,
-    sys::socket::{SockaddrLike, SockaddrStorage},
-};
+use nix::{poll::PollFlags, sys::socket::SockaddrLike};
 use rlimit::Resource;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
@@ -61,7 +58,7 @@ enum UringOpDescriptor {
     Open(*const u8, libc::c_int, u32),
     Close,
     FDataSync,
-    Connect(*const SockaddrStorage),
+    Connect,
     LinkTimeout(*const crate::sys::KernelTimespec),
     Accept(*mut SockAddrStorage),
     Fallocate(u64, u64, libc::c_int),
@@ -566,8 +563,16 @@ where
             UringOpDescriptor::FDataSync => opcode::Fsync::new(fd)
                 .flags(types::FsyncFlags::DATASYNC)
                 .build(),
-            UringOpDescriptor::Connect(addr) => {
-                opcode::Connect::new(fd, (*addr).as_ptr(), (*addr).len()).build()
+            UringOpDescriptor::Connect => {
+                source_map.peek_source_mut(from_user_data(op.user_data), |src| {
+                    match &src.source_type {
+                        SourceType::Connect(_, addr) => {
+                            let (ptr, len) = addr.as_raw_parts();
+                            opcode::Connect::new(fd, ptr, len).build()
+                        }
+                        _ => unreachable!("Expected Connect source type"),
+                    }
+                })
             }
             UringOpDescriptor::LinkTimeout(timespec) => {
                 opcode::LinkTimeout::new(timespec as *const types::Timespec).build()
@@ -2991,14 +2996,15 @@ impl Reactor {
     }
 
     pub(crate) fn connect(&self, source: &Source) {
-        let op = match &*source.source_type() {
-            SourceType::Connect(addr) => UringOpDescriptor::Connect(addr as *const _),
-            x => panic!("Unexpected source type for connect: {:?}", x),
-        };
+        assert!(
+            matches!(&*source.source_type(), SourceType::Connect(_, _)),
+            "Unexpected source type for connect: {:?}",
+            &*source.source_type()
+        );
         queue_request_into_ring(
             &mut *self.ring_for_source(source),
             source,
-            op,
+            UringOpDescriptor::Connect,
             &mut self.source_map.borrow_mut(),
         );
     }
@@ -4015,7 +4021,7 @@ impl Reactor {
             SourceType::SockRecv(_)
             | SourceType::SockRecvMsg(_, _, _, _)
             | SourceType::Accept(_)
-            | SourceType::Connect(_) => self.latency_ring.borrow_mut(),
+            | SourceType::Connect(_, _) => self.latency_ring.borrow_mut(),
             SourceType::Invalid => {
                 unreachable!("called ring_for_source on invalid source")
             }
@@ -5897,6 +5903,135 @@ mod tests {
             ring.submit_one_event(&mut q.borrow_mut().submissions)
         );
         assert_eq!(0, ring.submit_sqes().unwrap());
+    }
+
+    /// Returns the `(st_dev, st_ino)` identity of an open file descriptor, or
+    /// `None` if `fd` is closed. Comparing identities instead of bare openness
+    /// stays deterministic even when parallel tests reuse a closed FD number.
+    fn fd_identity(fd: RawFd) -> Option<(u64, u64)> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+            let stat = unsafe { stat.assume_init() };
+            Some((stat.st_dev as u64, stat.st_ino as u64))
+        } else {
+            None
+        }
+    }
+
+    /// Dropping an unsubmitted (`Enqueued`) owned connect source closes its
+    /// descriptor immediately and drops any trailing `LinkTimeout` before it
+    /// reaches the ring.
+    #[test]
+    fn dropped_enqueued_connect_closes_fd_and_drops_link_timeout() {
+        use std::os::fd::AsRawFd;
+
+        let (mut ring, source_map) = ring_with_map();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let raw_fd = socket.as_raw_fd();
+        let orig_id = fd_identity(raw_fd).expect("fresh socket must be open");
+        let addr = nix::sys::socket::SockaddrStorage::from(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            1,
+        )));
+        let source = Source::new(
+            IoRequirements::default(),
+            raw_fd,
+            SourceType::Connect(
+                Some(OwnedFd::from(socket)),
+                crate::sys::source::ConnectAddr::new(addr),
+            ),
+            None,
+            None,
+        );
+        source.set_timeout(Duration::from_secs(60));
+        queue_request_into_ring(
+            &mut ring,
+            &source,
+            UringOpDescriptor::Connect,
+            &mut source_map.borrow_mut(),
+        );
+        assert_eq!(fd_identity(raw_fd), Some(orig_id));
+
+        drop(source);
+        assert_ne!(
+            fd_identity(raw_fd),
+            Some(orig_id),
+            "enqueued connect fd should close immediately on drop"
+        );
+
+        let q = ring.submission_queue();
+        assert_eq!(
+            Some(false),
+            ring.submit_one_event(&mut q.borrow_mut().submissions)
+        );
+        assert_eq!(0, ring.submit_sqes().unwrap());
+    }
+
+    /// Dropping a `Dispatched` owned connect source keeps the descriptor open
+    /// until the kernel retires its CQE, and closes it on retirement even if
+    /// the connect completed successfully before cancellation arrived.
+    #[test]
+    fn dropped_dispatched_connect_retains_fd_until_cqe_retirement() {
+        use std::os::fd::AsRawFd;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut ring, source_map) = ring_with_map();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let raw_fd = socket.as_raw_fd();
+        let orig_id = fd_identity(raw_fd).expect("fresh socket must be open");
+        let storage = nix::sys::socket::SockaddrStorage::from(addr);
+        let source = Source::new(
+            IoRequirements::default(),
+            raw_fd,
+            SourceType::Connect(
+                Some(OwnedFd::from(socket)),
+                crate::sys::source::ConnectAddr::new(storage),
+            ),
+            None,
+            None,
+        );
+        queue_request_into_ring(
+            &mut ring,
+            &source,
+            UringOpDescriptor::Connect,
+            &mut source_map.borrow_mut(),
+        );
+
+        let q = ring.submission_queue();
+        assert_eq!(
+            Some(true),
+            ring.submit_one_event(&mut q.borrow_mut().submissions)
+        );
+        assert_eq!(1, ring.submit_sqes().unwrap());
+
+        drop(source);
+        assert_eq!(
+            fd_identity(raw_fd),
+            Some(orig_id),
+            "dispatched connect fd must stay open until its CQE is reaped"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ring.in_kernel() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "connect and cancel CQEs did not retire in time"
+            );
+            ring.flush_cancellations(&mut 0);
+            let _ = ring.consume_submission_queue();
+            if ring.in_kernel() > 0 {
+                let _ = ring.ring.submit_and_wait(1);
+                ring.consume_completion_queue(&mut 0);
+            }
+        }
+        assert_ne!(
+            fd_identity(raw_fd),
+            Some(orig_id),
+            "abandoned connect fd must close once its CQE retires"
+        );
     }
 
     /// Without its timer, the eventfd write would run at once and preempt.

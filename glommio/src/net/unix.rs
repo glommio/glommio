@@ -19,7 +19,7 @@ use pin_project_lite::pin_project;
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{self, IoSlice},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     net::Shutdown,
     os::{
         fd::{AsFd, BorrowedFd},
@@ -511,6 +511,47 @@ impl<B: RxBuf> UnixStream<B> {
         self.stream.write_timeout()
     }
 
+    /// Writes every slice in `bufs` in order, looping until all bytes are sent
+    /// or an error occurs.
+    ///
+    /// Unlike [`AsyncWrite::poll_write_vectored`], which may perform a short
+    /// write, this method loops until every non-empty [`IoSlice`] has been
+    /// written. Empty slices anywhere in `bufs` are skipped, and an input with
+    /// no bytes returns `Ok(())` immediately without issuing a syscall.
+    ///
+    /// The contents of `bufs` are unspecified after this method returns;
+    /// callers must not assume `bufs` can be re-passed to resume after an
+    /// error. On error or cancellation, an unknown prefix of the bytes may
+    /// have been written. Respects any timeout configured with
+    /// [`set_write_timeout`](Self::set_write_timeout) and returns
+    /// [`io::ErrorKind::WriteZero`] if the underlying write reports `Ok(0)`
+    /// while bytes remain.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not cancel-safe: if the future is dropped before
+    /// completion, an unknown prefix of `bufs` may already have been written
+    /// to the socket.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{net::UnixStream, LocalExecutor};
+    /// use std::io::IoSlice;
+    ///
+    /// let ex = LocalExecutor::default();
+    /// ex.run(async move {
+    ///     let (mut tx, _rx) = UnixStream::pair().unwrap();
+    ///     let header = 5u32.to_be_bytes();
+    ///     let body = b"hello";
+    ///     let mut bufs = [IoSlice::new(&header), IoSlice::new(body)];
+    ///     tx.write_all_vectored(&mut bufs).await.unwrap();
+    /// });
+    /// ```
+    pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.stream.write_all_vectored(bufs).await
+    }
+
     /// Shuts down the read, write, or both halves of this connection.
     pub async fn shutdown(&self, how: Shutdown) -> Result<()> {
         poll_fn(|cx| self.poll_shutdown(cx, how)).await
@@ -534,6 +575,148 @@ impl<B: RxBuf> UnixStream<B> {
     /// MSG_PEEK as a flag to the underlying recv system call.
     pub async fn peek(&self, buf: &mut [u8]) -> Result<usize> {
         self.stream.peek(buf).await.map_err(Into::into)
+    }
+
+    /// Polls for reading bytes directly into an uninitialized slice without
+    /// requiring the caller to zero-fill `buf` first.
+    ///
+    /// When this returns `Poll::Ready(Ok(n))`, `n <= buf.len()` and the first
+    /// `n` bytes (`buf[..n]`) are guaranteed to have been initialized by this
+    /// call. An empty `buf` returns `Poll::Ready(Ok(0))` immediately.
+    ///
+    /// Dropping or cancelling the polling future between polls, or passing a
+    /// different buffer on a subsequent poll, is always sound: `buf` is never
+    /// handed to an asynchronous `io_uring` submission.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_uninit(cx, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice and returns the
+    /// initialized prefix `&mut [u8]`.
+    ///
+    /// This is an inherent method on `UnixStream` (not part of [`AsyncRead`]).
+    /// An empty returned slice indicates end of stream (unless `buf` itself
+    /// was empty).
+    ///
+    /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
+    /// the returned prefix before exposing it as `&mut [u8]` under the
+    /// caller's exclusive borrow of `buf`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::io::AsyncWriteExt;
+    /// use glommio::{net::UnixStream, LocalExecutor};
+    /// use std::mem::MaybeUninit;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let (mut tx, mut rx) = UnixStream::pair().unwrap();
+    ///     tx.write_all(b"hello").await.unwrap();
+    ///
+    ///     let mut buf = [MaybeUninit::uninit(); 16];
+    ///     let got = rx.read_uninit(&mut buf).await.unwrap();
+    ///     assert!(!got.is_empty());
+    ///     assert!(b"hello".starts_with(got));
+    /// });
+    /// ```
+    pub async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        self.stream.read_uninit(buf).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s spare capacity without
+    /// zero-initializing it, advancing `buf.len()` on completion.
+    ///
+    /// This is an inherent method on `UnixStream` (not part of [`AsyncRead`]).
+    /// If `buf` has no spare capacity (`buf.len() == buf.capacity()`), reserves
+    /// room for at least 64 additional bytes before reading so that
+    /// `Poll::Ready(Ok(0))` unconditionally means end of stream. Pre-reserving
+    /// capacity with [`Vec::reserve`] avoids reallocation on the hot path.
+    pub fn poll_read_vec(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_vec(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity without
+    /// zero-initializing it, advancing `buf.len()` on completion.
+    ///
+    /// This is an inherent method on `UnixStream` (not part of [`AsyncRead`]).
+    /// If `buf` has no spare capacity (`buf.len() == buf.capacity()`), reserves
+    /// room for at least 64 additional bytes before reading so that `Ok(0)`
+    /// unconditionally means end of stream. Pre-reserving capacity with
+    /// [`Vec::reserve`] avoids reallocation on the hot path.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::io::AsyncWriteExt;
+    /// use glommio::{net::UnixStream, LocalExecutor};
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let (mut tx, mut rx) = UnixStream::pair().unwrap();
+    ///     tx.write_all(b"hello").await.unwrap();
+    ///     tx.close().await.unwrap();
+    ///
+    ///     let mut out = Vec::new();
+    ///     while rx.read_vec(&mut out).await.unwrap() > 0 {}
+    ///     assert_eq!(out, b"hello");
+    /// });
+    /// ```
+    pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_vec(cx, buf)).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s next uninitialized
+    /// writable chunk, advancing `buf` on completion.
+    ///
+    /// This is an inherent method on `UnixStream` (not part of [`AsyncRead`]).
+    /// Returns `Poll::Ready(Ok(0))` immediately when `buf` has no remaining
+    /// writable capacity.
+    #[cfg(feature = "bytes")]
+    pub fn poll_read_buf<T: bytes::BufMut + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_buf(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s next uninitialized writable chunk,
+    /// advancing `buf` on completion.
+    ///
+    /// This is an inherent method on `UnixStream` (not part of [`AsyncRead`]).
+    /// Returns `Ok(0)` immediately when `buf` has no remaining writable
+    /// capacity (or at end of stream).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytes::BytesMut;
+    /// use futures_lite::io::AsyncWriteExt;
+    /// use glommio::{net::UnixStream, LocalExecutor};
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let (mut tx, mut rx) = UnixStream::pair().unwrap();
+    ///     tx.write_all(b"hello").await.unwrap();
+    ///     tx.close().await.unwrap();
+    ///
+    ///     let mut out = BytesMut::new();
+    ///     while rx.read_buf(&mut out).await.unwrap() > 0 {}
+    ///     assert_eq!(&out[..], b"hello");
+    /// });
+    /// ```
+    #[cfg(feature = "bytes")]
+    pub async fn read_buf<T: bytes::BufMut + ?Sized>(&mut self, buf: &mut T) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_buf(cx, buf)).await
     }
 
     /// Returns the socket address of the remote peer of this Unix connection.
@@ -665,6 +848,70 @@ impl<B: RxBuf> UnixReadHalf<B> {
         self.stream.peek(buf).await.map_err(Into::into)
     }
 
+    /// Polls for reading bytes directly into an uninitialized slice, as
+    /// [`UnixStream::poll_read_uninit`] does.
+    pub fn poll_read_uninit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_uninit(cx, buf)
+    }
+
+    /// Reads bytes directly into an uninitialized slice, as
+    /// [`UnixStream::read_uninit`] does. This is an inherent method (not part
+    /// of [`AsyncRead`]).
+    ///
+    /// [`poll_read_uninit`](Self::poll_read_uninit) initializes every byte in
+    /// the returned prefix before exposing it as `&mut [u8]` under the
+    /// caller's exclusive borrow of `buf`.
+    pub async fn read_uninit<'a>(
+        &mut self,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        self.stream.read_uninit(buf).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s spare capacity (reserving
+    /// at least 64 bytes when full so `Poll::Ready(Ok(0))` unconditionally
+    /// means end of stream), as [`UnixStream::poll_read_vec`] does. This is an
+    /// inherent method (not part of [`AsyncRead`]).
+    pub fn poll_read_vec(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_vec(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s spare capacity (reserving at least 64
+    /// bytes when full so `Ok(0)` unconditionally means end of stream), as
+    /// [`UnixStream::read_vec`] does. This is an inherent method (not part of
+    /// [`AsyncRead`]).
+    pub async fn read_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_vec(cx, buf)).await
+    }
+
+    /// Polls for reading bytes directly into `buf`'s next writable chunk, as
+    /// [`UnixStream::poll_read_buf`] does. This is an inherent method (not part
+    /// of [`AsyncRead`]).
+    #[cfg(feature = "bytes")]
+    pub fn poll_read_buf<T: bytes::BufMut + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut T,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read_buf(cx, buf)
+    }
+
+    /// Reads bytes directly into `buf`'s next writable chunk, as
+    /// [`UnixStream::read_buf`] does. This is an inherent method (not part of
+    /// [`AsyncRead`]).
+    #[cfg(feature = "bytes")]
+    pub async fn read_buf<T: bytes::BufMut + ?Sized>(&mut self, buf: &mut T) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_read_buf(cx, buf)).await
+    }
+
     /// Returns the socket address of the remote peer.
     pub fn peer_addr(&self) -> Result<SocketAddr> {
         self.stream.stream().peer_addr().map_err(Into::into)
@@ -685,6 +932,16 @@ impl UnixWriteHalf {
     /// Returns the write timeout.
     pub fn write_timeout(&self) -> Option<Duration> {
         self.stream.write_timeout()
+    }
+
+    /// Writes every slice in `bufs` in order, as
+    /// [`UnixStream::write_all_vectored`] does.
+    ///
+    /// The contents of `bufs` are unspecified after this method returns. On
+    /// error or cancellation, an unknown prefix of the bytes may have been
+    /// written; this method is not cancel-safe.
+    pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.stream.write_all_vectored(bufs).await
     }
 
     /// Shuts down the write direction, so the peer reads end of file.
@@ -1733,6 +1990,127 @@ mod tests {
                 socket.local_addr().unwrap().as_abstract_name(),
                 Some(format!("{name}-dgram").as_bytes())
             );
+        });
+    }
+
+    /// `read_uninit`, `read_vec`, and (with `bytes`) `read_buf` work across
+    /// `UnixStream` and `UnixReadHalf`.
+    ///
+    /// `scratch` is pre-filled with initialized `0x55` sentinel bytes before
+    /// `read_uninit`, and `read_uninit` never writes uninitialized bytes into
+    /// the unread tail (`scratch[11..]`), so reading each tail element via
+    /// `MaybeUninit::assume_init` is sound.
+    #[test]
+    fn read_uninit_and_read_vec_unix_stream_and_half() {
+        test_executor!(async move {
+            let (mut writer, mut reader) = UnixStream::pair().unwrap();
+            writer.write_all(b"unix-uninit").await.unwrap();
+
+            let mut scratch = [MaybeUninit::new(0x55u8); 32];
+            let got = reader.read_uninit(&mut scratch).await.unwrap();
+            assert_eq!(got, b"unix-uninit");
+            for tail in &scratch[11..] {
+                assert_eq!(unsafe { tail.assume_init() }, 0x55);
+            }
+
+            let (mut rx, _tx) = reader.split();
+            writer.write_all(b"-vec").await.unwrap();
+            let mut v = Vec::with_capacity(16);
+            let n = rx.read_vec(&mut v).await.unwrap();
+            assert_eq!(n, 4);
+            assert_eq!(&v, b"-vec");
+
+            #[cfg(feature = "bytes")]
+            {
+                let mut bm = bytes::BytesMut::with_capacity(16);
+                writer.write_all(b"-buf").await.unwrap();
+                let n = rx.read_buf(&mut bm).await.unwrap();
+                assert_eq!(n, 4);
+                assert_eq!(&bm[..], b"-buf");
+            }
+
+            drop(writer);
+            assert!(rx.read_uninit(&mut scratch).await.unwrap().is_empty());
+        });
+    }
+
+    /// `UnixStream::write_all_vectored` and `UnixWriteHalf::write_all_vectored`
+    /// skip empty slices, handle large framed writes forcing partial writes,
+    /// honor write timeouts, and report `BrokenPipe` on a closed peer.
+    #[test]
+    fn unix_write_all_vectored_and_write_half_parity() {
+        test_executor!(async move {
+            let (mut tx, mut rx) = UnixStream::pair().unwrap();
+
+            tx.write_all_vectored(&mut []).await.unwrap();
+            tx.write_all_vectored(&mut [IoSlice::new(&[]), IoSlice::new(&[])])
+                .await
+                .unwrap();
+
+            let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 241) as u8).collect();
+            let header = (payload.len() as u32).to_be_bytes();
+            let expected_len = header.len() + payload.len();
+
+            let reader = crate::spawn_local(async move {
+                let mut got = Vec::with_capacity(expected_len * 2);
+                rx.read_to_end(&mut got).await.unwrap();
+                got
+            })
+            .detach();
+
+            let mut frame1 = [
+                IoSlice::new(&[]),
+                IoSlice::new(&header),
+                IoSlice::new(&[]),
+                IoSlice::new(&payload),
+                IoSlice::new(&[]),
+            ];
+            tx.write_all_vectored(&mut frame1).await.unwrap();
+
+            let (_rx_half, mut tx_half) = tx.split();
+            let mut frame2 = [IoSlice::new(&header), IoSlice::new(&payload)];
+            tx_half.write_all_vectored(&mut frame2).await.unwrap();
+            tx_half.close().await.unwrap();
+
+            let received = reader.await.unwrap();
+            assert_eq!(received.len(), expected_len * 2);
+            assert_eq!(&received[..4], &header);
+            assert_eq!(&received[4..expected_len], payload.as_slice());
+            assert_eq!(&received[expected_len..expected_len + 4], &header);
+            assert_eq!(&received[expected_len + 4..], payload.as_slice());
+        });
+    }
+
+    /// A Unix stream write timeout fires during `write_all_vectored` when the
+    /// peer does not drain the socket, and a closed peer fails with
+    /// `BrokenPipe`.
+    #[test]
+    fn unix_write_all_vectored_timeout_and_broken_pipe() {
+        test_executor!(async move {
+            let (mut tx, _stalled_rx) = UnixStream::pair().unwrap();
+            tx.set_write_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+
+            let header = [0x11u8; 4];
+            let body = vec![0x22u8; 128 * 1024];
+            let err = crate::timer::timeout(Duration::from_secs(5), async {
+                for _ in 0..64 {
+                    let mut bufs = [IoSlice::new(&header), IoSlice::new(&body)];
+                    if let Err(err) = tx.write_all_vectored(&mut bufs).await {
+                        return Ok(err);
+                    }
+                }
+                panic!("unix write_all_vectored never filled the send buffer");
+            })
+            .await
+            .expect("unix write_all_vectored write timeout never fired");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+
+            let (mut tx, rx) = UnixStream::pair().unwrap();
+            drop(rx);
+            let mut bufs = [IoSlice::new(b"hdr"), IoSlice::new(b"body")];
+            let err = tx.write_all_vectored(&mut bufs).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
         });
     }
 }

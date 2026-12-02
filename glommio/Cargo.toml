@@ -17,8 +17,12 @@ version.workspace = true
 # This is also documented in the README.md under "Supported Rust Versions"
 rust-version = "1.92"
 
+[package.metadata.docs.rs]
+features = ["bytes"]
+
 [features]
 bench                 = []
+bytes                 = ["dep:bytes"]
 debugging             = []
 default               = ["macros"]
 macros                = ["dep:glommio-macros"]
@@ -30,6 +34,7 @@ version-compatibility = []
 ahash                 = "0.8"
 backtrace             = { version = "0.3" }
 buddy-alloc           = "0.6"
+bytes                 = { version = "1", optional = true }
 crossbeam             = "0.8"
 enclose               = "1.2"
 flume                 = { version = "0.12", features = ["async"] }
@@ -189,6 +194,10 @@ name    = "timer_burst"
 harness           = false
 name              = "shared_channel_registry"
 required-features = ["bench"]
+
+[[bench]]
+harness = false
+name    = "tcp_datapath"
 
 [[example]]
 name = "pingpong_ladder"

@@ -628,3 +628,405 @@ fn two_tasks_peeking_an_armed_multishot_both_finish() {
         }
     });
 }
+
+/// Draining a multi-buffer bundled arrival in partial steps recycles each
+/// completed buffer monotonically while keeping `peek` and `read_uninit`
+/// strictly in order.
+#[test]
+fn direct_drain_partial_bundle_interleaved_with_peek_recycles_bids_monotonically() {
+    use std::mem::MaybeUninit;
+    executor(16, 64).run(async {
+        let (mut writer, mut reader) = pair(Preallocated::new(256)).await;
+        let payload: Vec<u8> = (0..512usize).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&payload).await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+
+        let initial_held = buffers_held();
+        assert!(
+            initial_held >= 8,
+            "expected at least 8 buffers held for 512 bytes, got {initial_held}"
+        );
+
+        let mut prev_held = initial_held;
+        let mut collected = Vec::with_capacity(payload.len());
+        while collected.len() < payload.len() {
+            let mut peek_buf = [0u8; 32];
+            let p = reader.peek(&mut peek_buf).await.unwrap();
+            assert!(p > 0);
+            assert_eq!(
+                &peek_buf[..p],
+                &payload[collected.len()..collected.len() + p]
+            );
+
+            let mut chunk = [MaybeUninit::new(0xAAu8); 70];
+            let got = reader.read_uninit(&mut chunk).await.unwrap();
+            let n = got.len();
+            assert!(n > 0);
+            collected.extend_from_slice(got);
+
+            for tail in &chunk[n..] {
+                assert_eq!(unsafe { tail.assume_init() }, 0xAA);
+            }
+
+            let held = buffers_held();
+            assert!(
+                held <= prev_held,
+                "buffers_held increased from {prev_held} to {held} while draining"
+            );
+            prev_held = held;
+        }
+        assert_eq!(collected, payload);
+        assert_eq!(buffers_held(), 0);
+    });
+}
+
+/// Dropping Stream A mid-drain after it has already recycled a front buffer
+/// must NOT double-return that buffer after Stream B has received live data
+/// into it.
+#[test]
+fn drop_mid_drain_after_recycling_does_not_corrupt_another_connection() {
+    use std::{mem::MaybeUninit, time::Instant};
+    executor(2, 64).run(async {
+        let (mut writer_a, mut reader_a) = pair(Preallocated::new(64)).await;
+
+        let msg_a: Vec<u8> = (0..128usize).map(|i| (i % 199) as u8).collect();
+        writer_a.write_all(&msg_a).await.unwrap();
+        let deadline_a = Instant::now() + Duration::from_secs(2);
+        while reader_a.multishot_queue_snapshot().0 < msg_a.len() {
+            assert!(
+                Instant::now() < deadline_a,
+                "timed out waiting for Stream A arrivals: snap_a={:?}, held={}",
+                reader_a.multishot_queue_snapshot(),
+                buffers_held(),
+            );
+            Timer::new(Duration::from_millis(5)).await;
+        }
+        let (queued_a, initial_bids_a, _, initial_ready_len) = reader_a.multishot_queue_snapshot();
+        assert_eq!(queued_a, msg_a.len());
+        assert_eq!(initial_bids_a.len(), 2, "128 bytes should hold 2 x 64B bids");
+        assert_eq!(buffers_held(), 2, "128 bytes should hold 2 x 64B buffers");
+
+        let mut part = [MaybeUninit::<u8>::uninit(); 64];
+        let part_init = reader_a.read_uninit(&mut part).await.unwrap();
+        assert_eq!(part_init, &msg_a[..64]);
+
+        let (rem_a, remaining_bids_a, front_returned_a, _) = reader_a.multishot_queue_snapshot();
+        assert_eq!(rem_a, 64);
+        let returned_count = initial_bids_a
+            .len()
+            .checked_sub(remaining_bids_a.len())
+            .expect("remaining bids cannot exceed initial bids");
+        assert_eq!(
+            returned_count, 1,
+            "first 64B buffer should have been recycled, got {returned_count}"
+        );
+        assert_eq!(remaining_bids_a.as_slice(), &initial_bids_a[1..]);
+        if initial_ready_len == 1 {
+            assert!(
+                front_returned_a >= 1,
+                "single bundled arrival should have returned_bids >= 1, got {front_returned_a}"
+            );
+        }
+        let returned_a = &initial_bids_a[..returned_count];
+        assert_eq!(
+            buffers_held(),
+            1,
+            "first 64B buffer should have been recycled while the remaining 64B stays held"
+        );
+
+        let (mut writer_b, mut reader_b) = pair(Preallocated::new(64)).await;
+        let msg_b: Vec<u8> = (0..50usize).map(|i| ((i + 77) % 233) as u8).collect();
+        writer_b.write_all(&msg_b).await.unwrap();
+        let deadline_b = Instant::now() + Duration::from_secs(2);
+        while reader_b.multishot_queue_snapshot().0 < msg_b.len() {
+            assert!(
+                Instant::now() < deadline_b,
+                "timed out waiting for Stream B arrivals: snap_b={:?}, held={}, snap_a={:?}",
+                reader_b.multishot_queue_snapshot(),
+                buffers_held(),
+                reader_a.multishot_queue_snapshot(),
+            );
+            Timer::new(Duration::from_millis(5)).await;
+        }
+        let (queued_b, bids_b, _, _) = reader_b.multishot_queue_snapshot();
+        assert_eq!(
+            queued_b,
+            msg_b.len(),
+            "expected Stream B to queue {} bytes, got {queued_b}",
+            msg_b.len()
+        );
+        assert!(
+            bids_b.contains(&returned_a[0]),
+            "expected Stream B bids ({bids_b:?}) to reuse the BID returned by Stream A ({}) before dropping Stream A",
+            returned_a[0]
+        );
+
+        drop(reader_a);
+        Timer::new(Duration::from_millis(10)).await;
+
+        let mut got_b = vec![0u8; msg_b.len()];
+        reader_b.read_exact(&mut got_b).await.unwrap();
+        assert_eq!(
+            got_b, msg_b,
+            "Stream B data corrupted when Stream A dropped"
+        );
+        assert_eq!(buffers_held(), 0);
+        drop(writer_a);
+        drop(writer_b);
+    });
+}
+
+/// Zero-copy `AsyncBufRead::fill_buf` / `consume` returns bytes directly from
+/// provided buffers, stays sound when held across an `.await` while another
+/// stream drains and recycles buffers, clamps oversized `consume`, and
+/// interleaves cleanly with `read_uninit` and `peek`.
+#[test]
+fn zero_copy_fill_buf_consume_interleaved_with_read_uninit_and_peek() {
+    use futures_lite::io::AsyncBufReadExt;
+    use std::mem::MaybeUninit;
+    executor(16, 64).run(async {
+        let (mut writer_a, mut reader_a) = pair(Preallocated::new(64)).await;
+        let (mut writer_b, mut reader_b) = pair(Preallocated::new(64)).await;
+
+        let msg_a: Vec<u8> = (0..300usize).map(|i| (i % 241) as u8).collect();
+        writer_a.write_all(&msg_a).await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+
+        let slice_a = reader_a.fill_buf().await.unwrap();
+        assert!(!slice_a.is_empty());
+        let first_len = slice_a.len();
+        assert_eq!(slice_a, &msg_a[..first_len]);
+        let pool = crate::executor()
+            .reactor()
+            .sys
+            .recv_buffers()
+            .expect("provided buffers pool registered");
+        assert!(
+            pool.borrow().contains_slice(slice_a),
+            "fill_buf copied into rx_buf instead of returning a slice from ProvidedBuffers::memory"
+        );
+
+        writer_b.write_all(b"other-stream-data").await.unwrap();
+        let mut got_b = [0u8; 17];
+        reader_b.read_exact(&mut got_b).await.unwrap();
+        assert_eq!(&got_b, b"other-stream-data");
+        assert_eq!(slice_a, &msg_a[..first_len]);
+
+        let half = first_len / 2;
+        reader_a.consume(half);
+
+        let mut peeked = [0u8; 16];
+        let p = reader_a.peek(&mut peeked).await.unwrap();
+        assert_eq!(&peeked[..p], &msg_a[half..half + p]);
+
+        let mut uninit_chunk = [MaybeUninit::<u8>::uninit(); 32];
+        let got = reader_a.read_uninit(&mut uninit_chunk).await.unwrap();
+        let rlen = got.len();
+        assert_eq!(got, &msg_a[half..half + rlen]);
+
+        let mut pos = half + rlen;
+        while pos < msg_a.len() {
+            let chunk = reader_a.fill_buf().await.unwrap();
+            assert!(!chunk.is_empty());
+            let n = chunk.len();
+            assert_eq!(chunk, &msg_a[pos..pos + n]);
+            reader_a.consume(n);
+            pos += n;
+        }
+        reader_a.consume(9999);
+        assert_eq!(buffers_held(), 0);
+    });
+}
+
+/// Zero-length `read_uninit` returns `Ok(0)` immediately without dropping
+/// queued multishot arrivals or marking EOF; real direct-drain EOF sets
+/// `rx_done` so subsequent `fill_buf` and `peek` return empty immediately.
+#[test]
+fn zero_length_read_uninit_and_direct_drain_eof_persistence() {
+    use futures_lite::io::AsyncBufReadExt;
+    use std::mem::MaybeUninit;
+    executor(8, 64).run(async {
+        let (mut writer, mut reader) = pair(Preallocated::new(128)).await;
+        writer.write_all(b"abcdef").await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+
+        let mut empty: [MaybeUninit<u8>; 0] = [];
+        assert_eq!(reader.read_uninit(&mut empty).await.unwrap().len(), 0);
+
+        let mut buf = [MaybeUninit::<u8>::uninit(); 16];
+        let got = reader.read_uninit(&mut buf).await.unwrap();
+        assert_eq!(got, b"abcdef");
+
+        drop(writer);
+        let eof = reader.read_uninit(&mut buf).await.unwrap();
+        assert!(eof.is_empty());
+        assert_eq!(reader.read_uninit(&mut buf).await.unwrap().len(), 0);
+        assert!(reader.fill_buf().await.unwrap().is_empty());
+        let mut p = [0u8; 4];
+        assert_eq!(reader.peek(&mut p).await.unwrap(), 0);
+        assert_eq!(buffers_held(), 0);
+    });
+}
+
+/// An inline completion waker (`poll_on_wake`) that drains a terminal
+/// multishot bundle via `read_uninit` or `fill_buf`/`consume` does not
+/// re-enter `socket_ring.borrow_mut()` to re-arm proactively; it returns the
+/// queued bytes cleanly and leaves the terminal `rx_multi` source intact so
+/// the next normal poll accounts exhaustion and re-arms without leaking
+/// buffers.
+#[test]
+fn inline_waker_draining_terminal_bundle_does_not_reenter_socket_ring() {
+    use futures_lite::io::AsyncBufReadExt;
+    use std::{
+        cell::{Cell, RefCell},
+        mem::MaybeUninit,
+        rc::Rc,
+    };
+
+    executor(1, 64).run(async {
+        let (mut writer, reader) = pair(Preallocated::new(256)).await;
+        let reader_slot = Rc::new(RefCell::new(Some(reader)));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let done = Rc::new(Cell::new(false));
+
+        let r_slot = reader_slot.clone();
+        let g = got.clone();
+        let d = done.clone();
+        crate::test_utils::poll_on_wake(async move {
+            let mut reader = r_slot.borrow_mut().take().unwrap();
+            let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+            let slice = reader.read_uninit(&mut buf).await.unwrap();
+            g.borrow_mut().extend_from_slice(slice);
+            *r_slot.borrow_mut() = Some(reader);
+            d.set(true);
+        });
+        assert!(!done.get(), "read_uninit should have parked on rx_multi");
+
+        writer.write_all(b"terminal-bundle").await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(done.get(), "inline waker never completed read_uninit");
+        assert_eq!(&*got.borrow(), b"terminal-bundle");
+
+        let mut reader = reader_slot.borrow_mut().take().unwrap();
+        writer.write_all(b"after").await.unwrap();
+        let mut after = [0u8; 5];
+        reader.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"after");
+        assert!(reader.multishot_armed());
+        assert_eq!(buffers_held(), 0);
+        if crate::executor().reactor().sys.recv_multi_bundles() {
+            assert!(
+                crate::executor()
+                    .io_stats()
+                    .all_rings()
+                    .recv_buffers_exhausted()
+                    >= 1
+            );
+        }
+    });
+
+    executor(1, 64).run(async {
+        let (mut writer, reader) = pair(Preallocated::new(256)).await;
+        let reader_slot = Rc::new(RefCell::new(Some(reader)));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let done = Rc::new(Cell::new(false));
+
+        let r_slot = reader_slot.clone();
+        let g = got.clone();
+        let d = done.clone();
+        crate::test_utils::poll_on_wake(async move {
+            let mut reader = r_slot.borrow_mut().take().unwrap();
+            let slice = reader.fill_buf().await.unwrap();
+            let n = slice.len();
+            g.borrow_mut().extend_from_slice(slice);
+            reader.consume(n);
+            *r_slot.borrow_mut() = Some(reader);
+            d.set(true);
+        });
+        assert!(!done.get(), "fill_buf should have parked on rx_multi");
+
+        writer.write_all(b"fill-buf-bundle").await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(done.get(), "inline waker never completed fill_buf");
+        assert_eq!(&*got.borrow(), b"fill-buf-bundle");
+
+        let mut reader = reader_slot.borrow_mut().take().unwrap();
+        writer.write_all(b"more!").await.unwrap();
+        let mut after = [0u8; 5];
+        reader.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"more!");
+        assert!(reader.multishot_armed());
+        assert_eq!(buffers_held(), 0);
+    });
+}
+
+/// Small reads (`buf.len() < rx_buf.buffer_size()`) on a buffered multishot
+/// stream stage arrivals into `rx_buf`, releasing provided buffers immediately
+/// and preserving exact byte ordering across mixed small and large reads.
+#[test]
+fn small_reads_stage_into_rx_buf_and_preserve_order_across_mixed_sizes() {
+    use futures_lite::io::AsyncBufReadExt;
+    use std::mem::MaybeUninit;
+
+    executor(16, 128).run(async {
+        let (mut writer, mut reader) = pair(Preallocated::new(512)).await;
+
+        let first_msg: Vec<u8> = (0..132usize).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&first_msg).await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+        assert!(
+            buffers_held() >= 2,
+            "132 bytes should occupy at least two 128B provided buffers before reading"
+        );
+
+        let mut hdr = [0u8; 4];
+        reader.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(&hdr, &first_msg[..4]);
+        assert_eq!(
+            buffers_held(),
+            0,
+            "staging the 132B arrival into 512B rx_buf must release all provided buffers immediately"
+        );
+
+        let mut body = Vec::with_capacity(128);
+        for _ in 0..128 {
+            let mut b = [0u8; 1];
+            assert_eq!(reader.read(&mut b).await.unwrap(), 1);
+            body.push(b[0]);
+        }
+        assert_eq!(body, first_msg[4..]);
+
+        let mixed: Vec<u8> = (0..1800usize).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+        writer.write_all(&mixed).await.unwrap();
+        writer.close().await.unwrap();
+        Timer::new(Duration::from_millis(20)).await;
+
+        let mut got = Vec::with_capacity(mixed.len());
+        let mut small = [0u8; 37];
+        reader.read_exact(&mut small).await.unwrap();
+        got.extend_from_slice(&small);
+
+        let fill = reader.fill_buf().await.unwrap();
+        let take = fill.len().min(100);
+        got.extend_from_slice(&fill[..take]);
+        reader.consume(take);
+
+        let mut small_uninit = [MaybeUninit::<u8>::uninit(); 64];
+        while got.len() < 512 {
+            let want = (512 - got.len()).min(small_uninit.len());
+            let slice = reader.read_uninit(&mut small_uninit[..want]).await.unwrap();
+            assert!(!slice.is_empty());
+            got.extend_from_slice(slice);
+        }
+
+        let mut large_uninit = [MaybeUninit::<u8>::uninit(); 600];
+        let slice = reader.read_uninit(&mut large_uninit).await.unwrap();
+        assert!(!slice.is_empty());
+        got.extend_from_slice(slice);
+
+        while reader.read_vec(&mut got).await.unwrap() > 0 {}
+
+        assert_eq!(got, mixed);
+        assert_eq!(buffers_held(), 0);
+    });
+}

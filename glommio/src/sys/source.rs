@@ -132,37 +132,184 @@ pub(crate) fn close_orphaned_fd(fd: usize) {
 
 /// One delivery of a multishot receive: `len` bytes spread over `bids` in
 /// order, each buffer full but the last, of which the owner has already
-/// taken `taken`. A plain multishot delivers one buffer per completion; a
-/// bundled one as many as the socket had data for. Not `Clone`: the bids
-/// are owed back to the ring exactly once.
+/// taken `taken` and returned `bids[..returned_bids]` back to the ring. A
+/// plain multishot delivers one buffer per completion; a bundled one as many
+/// as the socket had data for. Not `Clone`: the bids are owed back to the
+/// ring exactly once.
 #[derive(Debug)]
 pub(crate) struct Arrival {
-    pub(crate) bids: smallvec::SmallVec<[u16; 4]>,
+    pub(crate) bids: smallvec::SmallVec<[u16; 8]>,
     pub(crate) len: usize,
     pub(crate) taken: usize,
+    /// Index of the first buffer in `bids` not yet returned to the kernel ring.
+    ///
+    /// Always satisfies `returned_bids <= taken / buffers.size()` while
+    /// `taken < len`, so reading or peeking from `taken` never touches a
+    /// returned buffer.
+    pub(crate) returned_bids: usize,
+    /// Cached exclusive end index in `bids` of the contiguous buffer run
+    /// covering the last [`contiguous_prefix`](Self::contiguous_prefix) call,
+    /// or `0` when no run has been scanned yet.
+    ///
+    /// Because `taken` only advances monotonically, any subsequent start index
+    /// `start < contig_run_end` shares the exact same contiguous run ending at
+    /// `contig_run_end - 1` without rescanning `bids`.
+    pub(crate) contig_run_end: usize,
 }
 
 impl Arrival {
     /// Copies up to `out.len()` bytes starting `from` bytes into the
-    /// arrival, across buffer boundaries, and returns how many.
-    pub(crate) fn copy_to(
+    /// arrival, across buffer boundaries, into an uninitialized destination
+    /// slice and returns how many bytes were initialized.
+    ///
+    /// Never writes uninitialized bytes into `out`; only `out[..done]` is
+    /// written, using initialized bytes from still-lent kernel buffers.
+    pub(crate) fn copy_to_uninit(
         &self,
         buffers: &crate::sys::ProvidedBuffers,
         from: usize,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> usize {
         let size = buffers.size();
         let mut done = 0;
         let mut at = from;
         while at < self.len && done < out.len() {
             let (which, offset) = (at / size, at % size);
+            assert!(
+                which >= self.returned_bids,
+                "reading from a buffer already returned to the kernel"
+            );
             let in_buffer = (self.len - at).min(size - offset).min(out.len() - done);
             let bytes = &buffers.bytes(self.bids[which], offset + in_buffer)[offset..];
-            out[done..done + in_buffer].copy_from_slice(bytes);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out.as_mut_ptr().add(done).cast::<u8>(),
+                    in_buffer,
+                );
+            }
             done += in_buffer;
             at += in_buffer;
         }
         done
+    }
+
+    /// Copies up to `out.len()` bytes starting `from` bytes into the
+    /// arrival, across buffer boundaries, and returns how many.
+    ///
+    /// Sound to delegate to [`copy_to_uninit`](Self::copy_to_uninit) because
+    /// `copy_to_uninit` only writes initialized bytes into `out[..done]` and
+    /// never writes uninitialized bytes.
+    pub(crate) fn copy_to(
+        &self,
+        buffers: &crate::sys::ProvidedBuffers,
+        from: usize,
+        out: &mut [u8],
+    ) -> usize {
+        let out_uninit = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len())
+        };
+        self.copy_to_uninit(buffers, from, out_uninit)
+    }
+
+    /// Scans from `start` through `last_which` for the inclusive end index of
+    /// the longest adjacent buffer-id run (`bids[k] + 1 == bids[k + 1]`,
+    /// without wrapping past `u16::MAX`).
+    fn scan_contiguous_run_end(bids: &[u16], start: usize, last_which: usize) -> usize {
+        let mut end = start;
+        while end < last_which && bids[end].checked_add(1) == Some(bids[end + 1]) {
+            end += 1;
+        }
+        end
+    }
+
+    /// Returns the inclusive end index in `self.bids` of the longest
+    /// contiguous buffer-id run starting at `start` (bounded by `last_which`),
+    /// reusing [`Self::contig_run_end`] when `start` falls inside the cached
+    /// run and rescanning only once `start` advances past it.
+    ///
+    /// On each cache miss, validates once that every buffer in the newly
+    /// discovered run `start..=end` is in bounds and currently lent in
+    /// `buffers`, keeping subsequent cache hits O(1).
+    fn contiguous_run_end(
+        &mut self,
+        buffers: &crate::sys::ProvidedBuffers,
+        start: usize,
+        last_which: usize,
+    ) -> usize {
+        if start < self.contig_run_end {
+            let end = self.contig_run_end - 1;
+            assert!(end <= last_which);
+            return end;
+        }
+        let end = Self::scan_contiguous_run_end(&self.bids, start, last_which);
+        assert!(
+            self.bids[start..=end]
+                .iter()
+                .all(|&bid| buffers.is_lent_valid(bid)),
+            "contiguous run contains an out-of-range or unlent buffer"
+        );
+        self.contig_run_end = end + 1;
+        end
+    }
+
+    /// Returns the raw pointer and byte length of the longest physically
+    /// contiguous unread prefix starting at `self.taken` inside `buffers`.
+    ///
+    /// Caller must ensure `self.taken < self.len`. All buffers before the last
+    /// buffer of an arrival are full (`buffers.size()` bytes), so adjacent
+    /// buffer ids (`bids[k] + 1 == bids[k + 1]`) form one contiguous byte run
+    /// inside `ProvidedBuffers::memory`.
+    pub(crate) fn contiguous_prefix(
+        &mut self,
+        buffers: &crate::sys::ProvidedBuffers,
+    ) -> (*const u8, usize) {
+        assert!(self.taken < self.len);
+        let size = buffers.size();
+        let start = self.taken / size;
+        let offset = self.taken % size;
+        let last_which = (self.len - 1) / size;
+        assert!(
+            start >= self.returned_bids,
+            "slicing a buffer already returned to the kernel"
+        );
+        assert!(last_which < self.bids.len());
+
+        let end = self.contiguous_run_end(buffers, start, last_which);
+        let end_offset_in_arrival = if end == last_which {
+            self.len
+        } else {
+            (end + 1) * size
+        };
+        let contig_len = end_offset_in_arrival - self.taken;
+        let ptr = buffers.contiguous_ptr(
+            self.bids[start],
+            offset,
+            contig_len,
+            &self.bids[start..=end],
+        );
+        (ptr, contig_len)
+    }
+
+    /// Returns every buffer in `self.bids` now completely behind `self.taken`
+    /// (or all remaining buffers once `self.taken >= self.len`) back to the
+    /// ring. Returns `true` if at least one buffer was given back.
+    pub(crate) fn return_consumed_bids(
+        &mut self,
+        buffers: &mut crate::sys::ProvidedBuffers,
+    ) -> bool {
+        let done_bufs = if self.taken >= self.len {
+            self.bids.len()
+        } else {
+            self.taken / buffers.size()
+        };
+        let mut returned = false;
+        while self.returned_bids < done_bufs {
+            buffers.give_back(self.bids[self.returned_bids]);
+            self.returned_bids += 1;
+            returned = true;
+        }
+        returned
     }
 }
 
@@ -172,9 +319,21 @@ impl Arrival {
 /// picked from the executor's ring and is queued here as the buffer's id and
 /// the byte count. The owner takes them in order and gives each buffer back.
 /// Anything still queued when the state is dropped goes back by itself.
+///
+/// # Safety invariant
+///
+/// Nothing outside the owning stream may give back buffers held in `ready`
+/// while this source is live (only the owning stream drains/consumes `ready`
+/// or drops this state). Zero-copy `poll_fill_buf` slices outlive the
+/// `RefCell` borrows of this state and `buffers`, relying on `&mut self` of
+/// the owning stream to prevent any buffer in `ready` from being returned to
+/// the kernel while a slice is borrowed.
 #[derive(Debug)]
 pub(crate) struct RecvMultiState {
     pub(crate) ready: std::collections::VecDeque<Arrival>,
+    /// Cached sum of `a.len - a.taken` across `ready`, maintained in O(1)
+    /// across arrivals and consumption so burst reaping stays linear.
+    pub(crate) queued_bytes: usize,
     /// Whether the kernel still holds the request. Cleared by the completion
     /// that carries no `MORE` flag, which is also the one that retires the
     /// source and stores its result.
@@ -198,6 +357,15 @@ pub(crate) struct RecvMultiState {
     /// Whether the request was cancelled for exceeding the ceiling; one
     /// cancellation per request.
     pub(crate) throttled: bool,
+    /// Whether this source's over-ceiling arrival was deferred while a
+    /// waiting reader was woken and must be rechecked after woken tasks have
+    /// had a turn to drain.
+    pub(crate) pending_throttle_check: bool,
+    /// Socket-ring throttle epoch in which a waiting reader was last woken on
+    /// this source (`0` when no reader has been woken yet). Lets a later
+    /// over-ceiling completion in the same epoch defer its throttle check even
+    /// after an earlier under-ceiling completion already popped the waiter.
+    pub(crate) woken_epoch: u64,
     pub(crate) buffers: Rc<RefCell<crate::sys::ProvidedBuffers>>,
 }
 
@@ -209,17 +377,45 @@ impl RecvMultiState {
     ) -> Self {
         RecvMultiState {
             ready: Default::default(),
+            queued_bytes: 0,
             armed: true,
             bundled,
             ceiling,
             throttled: false,
+            pending_throttle_check: false,
+            woken_epoch: 0,
             buffers,
         }
     }
 
     /// Bytes queued and not yet taken by the owner.
     pub(crate) fn queued(&self) -> usize {
-        self.ready.iter().map(|a| a.len - a.taken).sum()
+        debug_assert_eq!(
+            self.queued_bytes,
+            self.ready.iter().map(|a| a.len - a.taken).sum::<usize>()
+        );
+        self.queued_bytes
+    }
+
+    /// Pops any empty front arrivals (`taken >= len`, including zero-byte
+    /// completions that still hold a buffer) from `ready` and returns their
+    /// unreturned buffers to `buffers`. Returns `true` if any buffer was given
+    /// back.
+    pub(crate) fn pop_empty_front(
+        ready: &mut std::collections::VecDeque<Arrival>,
+        buffers: &mut crate::sys::ProvidedBuffers,
+    ) -> bool {
+        let mut returned = false;
+        while ready
+            .front()
+            .is_some_and(|arrival| arrival.taken >= arrival.len)
+        {
+            let mut arrival = ready.pop_front().unwrap();
+            if arrival.return_consumed_bids(buffers) {
+                returned = true;
+            }
+        }
+        returned
     }
 }
 
@@ -229,12 +425,17 @@ impl Drop for RecvMultiState {
             return;
         }
         let mut buffers = self.buffers.borrow_mut();
+        let mut returned_any = false;
         for arrival in self.ready.drain(..) {
-            for bid in arrival.bids {
+            for &bid in &arrival.bids[arrival.returned_bids..] {
                 buffers.give_back(bid);
+                returned_any = true;
             }
         }
-        buffers.publish();
+        self.queued_bytes = 0;
+        if returned_any {
+            buffers.publish();
+        }
     }
 }
 
@@ -588,5 +789,84 @@ impl Drop for Source {
             }
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Arrival;
+    use crate::sys::ProvidedBuffers;
+
+    /// `Arrival::contiguous_run_end` caches the current contiguous run boundary
+    /// across repeated short consumes within the run, validates lentness once
+    /// per discovered run, rescans once `taken` advances past that boundary,
+    /// respects `u16::MAX` non-wrapping boundaries, and rescans accurately when
+    /// reads skip across runs.
+    #[test]
+    fn arrival_caches_contiguous_run_end_across_short_consumes() {
+        let mut buffers = ProvidedBuffers::unregistered(32, 64);
+        let _ = buffers.lend_for_probe(0, 32 * 64);
+
+        let mut arrival = Arrival {
+            bids: smallvec::smallvec![10, 11, 12, 13, 0, 1, 31, 0],
+            len: 8 * 64 - 12,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        };
+        let last_which = (arrival.len - 1) / 64;
+        assert_eq!(last_which, 7);
+
+        assert_eq!(arrival.contiguous_run_end(&buffers, 0, last_which), 3);
+        assert_eq!(arrival.contig_run_end, 4);
+
+        for step in 0..4 {
+            assert_eq!(arrival.contiguous_run_end(&buffers, step, last_which), 3);
+            assert_eq!(arrival.contig_run_end, 4);
+        }
+
+        assert_eq!(arrival.contiguous_run_end(&buffers, 4, last_which), 5);
+        assert_eq!(arrival.contig_run_end, 6);
+        assert_eq!(arrival.contiguous_run_end(&buffers, 5, last_which), 5);
+        assert_eq!(arrival.contig_run_end, 6);
+
+        assert_eq!(arrival.contiguous_run_end(&buffers, 6, last_which), 6);
+        assert_eq!(arrival.contig_run_end, 7);
+
+        assert_eq!(arrival.contiguous_run_end(&buffers, 7, last_which), 7);
+        assert_eq!(arrival.contig_run_end, 8);
+
+        assert_eq!(Arrival::scan_contiguous_run_end(&[u16::MAX, 0], 0, 1), 0);
+
+        let mut skipped = Arrival {
+            bids: smallvec::smallvec![2, 3, 20, 21, 22],
+            len: 5 * 64,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        };
+        assert_eq!(skipped.contiguous_run_end(&buffers, 0, 4), 1);
+        assert_eq!(skipped.contig_run_end, 2);
+        assert_eq!(skipped.contiguous_run_end(&buffers, 3, 4), 4);
+        assert_eq!(skipped.contig_run_end, 5);
+    }
+
+    /// `Arrival::contiguous_run_end` panics on cache miss when an interior
+    /// buffer in the discovered contiguous run is not lent.
+    #[test]
+    #[should_panic(expected = "contiguous run contains an out-of-range or unlent buffer")]
+    fn arrival_contiguous_run_end_panics_on_unlent_interior_bid() {
+        let mut buffers = ProvidedBuffers::unregistered(8, 64);
+        let _ = buffers.lend_for_probe(0, 3 * 64);
+        buffers.give_back(1);
+
+        let mut arrival = Arrival {
+            bids: smallvec::smallvec![0, 1, 2],
+            len: 3 * 64,
+            taken: 0,
+            returned_bids: 0,
+            contig_run_end: 0,
+        };
+        let _ = arrival.contiguous_run_end(&buffers, 0, 2);
     }
 }

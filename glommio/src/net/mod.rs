@@ -9,6 +9,7 @@ use nix::sys::socket::{self, MsgFlags, SockFlag, SockaddrLike};
 use std::{
     cell::Cell,
     io::{self, IoSlice},
+    mem::MaybeUninit,
     os::{
         fd::AsRawFd,
         unix::io::{BorrowedFd, RawFd},
@@ -74,8 +75,26 @@ impl ImmediateAccepts {
 /// which kills a process that leaves the signal at its default.
 pub(crate) const SEND_FLAGS: MsgFlags = MsgFlags::MSG_NOSIGNAL;
 
+/// Attempts a single non-blocking `send(2)` with [`SEND_FLAGS`] and
+/// `MSG_DONTWAIT`, returning `None` when the socket buffer is full
+/// (`EAGAIN` / `EWOULDBLOCK`).
+///
+/// Calls `libc::send` directly to avoid `nix::sys::socket::send`'s non-inlined
+/// cross-crate wrapper on the hot TX path.
 fn yolo_send(fd: RawFd, buf: &[u8]) -> Option<io::Result<usize>> {
-    unless_would_block(socket::send(fd, buf, SEND_FLAGS | MsgFlags::MSG_DONTWAIT))
+    let flags = (SEND_FLAGS | MsgFlags::MSG_DONTWAIT).bits();
+    let res = unsafe { libc::send(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len(), flags) };
+    if res >= 0 {
+        Some(Ok(res as usize))
+    } else {
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
+            None
+        } else {
+            Some(Err(err))
+        }
+    }
 }
 
 fn yolo_peek(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<usize>> {
@@ -88,6 +107,41 @@ fn yolo_peek(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<usize>> {
 
 fn yolo_recv(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<usize>> {
     unless_would_block(socket::recv(fd, buf, MsgFlags::MSG_DONTWAIT))
+}
+
+/// One non-blocking `recv` into an uninitialized slice; `None` when the socket
+/// has nothing ready (`EAGAIN`/`EWOULDBLOCK`).
+///
+/// Calls `libc::recv` directly without `MSG_TRUNC`, so a non-negative return
+/// `n` always satisfies `n <= buf.len()` and guarantees `buf[..n]` is
+/// initialized while leaving `buf[n..]` untouched (never writing uninitialized
+/// bytes into `buf`).
+fn yolo_recv_uninit(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> Option<io::Result<usize>> {
+    let ret = unsafe {
+        libc::recv(
+            fd,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            MsgFlags::MSG_DONTWAIT.bits(),
+        )
+    };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) => None,
+            #[allow(unreachable_patterns)]
+            Some(libc::EWOULDBLOCK) => None,
+            _ => Some(Err(err)),
+        }
+    } else {
+        let n = ret as usize;
+        assert!(
+            n <= buf.len(),
+            "libc::recv returned {n} bytes for a {}-byte buffer",
+            buf.len()
+        );
+        Some(Ok(n))
+    }
 }
 
 fn yolo_recvmsg<T: SockaddrLike>(
@@ -111,13 +165,31 @@ fn yolo_recvmsg<T: SockaddrLike>(
 
 /// The vectored counterpart of [`yolo_send`].
 ///
-/// Anything beyond `UIO_MAXIOV` slices is truncated, which the caller already
-/// handles: a prefix write is a short write.
+/// Leading and trailing empty slices are skipped; if no non-empty slice
+/// remains, this delegates to `yolo_send(fd, &[])` so pending socket errors
+/// (such as `BrokenPipe` after `Shutdown::Write`) are reported consistently
+/// with scalar zero-length writes. When only a single non-empty slice remains
+/// (including after a partial vectored write drains a frame header), this
+/// dispatches directly to [`yolo_send`] to avoid kernel `msghdr` and `iovec`
+/// copying. Anything beyond `UIO_MAXIOV` slices is truncated, which the caller
+/// already handles: a prefix write is a short write.
 fn yolo_sendv(fd: RawFd, bufs: &[IoSlice<'_>]) -> Option<io::Result<usize>> {
-    let len = std::cmp::min(bufs.len(), libc::UIO_MAXIOV as usize);
+    let Some(first) = bufs.iter().position(|b| !b.is_empty()) else {
+        return yolo_send(fd, &[]);
+    };
+    let bufs = &bufs[first..];
+    let bufs = &bufs[..std::cmp::min(bufs.len(), libc::UIO_MAXIOV as usize)];
+    let last = bufs
+        .iter()
+        .rposition(|b| !b.is_empty())
+        .expect("bufs[0] is non-empty");
+    let bufs = &bufs[..=last];
+    if bufs.len() == 1 {
+        return yolo_send(fd, &bufs[0]);
+    }
     unless_would_block(socket::sendmsg::<()>(
         fd,
-        &bufs[..len],
+        bufs,
         &[],
         SEND_FLAGS | MsgFlags::MSG_DONTWAIT,
         None,
@@ -186,7 +258,9 @@ mod test {
     async fn write_until_broken(stream: &mut (impl AsyncWrite + Unpin), vectored: bool) {
         for _ in 0..100 {
             let res = if vectored {
-                stream.write_vectored(&[IoSlice::new(b"x")]).await
+                stream
+                    .write_vectored(&[IoSlice::new(b"x"), IoSlice::new(b"y")])
+                    .await
             } else {
                 stream.write(b"x").await
             };

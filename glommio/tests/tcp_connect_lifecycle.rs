@@ -2,33 +2,43 @@
 //! under the MIT/Apache-2.0 License, at your convenience
 //!
 //! External integration tests exercising the full TCP connect lifecycle from
-//! outside the crate: IPv4/IPv6 literal fast paths, multi-address RFC 8305
-//! Happy Eyeballs failover, non-blocking off-core DNS resolution, connect
-//! cancellation/drop FD-leak safety, native `TcpKeepalive` verified via both
-//! glommio APIs and raw `libc::getsockopt`, and `TcpConnector` options and
-//! `ErrorKind` preservation.
+//! outside the crate: IPv4/IPv6/scoped-IPv6 literal fast paths, multi-address
+//! RFC 8305 Happy Eyeballs failover, native shard-local async Hickory DNS
+//! resolution (UDP, TCP fallback, parallel A+AAAA, caching, nameserver
+//! failover, spoofed TXID rejection, search domains), mid-flight DNS and
+//! connect cancellation FD-leak + zero-OS-thread verification, native
+//! `TcpKeepalive` verified via both glommio APIs and raw `libc::getsockopt`,
+//! and `TcpConnector` options (`IP_TTL`, `IPV6_UNICAST_HOPS`, bounds checks)
+//! and `ErrorKind` preservation.
 
 use futures_lite::{
-    future::{poll_once, yield_now, zip},
+    future::{poll_once, try_zip, yield_now},
     io::{AsyncReadExt, AsyncWriteExt},
 };
 use glommio::{
     net::{
-        lookup_host, TcpConnector, TcpKeepalive, TcpListener, TcpListenerBuilder, TcpStream,
-        UnixListener, UnixStream,
+        lookup_host, DnsConfig, TcpConnector, TcpKeepalive, TcpListener, TcpListenerBuilder,
+        TcpStream, UdpSocket, UnixListener, UnixStream,
     },
     timer::Timer,
     GlommioError, LocalExecutor, LocalExecutorBuilder, Placement,
 };
+use hickory_proto::{
+    op::{Message, OpCode, ResponseCode},
+    rr::{
+        rdata::{A, AAAA, SOA},
+        Name, RData, Record, RecordType,
+    },
+};
 use rusty_fork::rusty_fork_test;
-use socket2::{Domain, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
     cell::Cell,
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
     path::PathBuf,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
@@ -86,10 +96,15 @@ fn assert_io_err<T>(res: glommio::Result<T>, expected: ErrorKind) -> io::Error {
     }
 }
 
-/// Returns an IPv4 loopback address whose port is not currently listening.
-fn closed_loopback_v4() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+/// Reserves an ephemeral IPv4 loopback port on a bound, non-listening socket so
+/// connects immediately fail with `ECONNREFUSED` without a TOCTOU port-reuse
+/// race while the returned `Socket` guard remains alive.
+fn closed_loopback_v4() -> (Socket, SocketAddr) {
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    sock.bind(&SockAddr::from(bind_addr)).unwrap();
+    let addr = sock.local_addr().unwrap().as_socket().unwrap();
+    (sock, addr)
 }
 
 /// Verifies bidirectional data transfer on a connected client/server pair.
@@ -173,6 +188,37 @@ fn count_open_fds() -> usize {
         .count()
 }
 
+/// Counts OS threads belonging to the current process via `/proc/self/task`.
+fn count_os_threads() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("failed to read /proc/self/task")
+        .count()
+}
+
+/// Reserves a matching UDP socket and TCP listener on the same ephemeral
+/// IPv4 loopback port so a local mock DNS server can serve both UDP queries
+/// and TC-bit TCP fallback without a TOCTOU port-reuse race.
+fn bind_mock_dns_udp_and_tcp() -> (std::net::UdpSocket, std::net::TcpListener, SocketAddr) {
+    for _ in 0..32 {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        if let Ok(tcp) = std::net::TcpListener::bind(addr) {
+            return (udp, tcp, addr);
+        }
+    }
+    panic!("failed to reserve a shared UDP+TCP ephemeral loopback port");
+}
+
+/// Converts a pre-bound `std::net::TcpListener` into a Glommio `TcpListener`.
+///
+/// # Safety
+///
+/// Transfers unique ownership of the open listening socket descriptor from
+/// `std_tcp` directly into [`TcpListener::from_raw_fd`].
+fn glommio_tcp_listener(std_tcp: std::net::TcpListener) -> TcpListener {
+    unsafe { TcpListener::from_raw_fd(std_tcp.into_raw_fd()) }
+}
+
 /// Returns a `Placement` pinned to the first allowed CPU in the current
 /// process affinity mask, falling back to `Placement::Unbound` if unavailable.
 fn pinned_placement() -> Placement {
@@ -200,6 +246,55 @@ fn ipv4_and_ipv6_literal_fast_path() {
         let addr_string = format!("127.0.0.1:{port}");
         let host_string = String::from("127.0.0.1");
         let addr_slice: &[SocketAddr] = &[addr];
+
+        assert_eq!(
+            poll_once(Box::pin(lookup_host(addr_string.as_str())))
+                .await
+                .expect("IPv4 literal must resolve on first poll")
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![addr]
+        );
+        assert_eq!(
+            poll_once(Box::pin(lookup_host("[::1]:8080")))
+                .await
+                .expect("IPv6 literal must resolve on first poll")
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                8080,
+                0,
+                0
+            ))]
+        );
+        let lo_scope = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+        assert!(lo_scope > 0);
+        let expected_scoped = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            8080,
+            0,
+            lo_scope,
+        ));
+        assert_eq!(
+            poll_once(Box::pin(lookup_host("[fe80::1%lo]:8080")))
+                .await
+                .expect("scoped IPv6 literal must resolve on first poll")
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![expected_scoped]
+        );
+        assert_eq!(
+            lookup_host(("fe80::1%lo", 8080))
+                .await
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![expected_scoped]
+        );
+        assert_io_err(
+            lookup_host("[fe80::1%nonexistent_iface_xyz]:8080").await,
+            ErrorKind::InvalidInput,
+        );
 
         assert_eq!(
             lookup_host(addr_string.as_str())
@@ -413,13 +508,14 @@ fn multi_address_failover_and_error_preservation() {
     LocalExecutor::default().run(async {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_addr = listener.local_addr().unwrap();
-        let closed_addr = closed_loopback_v4();
+        let (_closed_guard, closed_addr) = closed_loopback_v4();
         let addrs: &[SocketAddr] = &[closed_addr, live_addr];
 
         let start = Instant::now();
-        let mut client = TcpStream::connect(addrs).await.unwrap();
+        let (mut server, mut client) = try_zip(listener.accept(), TcpStream::connect(addrs))
+            .await
+            .unwrap();
         let elapsed = start.elapsed();
-        let mut server = listener.accept().await.unwrap();
         assert_eq!(client.peer_addr().unwrap(), live_addr);
         assert!(
             elapsed < Duration::from_millis(200),
@@ -429,11 +525,13 @@ fn multi_address_failover_and_error_preservation() {
         drop((client, server));
 
         let start = Instant::now();
-        let mut client = TcpStream::connect_timeout(addrs, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let (mut server, mut client) = try_zip(
+            listener.accept(),
+            TcpStream::connect_timeout(addrs, Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
         let elapsed = start.elapsed();
-        let mut server = listener.accept().await.unwrap();
         assert_eq!(client.peer_addr().unwrap(), live_addr);
         assert!(
             elapsed < Duration::from_millis(200),
@@ -446,9 +544,10 @@ fn multi_address_failover_and_error_preservation() {
             .timeout(Some(Duration::from_secs(5)))
             .nodelay(true);
         let start = Instant::now();
-        let mut client = connector.connect(addrs).await.unwrap();
+        let (mut server, mut client) = try_zip(listener.accept(), connector.connect(addrs))
+            .await
+            .unwrap();
         let elapsed = start.elapsed();
-        let mut server = listener.accept().await.unwrap();
         assert_eq!(client.peer_addr().unwrap(), live_addr);
         assert!(client.nodelay().unwrap());
         assert!(
@@ -459,17 +558,18 @@ fn multi_address_failover_and_error_preservation() {
         drop((client, server));
 
         let blackholed: SocketAddr = BLACKHOLE_A.parse().unwrap();
-        let mut client =
-            TcpStream::connect_timeout(&[blackholed, live_addr][..], Duration::from_secs(2))
-                .await
-                .unwrap();
-        let mut server = listener.accept().await.unwrap();
+        let (mut server, mut client) = try_zip(
+            listener.accept(),
+            TcpStream::connect_timeout(&[blackholed, live_addr][..], Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
         assert_eq!(client.peer_addr().unwrap(), live_addr);
         echo_round_trip(&mut client, &mut server).await;
         drop((client, server));
 
-        let closed_1 = closed_loopback_v4();
-        let closed_2 = closed_loopback_v4();
+        let (_closed_guard_1, closed_1) = closed_loopback_v4();
+        let (_closed_guard_2, closed_2) = closed_loopback_v4();
         let all_closed: &[SocketAddr] = &[closed_1, closed_2];
 
         let start = Instant::now();
@@ -560,9 +660,10 @@ fn non_blocking_dns_resolution_with_sibling_timer() {
                 "unexpected localhost resolution: {resolved:?}"
             );
 
-            let (server_res, client_res) =
-                zip(listener.accept(), TcpStream::connect(("localhost", port))).await;
-            let (mut server, mut client) = (server_res.unwrap(), client_res.unwrap());
+            let (mut server, mut client) =
+                try_zip(listener.accept(), TcpStream::connect(("localhost", port)))
+                    .await
+                    .unwrap();
             assert_eq!(client.peer_addr().unwrap(), live_addr);
             echo_round_trip(&mut client, &mut server).await;
             attempts += 1;
@@ -574,12 +675,12 @@ fn non_blocking_dns_resolution_with_sibling_timer() {
             .collect();
         assert!(str_resolved.contains(&live_addr));
 
-        let (server_res, client_res) = zip(
+        let (mut server, mut client) = try_zip(
             listener.accept(),
             TcpStream::connect_timeout(format!("localhost:{port}"), Duration::from_secs(5)),
         )
-        .await;
-        let (mut server, mut client) = (server_res.unwrap(), client_res.unwrap());
+        .await
+        .unwrap();
         echo_round_trip(&mut client, &mut server).await;
 
         stop.set(true);
@@ -634,8 +735,9 @@ fn tcp_keepalive_verified_via_api_and_raw_getsockopt() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let (server_res, client_res) = zip(listener.accept(), TcpStream::connect(addr)).await;
-        let (_server, stream) = (server_res.unwrap(), client_res.unwrap());
+        let (_server, stream) = try_zip(listener.accept(), TcpStream::connect(addr))
+            .await
+            .unwrap();
         let stream_fd = stream.as_raw_fd();
 
         assert_keepalive_exact(stream_fd, stream.keepalive().unwrap(), None);
@@ -693,8 +795,9 @@ fn tcp_keepalive_verified_via_api_and_raw_getsockopt() {
             listener.keepalive().unwrap(),
             Some((45, 10, 5)),
         );
-        let (accepted_res, _client_res) = zip(listener.accept(), TcpStream::connect(addr)).await;
-        let accepted = accepted_res.unwrap();
+        let (accepted, _client) = try_zip(listener.accept(), TcpStream::connect(addr))
+            .await
+            .unwrap();
         assert_keepalive_exact(
             accepted.as_raw_fd(),
             accepted.keepalive().unwrap(),
@@ -703,9 +806,9 @@ fn tcp_keepalive_verified_via_api_and_raw_getsockopt() {
 
         listener.set_keepalive(None).unwrap();
         assert_keepalive_exact(listener.as_raw_fd(), listener.keepalive().unwrap(), None);
-        let (accepted_off_res, _client_res) =
-            zip(listener.accept(), TcpStream::connect(addr)).await;
-        let accepted_off = accepted_off_res.unwrap();
+        let (accepted_off, _client) = try_zip(listener.accept(), TcpStream::connect(addr))
+            .await
+            .unwrap();
         assert_keepalive_exact(
             accepted_off.as_raw_fd(),
             accepted_off.keepalive().unwrap(),
@@ -722,9 +825,10 @@ fn tcp_keepalive_verified_via_api_and_raw_getsockopt() {
             Some((45, 10, 5)),
         );
         let built_addr = built_listener.local_addr().unwrap();
-        let (built_accepted_res, _client_res) =
-            zip(built_listener.accept(), TcpStream::connect(built_addr)).await;
-        let built_accepted = built_accepted_res.unwrap();
+        let (built_accepted, _client) =
+            try_zip(built_listener.accept(), TcpStream::connect(built_addr))
+                .await
+                .unwrap();
         assert_keepalive_exact(
             built_accepted.as_raw_fd(),
             built_accepted.keepalive().unwrap(),
@@ -732,8 +836,9 @@ fn tcp_keepalive_verified_via_api_and_raw_getsockopt() {
         );
 
         let connector = TcpConnector::new().keepalive(Some(ka));
-        let (server_res, client_res) = zip(listener.accept(), connector.connect(addr)).await;
-        let (_server, conn_stream) = (server_res.unwrap(), client_res.unwrap());
+        let (_server, conn_stream) = try_zip(listener.accept(), connector.connect(addr))
+            .await
+            .unwrap();
         assert_keepalive_exact(
             conn_stream.as_raw_fd(),
             conn_stream.keepalive().unwrap(),
@@ -776,8 +881,9 @@ fn tcp_connector_options_and_error_kind_preservation() {
             .timeout(Some(Duration::from_secs(5)));
 
         for _ in 0..2 {
-            let (server_res, client_res) = zip(listener.accept(), connector.connect(addr)).await;
-            let (mut server, mut client) = (server_res.unwrap(), client_res.unwrap());
+            let (mut server, mut client) = try_zip(listener.accept(), connector.connect(addr))
+                .await
+                .unwrap();
             assert!(client.nodelay().unwrap());
             assert_ne!(
                 raw_getsockopt_int(client.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY),
@@ -796,9 +902,36 @@ fn tcp_connector_options_and_error_kind_preservation() {
             echo_round_trip(&mut client, &mut server).await;
         }
 
+        if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
+            let v6_addr = v6_listener.local_addr().unwrap();
+            let (mut v6_server, mut v6_client) = try_zip(
+                v6_listener.accept(),
+                TcpConnector::new().ttl(55).nodelay(true).connect(v6_addr),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                raw_getsockopt_int(
+                    v6_client.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_UNICAST_HOPS,
+                ),
+                55
+            );
+            echo_round_trip(&mut v6_client, &mut v6_server).await;
+        }
+
+        for bad_ttl in [0, 256, u32::MAX] {
+            assert_io_err(
+                TcpConnector::new().ttl(bad_ttl).connect(addr).await,
+                ErrorKind::InvalidInput,
+            );
+        }
+
         let no_nagle_off = TcpConnector::new().nodelay(false);
-        let (server_res, client_res) = zip(listener.accept(), no_nagle_off.connect(addr)).await;
-        let (_server, client) = (server_res.unwrap(), client_res.unwrap());
+        let (_server, client) = try_zip(listener.accept(), no_nagle_off.connect(addr))
+            .await
+            .unwrap();
         assert!(!client.nodelay().unwrap());
 
         assert_io_err(
@@ -895,14 +1028,17 @@ rusty_fork_test! {
             {
                 let warm_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
                 let warm_addr = warm_tcp.local_addr().unwrap();
-                let (s, c) = zip(warm_tcp.accept(), TcpStream::connect(warm_addr)).await;
-                let (mut s, mut c) = (s.unwrap(), c.unwrap());
+                let (mut s, mut c) = try_zip(warm_tcp.accept(), TcpStream::connect(warm_addr))
+                    .await
+                    .unwrap();
                 echo_round_trip(&mut c, &mut s).await;
             }
             {
                 let warm_unix = UnixListener::bind(&warm_unix_path).unwrap();
-                let (s, c) = zip(warm_unix.accept(), UnixStream::connect(&warm_unix_path)).await;
-                drop((s.unwrap(), c.unwrap()));
+                let (s, c) = try_zip(warm_unix.accept(), UnixStream::connect(&warm_unix_path))
+                    .await
+                    .unwrap();
+                drop((s, c));
             }
             Timer::new(Duration::from_millis(10)).await;
 
@@ -1060,8 +1196,10 @@ rusty_fork_test! {
             {
                 let fresh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let fresh_addr = fresh_listener.local_addr().unwrap();
-                let (s, c) = zip(fresh_listener.accept(), TcpStream::connect(fresh_addr)).await;
-                let (mut s, mut c) = (s.unwrap(), c.unwrap());
+                let (mut s, mut c) =
+                    try_zip(fresh_listener.accept(), TcpStream::connect(fresh_addr))
+                        .await
+                        .unwrap();
                 echo_round_trip(&mut c, &mut s).await;
             }
             Timer::new(Duration::from_millis(10)).await;
@@ -1072,4 +1210,518 @@ rusty_fork_test! {
             );
         });
     }
+
+    /// Runs in an isolated process verifying that live native async DNS
+    /// lookups (UDP + TCP fallback) and 40+ mid-flight cancelled DNS lookups
+    /// against a blackholed local mock DNS server leak zero file descriptors
+    /// and spawn zero extra OS threads.
+    #[test]
+    fn dns_mid_flight_cancellation_leaks_zero_fds_and_spawns_zero_os_threads() {
+        let (std_udp, std_tcp, mock_addr) = bind_mock_dns_udp_and_tcp();
+        let cfg = DnsConfig::custom([mock_addr])
+            .with_timeout(Duration::from_secs(5))
+            .with_attempts(1)
+            .with_use_hosts_file(false)
+            .with_cache_capacity(0);
+
+        LocalExecutorBuilder::default()
+            .dns_config(cfg)
+            .make()
+            .unwrap()
+            .run(async move {
+                Timer::new(Duration::from_millis(2)).await;
+                let udp = UdpSocket::from(Socket::from(std_udp));
+                let tcp = glommio_tcp_listener(std_tcp);
+                let hold_queries = Rc::new(Cell::new(false));
+
+                let udp_task = glommio::spawn_local({
+                    let hold_queries = Rc::clone(&hold_queries);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            if hold_queries.get() {
+                                continue;
+                            }
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            let qname = q.name.to_ascii().to_ascii_lowercase();
+                            if qname == "tcp-warm.test." && q.query_type == RecordType::A {
+                                resp.metadata.truncation = true;
+                            } else if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                    }
+                });
+
+                let tcp_task = glommio::spawn_local(async move {
+                    loop {
+                        let Ok(mut stream) = tcp.accept().await else {
+                            break;
+                        };
+                        let mut len_buf = [0u8; 2];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            continue;
+                        }
+                        let len = u16::from_be_bytes(len_buf) as usize;
+                        let mut req_buf = vec![0u8; len];
+                        if stream.read_exact(&mut req_buf).await.is_err() {
+                            continue;
+                        }
+                        let Ok(req) = Message::from_vec(&req_buf) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                        let wire = resp.to_vec().unwrap();
+                        let mut framed = Vec::with_capacity(2 + wire.len());
+                        framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&wire);
+                        let _ = stream.write_all(&framed).await;
+                    }
+                });
+
+                let baseline_threads = count_os_threads();
+                let baseline_fds = count_open_fds();
+
+                let warmed_udp: Vec<SocketAddr> =
+                    lookup_host("udp-warm.test:80").await.unwrap().collect();
+                assert_eq!(warmed_udp, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+                let warmed_tcp: Vec<SocketAddr> =
+                    lookup_host("tcp-warm.test:80").await.unwrap().collect();
+                assert_eq!(warmed_tcp, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+
+                hold_queries.set(true);
+
+                for i in 0..24 {
+                    let mut fut = Box::pin(lookup_host(format!("cancel-eager-{i}.test:80")));
+                    assert!(poll_once(&mut fut).await.is_none());
+                    drop(fut);
+                }
+
+                for batch_idx in 0..3 {
+                    let mut batch = Vec::with_capacity(8);
+                    for i in 0..8 {
+                        let mut fut = Box::pin(TcpStream::connect(format!(
+                            "cancel-dispatched-{batch_idx}-{i}.test:80"
+                        )));
+                        assert!(poll_once(&mut fut).await.is_none());
+                        batch.push(fut);
+                    }
+                    Timer::new(Duration::from_millis(2)).await;
+                    drop(batch);
+                }
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while count_open_fds() != baseline_fds && Instant::now() < deadline {
+                    Timer::new(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    count_open_fds(),
+                    baseline_fds,
+                    "mid-flight DNS cancellations leaked FDs (baseline {baseline_fds})"
+                );
+                assert_eq!(
+                    count_os_threads(),
+                    baseline_threads,
+                    "native async DNS must spawn zero extra OS threads"
+                );
+
+                udp_task.cancel().await;
+                tcp_task.cancel().await;
+            });
+    }
+}
+
+/// Verifies that slow and blackholed native async DNS queries keep a
+/// `Placement::Fixed` executor core responsive (`Timer` ticks >= 5 times while
+/// DNS is pending), complete cleanly once the mock server replies, and respect
+/// `TcpStream::connect_timeout` with `ETIMEDOUT`.
+#[test]
+fn native_dns_slow_and_blackholed_keeps_pinned_core_responsive() {
+    let slow_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow_udp.local_addr().unwrap();
+
+    let ex = LocalExecutorBuilder::new(pinned_placement())
+        .dns_config(
+            DnsConfig::custom([slow_addr])
+                .with_timeout(Duration::from_secs(5))
+                .with_attempts(1)
+                .with_use_hosts_file(false)
+                .with_cache_capacity(0),
+        )
+        .make()
+        .unwrap();
+
+    ex.run(async move {
+        let udp = Rc::new(UdpSocket::from(Socket::from(slow_udp)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let port = live_addr.port();
+
+        let (release_tx, release_rx) = glommio::channels::local_channel::new_bounded::<()>(2);
+        let queries_seen = Rc::new(Cell::new(0usize));
+
+        let dns_task = glommio::spawn_local({
+            let udp = Rc::clone(&udp);
+            let queries_seen = Rc::clone(&queries_seen);
+            async move {
+                let mut buf = [0u8; 2048];
+                let mut held: Vec<(Message, SocketAddr)> = Vec::new();
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    queries_seen.set(queries_seen.get() + 1);
+                    let qname = req.queries[0].name.to_ascii().to_ascii_lowercase();
+                    if qname == "blackholed.test." {
+                        continue;
+                    }
+                    held.push((req, peer));
+                    if held.len() == 2 {
+                        let _ = release_rx.recv().await;
+                        for (pending_req, pending_peer) in held.drain(..) {
+                            let q = pending_req.queries[0].clone();
+                            let mut resp =
+                                Message::response(pending_req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), pending_peer).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let connect_done = Rc::new(Cell::new(false));
+        let connect_task = glommio::spawn_local({
+            let connect_done = Rc::clone(&connect_done);
+            async move {
+                let stream = TcpStream::connect(("gated.test", port)).await.unwrap();
+                connect_done.set(true);
+                stream
+            }
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while queries_seen.get() < 2 {
+            assert!(Instant::now() < wait_deadline, "DNS queries never arrived");
+            Timer::new(Duration::from_millis(1)).await;
+        }
+
+        let mut sibling_ticks = 0usize;
+        for _ in 0..5 {
+            assert!(
+                !connect_done.get(),
+                "connect completed before gated DNS released"
+            );
+            Timer::new(Duration::from_millis(2)).await;
+            sibling_ticks += 1;
+        }
+        assert_eq!(sibling_ticks, 5);
+
+        release_tx.send(()).await.unwrap();
+        let (server_res, mut client) =
+            futures_lite::future::zip(listener.accept(), connect_task).await;
+        let mut server = server_res.unwrap();
+        assert!(connect_done.get());
+        assert_eq!(client.peer_addr().unwrap(), live_addr);
+        echo_round_trip(&mut client, &mut server).await;
+
+        let start = Instant::now();
+        let timeout_err = assert_io_err(
+            TcpStream::connect_timeout("blackholed.test:80", Duration::from_millis(70)).await,
+            ErrorKind::TimedOut,
+        );
+        assert_eq!(timeout_err.raw_os_error(), Some(libc::ETIMEDOUT));
+        assert!(start.elapsed() < Duration::from_millis(350));
+
+        dns_task.cancel().await;
+    });
+}
+
+/// Verifies parallel `A` + `AAAA` resolution feeding RFC 8305 Happy Eyeballs
+/// failover, TC-bit truncated UDP -> TCP fallback, primary-to-secondary
+/// nameserver failover, spoofed-TXID rejection, search-domain + `ndots`
+/// expansion, and TTL cache hit + expiry against real local mock DNS servers.
+#[test]
+fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() {
+    let servfail_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let servfail_addr = servfail_udp.local_addr().unwrap();
+    let (std_udp, std_tcp, good_addr) = bind_mock_dns_udp_and_tcp();
+
+    let cfg = DnsConfig::custom([servfail_addr, good_addr])
+        .with_timeout(Duration::from_millis(250))
+        .with_attempts(2)
+        .with_search_domains(["svc.internal"])
+        .with_ndots(2)
+        .with_use_hosts_file(false)
+        .with_cache_capacity(64);
+
+    let ex = LocalExecutorBuilder::default()
+        .dns_config(cfg)
+        .make()
+        .unwrap();
+
+    ex.run(async move {
+        let bad_udp = UdpSocket::from(Socket::from(servfail_udp));
+        let good_udp = UdpSocket::from(Socket::from(std_udp));
+        let good_tcp = glommio_tcp_listener(std_tcp);
+
+        let servfail_hits = Rc::new(Cell::new(0usize));
+        let udp_hits = Rc::new(Cell::new(0usize));
+        let tcp_hits = Rc::new(Cell::new(0usize));
+
+        let servfail_task = glommio::spawn_local({
+            let servfail_hits = Rc::clone(&servfail_hits);
+            async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = bad_udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    servfail_hits.set(servfail_hits.get() + 1);
+                    let mut resp =
+                        Message::error_msg(req.metadata.id, OpCode::Query, ResponseCode::ServFail);
+                    resp.add_query(req.queries[0].clone());
+                    let _ = bad_udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            }
+        });
+
+        let good_udp_task = glommio::spawn_local({
+            let udp_hits = Rc::clone(&udp_hits);
+            async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = good_udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    udp_hits.set(udp_hits.get() + 1);
+                    let q = req.queries[0].clone();
+                    let qname = q.name.to_ascii().to_ascii_lowercase();
+
+                    if qname == "spoofed.ext.test." && q.query_type == RecordType::A {
+                        let mut spoof =
+                            Message::response(req.metadata.id.wrapping_add(7), OpCode::Query);
+                        spoof.add_query(q.clone());
+                        spoof.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 99))),
+                        ));
+                        let _ = good_udp.send_to(&spoof.to_vec().unwrap(), peer).await;
+                    }
+
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    match (qname.as_str(), q.query_type) {
+                        ("dual.ext.test.", RecordType::AAAA) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                            ));
+                        }
+                        ("dual.ext.test.", RecordType::A) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
+                            ));
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                        }
+                        ("trunc.ext.test.", RecordType::A) => {
+                            resp.metadata.truncation = true;
+                        }
+                        ("spoofed.ext.test.", RecordType::A) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::new(127, 0, 0, 42))),
+                            ));
+                        }
+                        ("api.v1.svc.internal.", RecordType::A) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::new(127, 0, 0, 55))),
+                            ));
+                        }
+                        ("short-ttl.ext.test.", RecordType::A) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                1,
+                                RData::A(A(Ipv4Addr::new(127, 0, 0, 77))),
+                            ));
+                        }
+                        ("short-ttl.ext.test.", RecordType::AAAA) => {
+                            resp.add_authority(Record::from_rdata(
+                                Name::from_ascii("ext.test.").unwrap(),
+                                1,
+                                RData::SOA(SOA::new(
+                                    Name::from_ascii("ns.ext.test.").unwrap(),
+                                    Name::from_ascii("admin.ext.test.").unwrap(),
+                                    1,
+                                    3600,
+                                    600,
+                                    86400,
+                                    1,
+                                )),
+                            ));
+                        }
+                        _ => {
+                            resp.metadata.response_code = ResponseCode::NXDomain;
+                        }
+                    }
+                    let _ = good_udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            }
+        });
+
+        let good_tcp_task = glommio::spawn_local({
+            let tcp_hits = Rc::clone(&tcp_hits);
+            async move {
+                loop {
+                    let Ok(mut stream) = good_tcp.accept().await else {
+                        break;
+                    };
+                    let mut len_buf = [0u8; 2];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        continue;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut req_buf = vec![0u8; len];
+                    if stream.read_exact(&mut req_buf).await.is_err() {
+                        continue;
+                    }
+                    let Ok(req) = Message::from_vec(&req_buf) else {
+                        continue;
+                    };
+                    tcp_hits.set(tcp_hits.get() + 1);
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    resp.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::A(A(Ipv4Addr::new(127, 0, 0, 10))),
+                    ));
+                    resp.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::A(A(Ipv4Addr::new(127, 0, 0, 11))),
+                    ));
+                    let wire = resp.to_vec().unwrap();
+                    let mut framed = Vec::with_capacity(2 + wire.len());
+                    framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                    framed.extend_from_slice(&wire);
+                    let _ = stream.write_all(&framed).await;
+                }
+            }
+        });
+
+        let v4_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_live = v4_listener.local_addr().unwrap();
+        let (mut server, mut client) = try_zip(
+            v4_listener.accept(),
+            TcpStream::connect_timeout(("dual.ext.test", v4_live.port()), Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.peer_addr().unwrap(), v4_live);
+        assert!(servfail_hits.get() >= 1);
+        echo_round_trip(&mut client, &mut server).await;
+
+        let trunc_addrs: Vec<SocketAddr> =
+            lookup_host("trunc.ext.test:443").await.unwrap().collect();
+        assert_eq!(
+            trunc_addrs,
+            vec![
+                SocketAddr::from(([127, 0, 0, 10], 443)),
+                SocketAddr::from(([127, 0, 0, 11], 443)),
+            ]
+        );
+        assert_eq!(tcp_hits.get(), 1);
+
+        let spoofed_addrs: Vec<SocketAddr> =
+            lookup_host("spoofed.ext.test:80").await.unwrap().collect();
+        assert_eq!(spoofed_addrs, vec![SocketAddr::from(([127, 0, 0, 42], 80))]);
+
+        let search_addrs: Vec<SocketAddr> = lookup_host("api.v1:8080").await.unwrap().collect();
+        assert_eq!(
+            search_addrs,
+            vec![SocketAddr::from(([127, 0, 0, 55], 8080))]
+        );
+
+        let ttl_first: Vec<SocketAddr> = lookup_host("short-ttl.ext.test:80")
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(ttl_first, vec![SocketAddr::from(([127, 0, 0, 77], 80))]);
+        let hits_after_first = udp_hits.get();
+
+        let ttl_cached: Vec<SocketAddr> = lookup_host("short-ttl.ext.test:81")
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(ttl_cached, vec![SocketAddr::from(([127, 0, 0, 77], 81))]);
+        assert_eq!(
+            udp_hits.get(),
+            hits_after_first,
+            "second lookup within TTL must be served from shard cache"
+        );
+
+        Timer::new(Duration::from_millis(1150)).await;
+        let ttl_expired: Vec<SocketAddr> = lookup_host("short-ttl.ext.test:82")
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(ttl_expired, vec![SocketAddr::from(([127, 0, 0, 77], 82))]);
+        assert!(
+            udp_hits.get() > hits_after_first,
+            "lookup after 1s TTL expiry must re-query upstream DNS"
+        );
+
+        servfail_task.cancel().await;
+        good_udp_task.cancel().await;
+        good_tcp_task.cancel().await;
+    });
 }

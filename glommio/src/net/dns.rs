@@ -11,10 +11,14 @@
 //! `localhost` / `*.localhost` names resolve synchronously without touching the
 //! filesystem or network. Hostname network queries execute natively on the
 //! calling [`LocalExecutor`](crate::LocalExecutor)'s `io_uring` reactor with
-//! shard-local singleflight coalescing, bounded socket concurrency, and an
-//! `O(1)` LRU TTL cache. System `/etc/resolv.conf` and `/etc/hosts` loading and
-//! parsing run off the executor thread on the executor's existing blocking
-//! thread pool, sharing parsed `/etc/hosts` tables across executors via [`Arc`].
+//! shard-local singleflight coalescing, bounded per-shard socket concurrency
+//! (`(RLIMIT_NOFILE / 8).clamp(16, 256)`, falling back to `64` if the limit
+//! cannot be queried), and an `O(1)` LRU TTL cache. System `/etc/resolv.conf`
+//! and `/etc/hosts` loading and parsing run off the executor thread on the
+//! executor's existing blocking thread pool (sharing parsed `/etc/hosts` tables
+//! across executors via [`Arc`]); after the initial cold load, post-cooldown
+//! reloads run stale-while-revalidate in the background without delaying
+//! lookups.
 
 use crate::{
     net::{TcpConnector, UdpSocket},
@@ -45,7 +49,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     rc::{Rc, Weak},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -74,8 +78,35 @@ const MAX_RESOLV_ATTEMPTS: u32 = 5;
 /// Maximum `ndots` value accepted by `resolv.conf(5)` and [`DnsConfig::ndots`].
 const MAX_DNS_NDOTS: u8 = 15;
 
-/// Maximum number of concurrent upstream DNS sockets open on a single shard.
-const MAX_CONCURRENT_DNS_SOCKETS: u64 = 64;
+/// Fallback maximum number of concurrent upstream DNS sockets open on a single
+/// shard when `RLIMIT_NOFILE` cannot be queried or under Miri.
+const DEFAULT_CONCURRENT_DNS_SOCKETS: u64 = 64;
+
+/// Lower bound on the dynamic per-shard concurrent DNS socket cap derived from
+/// soft `RLIMIT_NOFILE`.
+const MIN_CONCURRENT_DNS_SOCKETS: u64 = 16;
+
+/// Upper bound on the dynamic per-shard concurrent DNS socket cap derived from
+/// soft `RLIMIT_NOFILE`.
+const MAX_CONCURRENT_DNS_SOCKETS: u64 = 256;
+
+fn dns_socket_permits_for_nofile(soft_nofile: u64) -> u64 {
+    (soft_nofile / 8).clamp(MIN_CONCURRENT_DNS_SOCKETS, MAX_CONCURRENT_DNS_SOCKETS)
+}
+
+fn default_dns_socket_permits() -> u64 {
+    #[cfg(miri)]
+    {
+        DEFAULT_CONCURRENT_DNS_SOCKETS
+    }
+    #[cfg(not(miri))]
+    {
+        match rlimit::Resource::NOFILE.get() {
+            Ok((soft, _hard)) => dns_socket_permits_for_nofile(soft),
+            Err(_) => DEFAULT_CONCURRENT_DNS_SOCKETS,
+        }
+    }
+}
 
 /// Maximum number of deduplicated IP records retained per `(name, record_type)` answer.
 const MAX_RECORDS_PER_ENTRY: usize = 64;
@@ -161,6 +192,12 @@ pub enum DnsError {
     Timeout,
     /// No upstream DNS nameservers were configured.
     NoNameservers,
+    /// An upstream DNS nameserver could not be reached due to a transport or
+    /// socket error (such as connection refused or network unreachable).
+    Unreachable {
+        /// Upstream nameserver socket address that could not be reached.
+        server: SocketAddr,
+    },
 }
 
 impl fmt::Display for DnsError {
@@ -172,6 +209,7 @@ impl fmt::Display for DnsError {
             }
             Self::Timeout => f.write_str("DNS query timed out"),
             Self::NoNameservers => f.write_str("no DNS nameservers configured"),
+            Self::Unreachable { server } => write!(f, "DNS server {server} is unreachable"),
         }
     }
 }
@@ -192,6 +230,17 @@ fn dns_timeout_error() -> io::Error {
 
 fn dns_no_nameservers_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, DnsError::NoNameservers)
+}
+
+fn wrap_nameserver_transport_error(server: SocketAddr, err: io::Error) -> io::Error {
+    if err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<DnsError>())
+        .is_some()
+    {
+        return err;
+    }
+    io::Error::new(err.kind(), DnsError::Unreachable { server })
 }
 
 fn clone_io_error(err: &io::Error) -> io::Error {
@@ -217,8 +266,15 @@ enum DnsConfigSource {
 /// `/etc/resolv.conf` and `/etc/hosts` off the executor thread on its
 /// blocking thread pool on the first non-literal hostname lookup (sharing
 /// parsed `/etc/hosts` tables across executors via [`Arc`]), while network DNS
-/// queries execute natively on `io_uring`. Executors that never resolve
-/// hostnames perform zero startup I/O and zero resolver allocations.
+/// queries execute natively on `io_uring`. After the initial load, periodic
+/// file reload checks run stale-while-revalidate in the background after the
+/// 5-second cooldown without blocking subsequent lookups. Executors that never
+/// resolve hostnames perform zero startup I/O and zero resolver allocations.
+///
+/// Each shard caps concurrent upstream DNS sockets dynamically from the
+/// process's soft `RLIMIT_NOFILE` as `(soft_nofile / 8).clamp(16, 256)`
+/// (falling back to `64` if `RLIMIT_NOFILE` cannot be queried), acquiring a
+/// permit before starting each per-attempt exchange timeout.
 ///
 /// Use [`DnsConfig::custom`] to point an executor at explicit upstream
 /// nameserver socket addresses (including non-standard ports) without reading
@@ -312,6 +368,16 @@ impl DnsConfig {
     /// Overrides the `timeout` option from `/etc/resolv.conf` when using
     /// [`DnsConfig::system`]. Passing [`Duration::ZERO`] causes hostname
     /// lookups to fail with [`io::ErrorKind::InvalidInput`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::net::DnsConfig;
+    /// use std::time::Duration;
+    ///
+    /// let cfg = DnsConfig::system().timeout(Duration::from_secs(2));
+    /// assert_ne!(cfg, DnsConfig::system());
+    /// ```
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
@@ -322,6 +388,15 @@ impl DnsConfig {
     ///
     /// Values below `1` are clamped to `1`. Overrides the `attempts` option
     /// from `/etc/resolv.conf` when using [`DnsConfig::system`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::net::DnsConfig;
+    ///
+    /// let cfg = DnsConfig::system().attempts(3);
+    /// assert_ne!(cfg, DnsConfig::system());
+    /// ```
     #[must_use]
     pub fn attempts(mut self, attempts: usize) -> Self {
         self.attempts = Some(attempts);
@@ -332,6 +407,15 @@ impl DnsConfig {
     ///
     /// Overrides `search` / `domain` directives from `/etc/resolv.conf` when
     /// using [`DnsConfig::system`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::net::DnsConfig;
+    ///
+    /// let cfg = DnsConfig::system().search_domains(["svc.internal", "corp.internal"]);
+    /// assert_ne!(cfg, DnsConfig::system());
+    /// ```
     #[must_use]
     pub fn search_domains<I, S>(mut self, domains: I) -> Self
     where
@@ -348,6 +432,15 @@ impl DnsConfig {
     ///
     /// Values above `15` are clamped to `15` per `resolv.conf(5)`. Overrides
     /// `options ndots` from `/etc/resolv.conf` when using [`DnsConfig::system`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::net::DnsConfig;
+    ///
+    /// let cfg = DnsConfig::system().ndots(2);
+    /// assert_ne!(cfg, DnsConfig::system());
+    /// ```
     #[must_use]
     pub fn ndots(mut self, ndots: u8) -> Self {
         self.ndots = Some(ndots.min(MAX_DNS_NDOTS));
@@ -356,6 +449,17 @@ impl DnsConfig {
 
     /// Controls whether `/etc/hosts` is consulted before issuing network DNS
     /// queries.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::net::DnsConfig;
+    /// use std::net::SocketAddr;
+    ///
+    /// let ns: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    /// let cfg = DnsConfig::custom([ns]).use_hosts_file(false);
+    /// assert_ne!(cfg, DnsConfig::custom([ns]));
+    /// ```
     #[must_use]
     pub fn use_hosts_file(mut self, enabled: bool) -> Self {
         self.use_hosts_file = enabled;
@@ -366,6 +470,15 @@ impl DnsConfig {
     /// shard-local TTL cache.
     ///
     /// Passing `0` disables caching completely.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::net::DnsConfig;
+    ///
+    /// let cfg = DnsConfig::system().cache_capacity(256);
+    /// assert_ne!(cfg, DnsConfig::system());
+    /// ```
     #[must_use]
     pub fn cache_capacity(mut self, capacity: usize) -> Self {
         self.cache_capacity = capacity;
@@ -548,10 +661,25 @@ struct SharedHostsEntry {
     table: Arc<HostsTable>,
 }
 
+struct SharedHostsCache {
+    entries: Vec<SharedHostsEntry>,
+    in_progress: Vec<(PathBuf, FileFingerprint)>,
+    retired: Vec<Arc<HostsTable>>,
+}
+
 /// Process-wide bounded cache of parsed `/etc/hosts` tables keyed by
-/// `(path, FileFingerprint)` so multiple executors share one `Arc<HostsTable>`
-/// without re-reading or re-parsing unchanged files.
-static SHARED_HOSTS: Mutex<Vec<SharedHostsEntry>> = Mutex::new(Vec::new());
+/// `(path, FileFingerprint)` with blocking-thread singleflight coalescing and
+/// deferred retirement so multiple executors share one `Arc<HostsTable>`
+/// without duplicate cold parses and never free superseded large tables on an
+/// executor thread.
+static SHARED_HOSTS: (Mutex<SharedHostsCache>, Condvar) = (
+    Mutex::new(SharedHostsCache {
+        entries: Vec::new(),
+        in_progress: Vec::new(),
+        retired: Vec::new(),
+    }),
+    Condvar::new(),
+);
 
 #[cfg(test)]
 static HOSTS_PARSE_COUNTERS: Mutex<Vec<(PathBuf, Arc<std::sync::atomic::AtomicUsize>)>> =
@@ -570,43 +698,130 @@ fn hosts_parse_counter_for(path: &Path) -> Arc<std::sync::atomic::AtomicUsize> {
     counter
 }
 
-fn shared_hosts_lookup(path: &Path, fp: &FileFingerprint) -> Option<Arc<HostsTable>> {
-    let mut cache = SHARED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = cache
-        .iter()
-        .position(|entry| entry.path == path && &entry.fp == fp)?;
-    let entry = cache.remove(pos);
-    let table = Arc::clone(&entry.table);
-    cache.push(entry);
-    Some(table)
+/// Drops retired `Arc<HostsTable>` instances whose strong count has fallen to
+/// `1` on the calling blocking worker thread outside the `SHARED_HOSTS` lock.
+fn reap_retired_hosts_blocking() {
+    let mut to_drop = Vec::new();
+    {
+        let mut cache = SHARED_HOSTS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < cache.retired.len() {
+            if Arc::strong_count(&cache.retired[i]) == 1 {
+                to_drop.push(cache.retired.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    drop(to_drop);
 }
 
-fn shared_hosts_insert(
+struct SharedHostsInProgressGuard {
     path: PathBuf,
     fp: FileFingerprint,
-    table: Arc<HostsTable>,
-) -> Arc<HostsTable> {
-    let mut cache = SHARED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = cache
-        .iter()
-        .position(|entry| entry.path == path && entry.fp == fp)
-    {
-        let entry = cache.remove(pos);
-        let existing = Arc::clone(&entry.table);
-        cache.push(entry);
-        return existing;
+    completed: bool,
+}
+
+impl SharedHostsInProgressGuard {
+    fn finish(mut self, table: Arc<HostsTable>) -> Arc<HostsTable> {
+        self.completed = true;
+        let (lock, cvar) = &SHARED_HOSTS;
+        let result = {
+            let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache
+                .in_progress
+                .iter()
+                .position(|(p, f)| p == &self.path && f == &self.fp)
+            {
+                cache.in_progress.swap_remove(pos);
+            }
+            if let Some(pos) = cache
+                .entries
+                .iter()
+                .position(|entry| entry.path == self.path && entry.fp == self.fp)
+            {
+                let entry = cache.entries.remove(pos);
+                let existing = Arc::clone(&entry.table);
+                cache.entries.push(entry);
+                existing
+            } else {
+                if let Some(pos) = cache
+                    .entries
+                    .iter()
+                    .position(|entry| entry.path == self.path)
+                {
+                    let superseded = cache.entries.remove(pos);
+                    cache.retired.push(superseded.table);
+                } else if cache.entries.len() >= SHARED_HOSTS_CAPACITY {
+                    let evicted = cache.entries.remove(0);
+                    cache.retired.push(evicted.table);
+                }
+                cache.entries.push(SharedHostsEntry {
+                    path: self.path.clone(),
+                    fp: self.fp.clone(),
+                    table: Arc::clone(&table),
+                });
+                table
+            }
+        };
+        cvar.notify_all();
+        result
     }
-    if let Some(pos) = cache.iter().position(|entry| entry.path == path) {
-        cache.remove(pos);
-    } else if cache.len() >= SHARED_HOSTS_CAPACITY {
-        cache.remove(0);
+}
+
+impl Drop for SharedHostsInProgressGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let (lock, cvar) = &SHARED_HOSTS;
+        {
+            let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache
+                .in_progress
+                .iter()
+                .position(|(p, f)| p == &self.path && f == &self.fp)
+            {
+                cache.in_progress.swap_remove(pos);
+            }
+        }
+        cvar.notify_all();
     }
-    cache.push(SharedHostsEntry {
-        path,
-        fp,
-        table: Arc::clone(&table),
-    });
-    table
+}
+
+enum SharedHostsClaim {
+    Hit(Arc<HostsTable>),
+    Leader(SharedHostsInProgressGuard),
+}
+
+/// Looks up `(path, fp)` in [`SHARED_HOSTS`] or claims exclusive parse
+/// leadership on the calling blocking worker thread, waiting on the condition
+/// variable if another blocking thread is already parsing the same snapshot.
+fn shared_hosts_lookup_or_claim(path: &Path, fp: &FileFingerprint) -> SharedHostsClaim {
+    let (lock, cvar) = &SHARED_HOSTS;
+    let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|entry| entry.path == path && &entry.fp == fp)
+        {
+            let entry = cache.entries.remove(pos);
+            let table = Arc::clone(&entry.table);
+            cache.entries.push(entry);
+            return SharedHostsClaim::Hit(table);
+        }
+        if cache.in_progress.iter().any(|(p, f)| p == path && f == fp) {
+            cache = cvar.wait(cache).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        cache.in_progress.push((path.to_path_buf(), fp.clone()));
+        return SharedHostsClaim::Leader(SharedHostsInProgressGuard {
+            path: path.to_path_buf(),
+            fp: fp.clone(),
+            completed: false,
+        });
+    }
 }
 
 fn read_open_file_capped(file: &mut std::fs::File, hint_len: u64) -> io::Result<Vec<u8>> {
@@ -646,9 +861,12 @@ fn load_resolv_blocking(path: &Path, prev_fp: Option<&FileFingerprint>) -> Parse
     ParsedResolvReload::Loaded(fp, parse_resolv_conf_bytes(&data))
 }
 
-/// Reads and parses `/etc/hosts` on a blocking worker thread, reusing the
-/// process-wide [`SHARED_HOSTS`] `Arc<HostsTable>` when `(path, fp)` matches.
+/// Reads and parses `/etc/hosts` on a blocking worker thread, reaping any
+/// retired tables off the executor thread and reusing or coalescing parses via
+/// [`SHARED_HOSTS`] when `(path, fp)` matches.
 fn load_hosts_blocking(path: &Path, prev_fp: Option<&FileFingerprint>) -> ParsedHostsReload {
+    reap_retired_hosts_blocking();
+
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return ParsedHostsReload::Missing,
@@ -665,9 +883,10 @@ fn load_hosts_blocking(path: &Path, prev_fp: Option<&FileFingerprint>) -> Parsed
     if prev_fp == Some(&fp) {
         return ParsedHostsReload::Unchanged;
     }
-    if let Some(shared) = shared_hosts_lookup(path, &fp) {
-        return ParsedHostsReload::Loaded(fp, shared);
-    }
+    let guard = match shared_hosts_lookup_or_claim(path, &fp) {
+        SharedHostsClaim::Hit(shared) => return ParsedHostsReload::Loaded(fp, shared),
+        SharedHostsClaim::Leader(guard) => guard,
+    };
     let data = match read_open_file_capped(&mut file, meta.len()) {
         Ok(data) => data,
         Err(_) => return ParsedHostsReload::TransientError,
@@ -677,7 +896,7 @@ fn load_hosts_blocking(path: &Path, prev_fp: Option<&FileFingerprint>) -> Parsed
         hosts_parse_counter_for(path).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let parsed = Arc::new(HostsTable::parse(&String::from_utf8_lossy(&data)));
-    let shared = shared_hosts_insert(path.to_path_buf(), fp.clone(), parsed);
+    let shared = guard.finish(parsed);
     ParsedHostsReload::Loaded(fp, shared)
 }
 
@@ -1352,6 +1571,35 @@ impl LazyDnsResolver {
 type QueryInFlightSlot = Rc<RefCell<InFlightState<io::Result<CachedOutcome>>>>;
 type ReloadInFlightSlot = Rc<RefCell<InFlightState<Rc<EffectiveConfig>>>>;
 
+#[derive(Debug)]
+struct BgReloadHandle {
+    id: u64,
+    task: Option<Task<()>>,
+}
+
+/// Clears a background stale-while-revalidate reload slot on completion or
+/// unwind and detaches its own [`Task`] handle outside any `RefCell` borrow.
+struct BgReloadGuard {
+    resolver: Weak<RefCell<ShardDnsResolver>>,
+    id: u64,
+}
+
+impl Drop for BgReloadGuard {
+    fn drop(&mut self) {
+        let task = self.resolver.upgrade().and_then(|resolver| {
+            let mut res = resolver.try_borrow_mut().ok()?;
+            if res.bg_reload.as_ref().is_some_and(|h| h.id == self.id) {
+                res.bg_reload.take().and_then(|h| h.task)
+            } else {
+                None
+            }
+        });
+        if let Some(task) = task {
+            drop(task.detach());
+        }
+    }
+}
+
 /// Shard-local DNS resolver owned by an executor's
 /// [`ExecutorContext`](crate::executor::ExecutorContext).
 ///
@@ -1376,6 +1624,8 @@ pub(crate) struct ShardDnsResolver {
     socket_permits: Option<Rc<Semaphore>>,
     in_flight: HashMap<InFlightKey, QueryInFlightSlot>,
     in_flight_reload: Option<ReloadInFlightSlot>,
+    bg_reload: Option<BgReloadHandle>,
+    next_bg_reload_id: u64,
     #[cfg(test)]
     blocking_reloads: usize,
 }
@@ -1384,6 +1634,7 @@ impl Drop for ShardDnsResolver {
     fn drop(&mut self) {
         let query_slots: Vec<QueryInFlightSlot> = self.in_flight.drain().map(|(_, v)| v).collect();
         let reload_slot = self.in_flight_reload.take();
+        let bg_reload = self.bg_reload.take();
 
         for slot in query_slots {
             let (waiters, driver) = match slot.try_borrow_mut() {
@@ -1405,6 +1656,12 @@ impl Drop for ShardDnsResolver {
             if let Some(driver) = driver {
                 driver.cancel_in_place();
                 drop(driver);
+            }
+        }
+        if let Some(bg) = bg_reload {
+            if let Some(task) = bg.task {
+                task.cancel_in_place();
+                drop(task);
             }
         }
     }
@@ -1430,6 +1687,8 @@ impl ShardDnsResolver {
             socket_permits: None,
             in_flight: HashMap::new(),
             in_flight_reload: None,
+            bg_reload: None,
+            next_bg_reload_id: 0,
             #[cfg(test)]
             blocking_reloads: 0,
         }
@@ -1460,6 +1719,8 @@ impl ShardDnsResolver {
             socket_permits: None,
             in_flight: HashMap::new(),
             in_flight_reload: None,
+            bg_reload: None,
+            next_bg_reload_id: 0,
             blocking_reloads: 0,
         }
     }
@@ -1467,7 +1728,7 @@ impl ShardDnsResolver {
     fn socket_permits(&mut self) -> Rc<Semaphore> {
         Rc::clone(
             self.socket_permits
-                .get_or_insert_with(|| Rc::new(Semaphore::new(MAX_CONCURRENT_DNS_SOCKETS))),
+                .get_or_insert_with(|| Rc::new(Semaphore::new(default_dns_socket_permits()))),
         )
     }
 
@@ -1576,14 +1837,12 @@ impl ShardDnsResolver {
         hosts_reload: ParsedHostsReload,
     ) -> Rc<EffectiveConfig> {
         let had_prior_effective = self.effective.is_some();
-        let mut had_transient_error = false;
         let mut state_changed = false;
 
         match resolv_reload {
-            ParsedResolvReload::NotNeeded | ParsedResolvReload::Unchanged => {}
-            ParsedResolvReload::TransientError => {
-                had_transient_error = true;
-            }
+            ParsedResolvReload::NotNeeded
+            | ParsedResolvReload::Unchanged
+            | ParsedResolvReload::TransientError => {}
             ParsedResolvReload::Missing => {
                 if self.resolv_state != FileLoadState::Absent {
                     self.resolv = Some(ParsedResolvConf::default());
@@ -1602,10 +1861,9 @@ impl ShardDnsResolver {
         }
 
         match hosts_reload {
-            ParsedHostsReload::NotNeeded | ParsedHostsReload::Unchanged => {}
-            ParsedHostsReload::TransientError => {
-                had_transient_error = true;
-            }
+            ParsedHostsReload::NotNeeded
+            | ParsedHostsReload::Unchanged
+            | ParsedHostsReload::TransientError => {}
             ParsedHostsReload::Missing => {
                 if self.hosts_state != FileLoadState::Absent {
                     self.hosts = Some(Arc::new(HostsTable::fallback_localhost()));
@@ -1623,9 +1881,7 @@ impl ShardDnsResolver {
             }
         }
 
-        if !had_transient_error {
-            self.last_system_check = Some(self.last_system_check.map_or(now, |prev| prev.max(now)));
-        }
+        self.last_system_check = Some(self.last_system_check.map_or(now, |prev| prev.max(now)));
 
         if state_changed && had_prior_effective {
             self.config_epoch = self.config_epoch.wrapping_add(1);
@@ -1677,6 +1933,11 @@ async fn prepare_lookup(
 ) -> Rc<EffectiveConfig> {
     enum ReloadAction {
         Cached(Rc<EffectiveConfig>),
+        BackgroundReload {
+            eff: Rc<EffectiveConfig>,
+            plan: Box<ReloadPlan>,
+            id: u64,
+        },
         Join(ReloadInFlightSlot),
         Start(Box<ReloadPlan>, ReloadInFlightSlot),
     }
@@ -1687,7 +1948,20 @@ async fn prepare_lookup(
             match res.plan_system_reload(now) {
                 ReloadDecision::Cached(eff) => ReloadAction::Cached(eff),
                 ReloadDecision::Reload(plan) => {
-                    if let Some(existing) = res.in_flight_reload.as_ref() {
+                    if let Some(eff) = res.effective.as_ref().map(Rc::clone) {
+                        if res.bg_reload.is_some() || res.in_flight_reload.is_some() {
+                            ReloadAction::Cached(eff)
+                        } else {
+                            #[cfg(test)]
+                            {
+                                res.blocking_reloads = res.blocking_reloads.saturating_add(1);
+                            }
+                            res.next_bg_reload_id = res.next_bg_reload_id.wrapping_add(1);
+                            let id = res.next_bg_reload_id;
+                            res.bg_reload = Some(BgReloadHandle { id, task: None });
+                            ReloadAction::BackgroundReload { eff, plan, id }
+                        }
+                    } else if let Some(existing) = res.in_flight_reload.as_ref() {
                         ReloadAction::Join(Rc::clone(existing))
                     } else {
                         #[cfg(test)]
@@ -1704,6 +1978,45 @@ async fn prepare_lookup(
 
         let slot = match action {
             ReloadAction::Cached(eff) => return eff,
+            ReloadAction::BackgroundReload { eff, plan, id } => {
+                let resolver_weak = Rc::downgrade(resolver);
+                let task = crate::spawn_local_into(
+                    async move {
+                        let _guard = BgReloadGuard {
+                            resolver: Weak::clone(&resolver_weak),
+                            id,
+                        };
+                        let (resolv_reload, hosts_reload) = crate::executor()
+                            .spawn_blocking(move || load_system_files_blocking(*plan))
+                            .await;
+                        let Some(resolver_rc) = resolver_weak.upgrade() else {
+                            return;
+                        };
+                        let _ = resolver_rc.borrow_mut().apply_system_reload(
+                            now,
+                            resolv_reload,
+                            hosts_reload,
+                        );
+                    },
+                    TaskQueueHandle::default(),
+                )
+                .expect("default task queue always exists");
+
+                let cancel_now = {
+                    let mut res = resolver.borrow_mut();
+                    if let Some(handle) = res.bg_reload.as_mut().filter(|h| h.id == id) {
+                        handle.task = Some(task);
+                        None
+                    } else {
+                        Some(task)
+                    }
+                };
+                if let Some(task) = cancel_now {
+                    task.cancel_in_place();
+                    drop(task);
+                }
+                return eff;
+            }
             ReloadAction::Join(slot) => {
                 slot.borrow_mut().active_waiters += 1;
                 slot
@@ -1770,20 +2083,27 @@ async fn prepare_lookup(
 
 /// Generates an unpredictable 16-bit DNS transaction ID.
 ///
-/// Uses `libc::getrandom(2)` on Linux targets outside Miri, falling back to a
-/// SplitMix64 stream seeded from [`RandomState`] under Miri or if `getrandom`
-/// fails.
+/// Uses non-blocking `libc::getrandom(2)` (`GRND_NONBLOCK`) on Linux targets
+/// outside Miri so executor threads never block during early boot, falling back
+/// to a SplitMix64 stream seeded from [`RandomState`] under Miri or if
+/// `getrandom` returns `EAGAIN` or another error.
 ///
 /// # Safety
 ///
 /// Passes a valid writable 2-byte stack buffer `&mut buf` with its exact length
-/// `2` and flags `0` to `libc::getrandom`.
+/// `2` and `libc::GRND_NONBLOCK` to `libc::getrandom`.
 fn generate_txid(rng_state: &mut u64) -> u16 {
     #[cfg(not(miri))]
     {
         let mut buf = [0u8; 2];
         loop {
-            let ret = unsafe { libc::getrandom(buf.as_mut_ptr().cast::<libc::c_void>(), 2, 0) };
+            let ret = unsafe {
+                libc::getrandom(
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    2,
+                    libc::GRND_NONBLOCK,
+                )
+            };
             if ret == 2 {
                 return u16::from_ne_bytes(buf);
             }
@@ -2219,15 +2539,14 @@ fn is_rfc6761_localhost(host: &str) -> bool {
     if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    let suffix_len = ".localhost".len();
-    if trimmed.len() <= suffix_len {
+    let suffix_len = b".localhost".len();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= suffix_len
+        || !bytes[bytes.len() - suffix_len..].eq_ignore_ascii_case(b".localhost")
+    {
         return false;
     }
-    let split = trimmed.len() - suffix_len;
-    let (prefix, suffix) = trimmed.split_at(split);
-    if !suffix.eq_ignore_ascii_case(".localhost") {
-        return false;
-    }
+    let (prefix, _) = trimmed.split_at(bytes.len() - suffix_len);
     if prefix.is_empty()
         || prefix.starts_with('.')
         || prefix.ends_with('.')
@@ -2338,13 +2657,17 @@ async fn acquire_socket_permit(
     .await
 }
 
+#[cfg(test)]
+thread_local! {
+    static UDP_REJECTED_PACKETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum UdpOutcome {
     Message(Message),
     Truncated,
 }
 
 async fn exchange_udp_once(
-    socket_permits: &Rc<Semaphore>,
     nameserver: SocketAddr,
     wire_query: &[u8],
     txid: u16,
@@ -2352,7 +2675,6 @@ async fn exchange_udp_once(
     qtype: RecordType,
     deadline: Instant,
 ) -> io::Result<UdpOutcome> {
-    let _permit = acquire_socket_permit(socket_permits, deadline).await?;
     let socket = bind_connected_udp(nameserver)?;
     with_deadline(deadline, async {
         socket.send(wire_query).await.map_err(glommio_err_to_io)
@@ -2382,6 +2704,8 @@ async fn exchange_udp_once(
         }
 
         rejected = rejected.saturating_add(1);
+        #[cfg(test)]
+        UDP_REJECTED_PACKETS.with(|counter| counter.set(counter.get().saturating_add(1)));
         if rejected.is_multiple_of(UDP_REJECT_YIELD_INTERVAL) {
             futures_lite::future::yield_now().await;
         } else {
@@ -2391,7 +2715,6 @@ async fn exchange_udp_once(
 }
 
 async fn exchange_tcp_once(
-    socket_permits: &Rc<Semaphore>,
     nameserver: SocketAddr,
     wire_query: &[u8],
     txid: u16,
@@ -2399,7 +2722,6 @@ async fn exchange_tcp_once(
     qtype: RecordType,
     deadline: Instant,
 ) -> io::Result<Message> {
-    let _permit = acquire_socket_permit(socket_permits, deadline).await?;
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
         return Err(dns_timeout_error());
     };
@@ -2473,7 +2795,6 @@ fn next_txid_weak(resolver: &Weak<RefCell<ShardDnsResolver>>) -> io::Result<u16>
 
 async fn exchange_tcp_with_edns_fallback(
     resolver: &Weak<RefCell<ShardDnsResolver>>,
-    socket_permits: &Rc<Semaphore>,
     nameserver: SocketAddr,
     qname: &Name,
     qtype: RecordType,
@@ -2481,36 +2802,18 @@ async fn exchange_tcp_with_edns_fallback(
 ) -> io::Result<Message> {
     let txid = next_txid_weak(resolver)?;
     let wire_edns = build_query_wire(txid, qname, qtype, true)?;
-    let msg = exchange_tcp_once(
-        socket_permits,
-        nameserver,
-        &wire_edns,
-        txid,
-        qname,
-        qtype,
-        deadline,
-    )
-    .await?;
+    let msg = exchange_tcp_once(nameserver, &wire_edns, txid, qname, qtype, deadline).await?;
     if is_edns_rejected(msg.metadata.response_code) {
         let plain_txid = next_txid_weak(resolver)?;
         let wire_plain = build_query_wire(plain_txid, qname, qtype, false)?;
-        return exchange_tcp_once(
-            socket_permits,
-            nameserver,
-            &wire_plain,
-            plain_txid,
-            qname,
-            qtype,
-            deadline,
-        )
-        .await;
+        return exchange_tcp_once(nameserver, &wire_plain, plain_txid, qname, qtype, deadline)
+            .await;
     }
     Ok(msg)
 }
 
 async fn exchange_nameserver(
     resolver: &Weak<RefCell<ShardDnsResolver>>,
-    socket_permits: &Rc<Semaphore>,
     nameserver: SocketAddr,
     qname: &Name,
     qtype: RecordType,
@@ -2518,41 +2821,17 @@ async fn exchange_nameserver(
     use_vc: bool,
 ) -> io::Result<Message> {
     if use_vc {
-        let msg = exchange_tcp_with_edns_fallback(
-            resolver,
-            socket_permits,
-            nameserver,
-            qname,
-            qtype,
-            deadline,
-        )
-        .await?;
+        let msg =
+            exchange_tcp_with_edns_fallback(resolver, nameserver, qname, qtype, deadline).await?;
         return check_definitive_rcode(nameserver, msg);
     }
 
     let txid = next_txid_weak(resolver)?;
     let wire_edns = build_query_wire(txid, qname, qtype, true)?;
-    let msg = match exchange_udp_once(
-        socket_permits,
-        nameserver,
-        &wire_edns,
-        txid,
-        qname,
-        qtype,
-        deadline,
-    )
-    .await?
-    {
+    let msg = match exchange_udp_once(nameserver, &wire_edns, txid, qname, qtype, deadline).await? {
         UdpOutcome::Truncated => {
-            let msg = exchange_tcp_with_edns_fallback(
-                resolver,
-                socket_permits,
-                nameserver,
-                qname,
-                qtype,
-                deadline,
-            )
-            .await?;
+            let msg = exchange_tcp_with_edns_fallback(resolver, nameserver, qname, qtype, deadline)
+                .await?;
             return check_definitive_rcode(nameserver, msg);
         }
         UdpOutcome::Message(msg) => msg,
@@ -2561,62 +2840,34 @@ async fn exchange_nameserver(
     if is_edns_rejected(msg.metadata.response_code) {
         let plain_txid = next_txid_weak(resolver)?;
         let wire_plain = build_query_wire(plain_txid, qname, qtype, false)?;
-        let plain_msg = match exchange_udp_once(
-            socket_permits,
-            nameserver,
-            &wire_plain,
-            plain_txid,
-            qname,
-            qtype,
-            deadline,
-        )
-        .await?
-        {
-            UdpOutcome::Truncated => {
-                let tcp_txid = next_txid_weak(resolver)?;
-                let tcp_wire = build_query_wire(tcp_txid, qname, qtype, false)?;
-                exchange_tcp_once(
-                    socket_permits,
-                    nameserver,
-                    &tcp_wire,
-                    tcp_txid,
-                    qname,
-                    qtype,
-                    deadline,
-                )
+        let plain_msg =
+            match exchange_udp_once(nameserver, &wire_plain, plain_txid, qname, qtype, deadline)
                 .await?
-            }
-            UdpOutcome::Message(mut m) => {
-                if m.metadata.truncation {
+            {
+                UdpOutcome::Truncated => {
                     let tcp_txid = next_txid_weak(resolver)?;
                     let tcp_wire = build_query_wire(tcp_txid, qname, qtype, false)?;
-                    m = exchange_tcp_once(
-                        socket_permits,
-                        nameserver,
-                        &tcp_wire,
-                        tcp_txid,
-                        qname,
-                        qtype,
-                        deadline,
-                    )
-                    .await?;
+                    exchange_tcp_once(nameserver, &tcp_wire, tcp_txid, qname, qtype, deadline)
+                        .await?
                 }
-                m
-            }
-        };
+                UdpOutcome::Message(mut m) => {
+                    if m.metadata.truncation {
+                        let tcp_txid = next_txid_weak(resolver)?;
+                        let tcp_wire = build_query_wire(tcp_txid, qname, qtype, false)?;
+                        m = exchange_tcp_once(
+                            nameserver, &tcp_wire, tcp_txid, qname, qtype, deadline,
+                        )
+                        .await?;
+                    }
+                    m
+                }
+            };
         return check_definitive_rcode(nameserver, plain_msg);
     }
 
     if msg.metadata.truncation {
-        let tcp_msg = exchange_tcp_with_edns_fallback(
-            resolver,
-            socket_permits,
-            nameserver,
-            qname,
-            qtype,
-            deadline,
-        )
-        .await?;
+        let tcp_msg =
+            exchange_tcp_with_edns_fallback(resolver, nameserver, qname, qtype, deadline).await?;
         return check_definitive_rcode(nameserver, tcp_msg);
     }
 
@@ -2658,27 +2909,29 @@ async fn exchange_across_nameservers(
     let mut last_err = None;
     for _ in 0..cfg.attempts {
         for &ns in &cfg.nameservers {
+            if Instant::now() >= resolution_deadline {
+                return Err(last_err.unwrap_or_else(dns_timeout_error));
+            }
+            let permit = match acquire_socket_permit(socket_permits, resolution_deadline).await {
+                Ok(permit) => permit,
+                Err(err) => return Err(last_err.unwrap_or(err)),
+            };
             let now = Instant::now();
             if now >= resolution_deadline {
+                drop(permit);
                 return Err(last_err.unwrap_or_else(dns_timeout_error));
             }
             let exchange_deadline = now
                 .checked_add(cfg.timeout)
                 .map_or(resolution_deadline, |d| d.min(resolution_deadline));
-            match exchange_nameserver(
-                resolver,
-                socket_permits,
-                ns,
-                qname,
-                qtype,
-                exchange_deadline,
-                cfg.use_vc,
-            )
-            .await
-            {
+            let res =
+                exchange_nameserver(resolver, ns, qname, qtype, exchange_deadline, cfg.use_vc)
+                    .await;
+            drop(permit);
+            match res {
                 Ok(msg) => return Ok(msg),
                 Err(err) => {
-                    last_err = Some(err);
+                    last_err = Some(wrap_nameserver_transport_error(ns, err));
                 }
             }
         }
@@ -3479,6 +3732,14 @@ pub(crate) mod sealed {
 /// and `/etc/hosts` loading runs off the executor thread on the executor's
 /// blocking thread pool.
 ///
+/// Note that [`TcpListener::bind`](crate::net::TcpListener::bind),
+/// [`TcpListenerBuilder::bind`](crate::net::TcpListenerBuilder::bind), and
+/// [`UdpSocket::bind`](crate::net::UdpSocket::bind),
+/// [`UdpSocket::connect`](crate::net::UdpSocket::connect), and
+/// [`UdpSocket::send_to`](crate::net::UdpSocket::send_to) still take
+/// [`std::net::ToSocketAddrs`] and resolve hostnames synchronously through
+/// glibc on the executor thread.
+///
 /// This trait is sealed and cannot be implemented outside `glommio`.
 ///
 /// # Examples
@@ -4242,11 +4503,38 @@ mod tests {
         assert_eq!(DnsConfig::system().ndots(50).ndots, Some(MAX_DNS_NDOTS));
     }
 
+    /// Waits for an in-flight stale-while-revalidate background reload on
+    /// `resolver` to finish applying its result.
+    #[cfg(not(miri))]
+    async fn wait_bg_reload_done(resolver: &Rc<RefCell<ShardDnsResolver>>) {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while resolver.borrow().bg_reload.is_some() {
+            assert!(
+                Instant::now() < dl,
+                "timed out waiting for background DNS system reload to finish"
+            );
+            Timer::new(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Reads CPU time consumed by the calling thread via
+    /// `CLOCK_THREAD_CPUTIME_ID`.
+    #[cfg(not(miri))]
+    fn thread_cpu_time() -> Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let ret = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(ret, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     /// Verifies off-executor `spawn_blocking`-backed `/etc/resolv.conf` and
-    /// `/etc/hosts` loading, cooldown throttling, `Rc<EffectiveConfig>` reuse,
-    /// transient I/O error preservation without advancing cooldown, `ENOENT`
-    /// fallback, epoch-guarded cache reads/writes, and zero file I/O for
-    /// custom configs with hosts disabled.
+    /// `/etc/hosts` loading, stale-while-revalidate background reloads after
+    /// cooldown, `Rc<EffectiveConfig>` reuse, transient I/O error preservation
+    /// while still advancing cooldown, `ENOENT` fallback, epoch-guarded cache
+    /// reads/writes, and zero file I/O for custom configs with hosts disabled.
     #[cfg(not(miri))]
     #[test]
     fn system_file_change_reloads_and_flushes_cache() {
@@ -4305,6 +4593,12 @@ mod tests {
                 "cache must remain intact while reload check is throttled"
             );
 
+            let cfg_swr = prepare_lookup(&resolver, t0 + cooldown).await;
+            assert!(
+                Rc::ptr_eq(&cfg1, &cfg_swr),
+                "stale-while-revalidate must return previous EffectiveConfig immediately while reloading in background"
+            );
+            wait_bg_reload_done(&resolver).await;
             let cfg2 = prepare_lookup(&resolver, t0 + cooldown).await;
             assert!(!Rc::ptr_eq(&cfg1, &cfg2));
             assert_eq!(cfg2.nameservers, vec!["192.0.2.2:53".parse().unwrap()]);
@@ -4315,6 +4609,8 @@ mod tests {
                 "cache must flush when resolv.conf changes after cooldown"
             );
 
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 2).await;
+            wait_bg_reload_done(&resolver).await;
             let cfg2_unchanged = prepare_lookup(&resolver, t0 + cooldown * 2).await;
             assert!(
                 Rc::ptr_eq(&cfg2, &cfg2_unchanged),
@@ -4357,6 +4653,9 @@ mod tests {
 
             std::fs::remove_file(&resolv_path).unwrap();
             std::fs::create_dir(&resolv_path).unwrap();
+            let reloads_before_transient = resolver.borrow().blocking_reloads;
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 3).await;
+            wait_bg_reload_done(&resolver).await;
             let cfg_transient = prepare_lookup(&resolver, t0 + cooldown * 3).await;
             assert!(
                 Rc::ptr_eq(&cfg2, &cfg_transient),
@@ -4373,18 +4672,28 @@ mod tests {
             );
             assert_eq!(
                 resolver.borrow().last_system_check,
-                Some(t0 + cooldown * 2),
-                "transient error must not advance reload cooldown"
+                Some(t0 + cooldown * 3),
+                "transient error must still advance reload cooldown to prevent reload storms"
+            );
+            for i in 1..=50u64 {
+                let _ = prepare_lookup(&resolver, t0 + cooldown * 3 + Duration::from_millis(i))
+                    .await;
+            }
+            assert_eq!(
+                resolver.borrow().blocking_reloads - reloads_before_transient,
+                1,
+                "50 lookups within cooldown after transient error must trigger at most 1 blocking reload"
             );
 
             std::fs::remove_dir(&resolv_path).unwrap();
             std::fs::write(&resolv_path, "nameserver 192.0.2.3\n").unwrap();
-            let cfg_recovered =
-                prepare_lookup(&resolver, t0 + cooldown * 3 + Duration::from_millis(10)).await;
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 4).await;
+            wait_bg_reload_done(&resolver).await;
+            let cfg_recovered = prepare_lookup(&resolver, t0 + cooldown * 4).await;
             assert_eq!(
                 cfg_recovered.nameservers,
                 vec!["192.0.2.3:53".parse().unwrap()],
-                "recovery immediately after transient error must retry without waiting cooldown"
+                "recovery after cooldown must reload new resolv.conf"
             );
             assert_eq!(resolver.borrow().cache.len(), 0);
 
@@ -4398,6 +4707,8 @@ mod tests {
             );
             std::fs::remove_file(&resolv_path).unwrap();
             std::fs::remove_file(&hosts_path).unwrap();
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 5).await;
+            wait_bg_reload_done(&resolver).await;
             let cfg_absent = prepare_lookup(&resolver, t0 + cooldown * 5).await;
             assert_eq!(cfg_absent.nameservers, vec![FALLBACK_NAMESERVER]);
             assert_eq!(
@@ -4421,6 +4732,8 @@ mod tests {
                 "ENOENT removal must flush cache and apply documented fallbacks"
             );
 
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 6).await;
+            wait_bg_reload_done(&resolver).await;
             let cfg_still_absent = prepare_lookup(&resolver, t0 + cooldown * 6).await;
             assert!(
                 Rc::ptr_eq(&cfg_absent, &cfg_still_absent),
@@ -4428,6 +4741,8 @@ mod tests {
             );
 
             std::fs::write(&hosts_path, "127.0.0.2 host-b.local\n").unwrap();
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 7).await;
+            wait_bg_reload_done(&resolver).await;
             let cfg_hosts_new = prepare_lookup(&resolver, t0 + cooldown * 7).await;
             assert_eq!(
                 cfg_hosts_new
@@ -4678,9 +4993,15 @@ mod tests {
                 "cached lookup must not hit UDP server"
             );
 
+            let rejected_before = UDP_REJECTED_PACKETS.with(Cell::get);
             let spoofed: Vec<SocketAddr> =
                 lookup_host(("spoof.test", 443)).await.unwrap().collect();
             assert_eq!(spoofed, vec![SocketAddr::from(([127, 0, 0, 2], 443))]);
+            let rejected_delta = UDP_REJECTED_PACKETS.with(Cell::get) - rejected_before;
+            assert!(
+                rejected_delta >= 1,
+                "expected at least 1 spoofed UDP response to be rejected, got {rejected_delta}"
+            );
 
             let trunc: Vec<SocketAddr> = lookup_host(("trunc.test", 443)).await.unwrap().collect();
             assert_eq!(trunc, vec![SocketAddr::from(([127, 0, 0, 9], 443))]);
@@ -5233,12 +5554,56 @@ mod tests {
             "localhost.",
             "foo.localhost",
             "a.b.localhost.",
+            "日本語.localhost",
+            "日本語.localhost.",
         ] {
+            assert!(
+                is_rfc6761_localhost(lh),
+                "expected RFC 6761 localhost match for {lh:?}"
+            );
             let got: Vec<SocketAddr> = futures_lite::future::block_on((lh, 8080).resolve())
                 .unwrap()
                 .collect();
             assert_eq!(got, expected_loopback, "unexpected loopback for {lh:?}");
         }
+
+        for non_localhost_utf8 in ["日本語.jp", "aélocalhost", "münchen.de"] {
+            assert!(
+                !is_rfc6761_localhost(non_localhost_utf8),
+                "non-localhost UTF-8 hostname {non_localhost_utf8:?} must return false without panicking"
+            );
+            match (non_localhost_utf8, 80).resolve().into_connect_target() {
+                ConnectTarget::Hostname { host, port } => {
+                    assert_eq!(host, non_localhost_utf8);
+                    assert_eq!(port, 80);
+                }
+                ConnectTarget::Ready(other) => {
+                    panic!(
+                        "expected hostname target for UTF-8 host {non_localhost_utf8:?}, got {other:?}"
+                    )
+                }
+            }
+        }
+
+        assert_eq!(dns_socket_permits_for_nofile(0), MIN_CONCURRENT_DNS_SOCKETS);
+        assert_eq!(
+            dns_socket_permits_for_nofile(64),
+            MIN_CONCURRENT_DNS_SOCKETS
+        );
+        assert_eq!(
+            dns_socket_permits_for_nofile(128),
+            MIN_CONCURRENT_DNS_SOCKETS
+        );
+        assert_eq!(dns_socket_permits_for_nofile(512), 64);
+        assert_eq!(dns_socket_permits_for_nofile(1024), 128);
+        assert_eq!(
+            dns_socket_permits_for_nofile(2048),
+            MAX_CONCURRENT_DNS_SOCKETS
+        );
+        assert_eq!(
+            dns_socket_permits_for_nofile(1_048_576),
+            MAX_CONCURRENT_DNS_SOCKETS
+        );
 
         let clamped_resolv = parse_resolv_conf_bytes(
             b"nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\nnameserver 192.0.2.4\nnameserver 192.0.2.5\noptions timeout:99 attempts:99 ndots:50\n",
@@ -5288,6 +5653,22 @@ mod tests {
                 io::ErrorKind::InvalidInput,
                 DnsError::NoNameservers,
             ),
+            (
+                wrap_nameserver_transport_error(
+                    srv,
+                    io::Error::from_raw_os_error(libc::ECONNREFUSED),
+                ),
+                io::ErrorKind::ConnectionRefused,
+                DnsError::Unreachable { server: srv },
+            ),
+            (
+                wrap_nameserver_transport_error(
+                    srv,
+                    io::Error::from_raw_os_error(libc::ENETUNREACH),
+                ),
+                io::ErrorKind::NetworkUnreachable,
+                DnsError::Unreachable { server: srv },
+            ),
         ];
         for (io_err, expected_kind, expected_variant) in all_errs {
             assert_eq!(io_err.kind(), expected_kind);
@@ -5305,6 +5686,23 @@ mod tests {
                 Some(&expected_variant)
             );
         }
+        let no_double_timeout = wrap_nameserver_transport_error(srv, dns_timeout_error());
+        assert_eq!(
+            no_double_timeout
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<DnsError>()),
+            Some(&DnsError::Timeout)
+        );
+        let no_double_sf = wrap_nameserver_transport_error(srv, dns_server_failure_error(srv, 2));
+        assert_eq!(
+            no_double_sf
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<DnsError>()),
+            Some(&DnsError::ServerFailure {
+                server: srv,
+                rcode: 2,
+            })
+        );
 
         let mut lazy = LazyDnsResolver::new(DnsConfig::system());
         assert!(matches!(lazy, LazyDnsResolver::Uninit(Some(_))));
@@ -5690,10 +6088,11 @@ mod tests {
     }
 
     /// Verifies that loading and parsing a 200,000-line `/etc/hosts` file runs
-    /// off the executor thread on `spawn_blocking` (keeping a sibling 1 ms
-    /// ticker's maximum gap under 5 ms), coalesces concurrent shard reloads,
-    /// and shares the resulting `Arc<HostsTable>` with a second executor with
-    /// zero additional parses.
+    /// off the executor thread on `spawn_blocking` (keeping executor thread CPU
+    /// time under 15 ms and a sibling 1 ms ticker's maximum wall-clock gap
+    /// under 50 ms), coalesces concurrent shard reloads, and shares the
+    /// resulting `Arc<HostsTable>` with a second executor with zero additional
+    /// parses.
     #[cfg(not(miri))]
     #[test]
     fn large_hosts_file_loads_off_executor_coalesced_and_shared_across_executors() {
@@ -5767,6 +6166,7 @@ mod tests {
 
                 Timer::new(Duration::from_millis(3)).await;
 
+                let cpu_before = thread_cpu_time();
                 let t0 = Instant::now();
                 let mut reload_tasks = Vec::with_capacity(8);
                 for _ in 0..8 {
@@ -5779,6 +6179,7 @@ mod tests {
                 for task in reload_tasks {
                     cfgs.push(task.await);
                 }
+                let cpu_used = thread_cpu_time().saturating_sub(cpu_before);
 
                 stop_ticker.set(true);
                 ticker.await;
@@ -5789,7 +6190,11 @@ mod tests {
                     "8 concurrent reloads on the same shard must coalesce into 1 blocking load"
                 );
                 assert!(
-                    max_gap.get() < Duration::from_millis(5),
+                    cpu_used < Duration::from_millis(15),
+                    "200k-line hosts load burned {cpu_used:?} executor thread CPU time (expected < 15ms)"
+                );
+                assert!(
+                    max_gap.get() < Duration::from_millis(50),
                     "200k-line hosts load stalled sibling 1ms ticker: max_gap={:?} over {} ticks",
                     max_gap.get(),
                     ticks.get()
@@ -5872,6 +6277,12 @@ mod tests {
             let elapsed = start.elapsed();
             let io_err: io::Error = err.into();
             assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
+            assert_eq!(
+                io_err.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::Unreachable {
+                    server: closed_addr,
+                })
+            );
             assert!(
                 elapsed < Duration::from_millis(50),
                 "closed loopback UDP port should fail immediately via ECONNREFUSED, took {elapsed:?}"
@@ -6271,5 +6682,562 @@ mod tests {
                 Some(&DnsError::NoNameservers)
             );
         });
+    }
+
+    #[cfg(not(miri))]
+    rusty_fork_test! {
+        /// Verifies that 200 concurrent distinct uncached lookups against a
+        /// 50 ms mock DNS server with `timeout(200ms)` and `attempts(1)` suffer
+        /// zero timeouts with dynamic `RLIMIT_NOFILE`-derived socket permits,
+        /// and that under a tight permit cap, semaphore queueing time bounded
+        /// by `resolution_deadline` does not consume the per-attempt
+        /// `exchange_deadline`.
+        #[test]
+        fn burst_200_uncached_names_and_permit_wait_does_not_burn_exchange_timeout() {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            if limit.rlim_cur < 2048 && limit.rlim_max >= 2048 {
+                assert_eq!(
+                    unsafe {
+                        libc::setrlimit(
+                            libc::RLIMIT_NOFILE,
+                            &libc::rlimit {
+                                rlim_cur: 2048,
+                                rlim_max: limit.rlim_max,
+                            },
+                        )
+                    },
+                    0
+                );
+            }
+
+            let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = std_udp.local_addr().unwrap();
+            let mock_sock = Socket::from(std_udp);
+            let _ = mock_sock.set_recv_buffer_size(2 * 1024 * 1024);
+
+            let cfg = DnsConfig::custom([server_addr])
+                .timeout(Duration::from_millis(200))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0);
+
+            let ex = crate::LocalExecutorBuilder::default()
+                .dns_config(cfg)
+                .make()
+                .unwrap();
+
+            ex.run(async move {
+                let udp = Rc::new(UdpSocket::from(mock_sock));
+                let udp_task = crate::spawn_local({
+                    let udp = Rc::clone(&udp);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let udp_reply = Rc::clone(&udp);
+                            crate::spawn_local(async move {
+                                Timer::new(Duration::from_millis(50)).await;
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                if q.query_type == RecordType::A {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                                    ));
+                                }
+                                let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                            })
+                            .detach();
+                        }
+                    }
+                });
+
+                let mut tasks = Vec::with_capacity(200);
+                for i in 0..200 {
+                    tasks.push(crate::spawn_local(async move {
+                        lookup_host(format!("burst-{i}.permit.test:80"))
+                            .await
+                            .map(|it| it.collect::<Vec<_>>())
+                    }));
+                }
+                let mut timeouts = 0usize;
+                for task in tasks {
+                    match task.await {
+                        Ok(addrs) => {
+                            assert_eq!(addrs, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+                        }
+                        Err(_) => {
+                            timeouts += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    timeouts, 0,
+                    "200 distinct uncached lookups against 50ms mock DNS with 200ms timeout must suffer 0 timeouts"
+                );
+
+                udp_task.cancel().await;
+            });
+
+            let open_now = count_open_fds() as libc::rlim_t;
+            let tight_cur = (open_now + 64).min(128).min(limit.rlim_max);
+            assert_eq!(
+                unsafe {
+                    libc::setrlimit(
+                        libc::RLIMIT_NOFILE,
+                        &libc::rlimit {
+                            rlim_cur: tight_cur,
+                            rlim_max: limit.rlim_max,
+                        },
+                    )
+                },
+                0
+            );
+            assert_eq!(default_dns_socket_permits(), MIN_CONCURRENT_DNS_SOCKETS);
+
+            let std_udp2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr2 = std_udp2.local_addr().unwrap();
+
+            let cfg2 = DnsConfig::custom([server_addr2])
+                .timeout(Duration::from_millis(120))
+                .attempts(2)
+                .use_hosts_file(false)
+                .cache_capacity(0);
+
+            let ex2 = crate::LocalExecutorBuilder::default()
+                .dns_config(cfg2)
+                .make()
+                .unwrap();
+
+            ex2.run(async move {
+                let udp = Rc::new(UdpSocket::from(Socket::from(std_udp2)));
+                let udp_task = crate::spawn_local({
+                    let udp = Rc::clone(&udp);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let udp_reply = Rc::clone(&udp);
+                            crate::spawn_local(async move {
+                                Timer::new(Duration::from_millis(80)).await;
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                if q.query_type == RecordType::A {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                                    ));
+                                }
+                                let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                            })
+                            .detach();
+                        }
+                    }
+                });
+
+                let mut tasks = Vec::with_capacity(16);
+                for i in 0..16 {
+                    tasks.push(crate::spawn_local(async move {
+                        lookup_host(format!("queued-{i}.permit.test:80"))
+                            .await
+                            .unwrap()
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for task in tasks {
+                    assert_eq!(task.await, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+                }
+
+                udp_task.cancel().await;
+            });
+        }
+    }
+
+    /// Verifies stale-while-revalidate background reload: once a resolver has
+    /// loaded its initial configuration, an expired cooldown schedules the
+    /// reload in the background and a cached lookup returns in `< 50 ms`
+    /// without waiting behind a 300 ms job occupying `spawn_blocking`.
+    #[cfg(not(miri))]
+    #[test]
+    fn stale_while_revalidate_does_not_block_behind_busy_blocking_pool() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = std_udp.local_addr().unwrap();
+
+        let cfg = DnsConfig::custom([server_addr])
+            .timeout(Duration::from_secs(2))
+            .attempts(1)
+            .use_hosts_file(true)
+            .cache_capacity(128);
+
+        let ex = crate::LocalExecutorBuilder::default()
+            .dns_config(cfg)
+            .make()
+            .unwrap();
+
+        ex.run(async move {
+            let udp = UdpSocket::from(Socket::from(std_udp));
+            let udp_task = crate::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(127, 0, 0, 77))),
+                        ));
+                    }
+                    let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+
+            let first: Vec<SocketAddr> = lookup_host("swr-cached.test:80")
+                .await
+                .unwrap()
+                .collect();
+            assert_eq!(first, vec![SocketAddr::from(([127, 0, 0, 77], 80))]);
+
+            let resolver = crate::executor::try_dns_resolver().unwrap();
+            resolver.borrow_mut().last_system_check =
+                Some(Instant::now() - SYSTEM_RELOAD_COOLDOWN - Duration::from_secs(1));
+
+            let started = Arc::new(AtomicBool::new(false));
+            let started_bg = Arc::clone(&started);
+            let blocker = crate::spawn_local(async move {
+                crate::executor()
+                    .spawn_blocking(move || {
+                        started_bg.store(true, Ordering::Release);
+                        std::thread::sleep(Duration::from_millis(300));
+                    })
+                    .await;
+            });
+
+            let wait_dl = Instant::now() + Duration::from_secs(2);
+            while !started.load(Ordering::Acquire) {
+                assert!(Instant::now() < wait_dl, "blocking job never started");
+                Timer::new(Duration::from_millis(1)).await;
+            }
+
+            let lookup_start = Instant::now();
+            let cached: Vec<SocketAddr> = lookup_host("swr-cached.test:80")
+                .await
+                .unwrap()
+                .collect();
+            let elapsed = lookup_start.elapsed();
+
+            assert_eq!(cached, vec![SocketAddr::from(([127, 0, 0, 77], 80))]);
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "cached lookup waited behind 300ms blocking job during stale-while-revalidate: took {elapsed:?}"
+            );
+            assert!(
+                resolver.borrow().bg_reload.is_some(),
+                "expected expired cooldown to schedule a background reload"
+            );
+
+            blocker.await;
+            wait_bg_reload_done(&resolver).await;
+            udp_task.cancel().await;
+        });
+    }
+
+    /// Verifies that permission-denied (`mode 000`) and directory-at-path
+    /// (`EISDIR`) `TransientError`s still advance `last_system_check` so 50
+    /// cached lookups within cooldown trigger at most 1 blocking reload.
+    #[cfg(not(miri))]
+    #[test]
+    fn transient_permission_and_dir_errors_respect_reload_cooldown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "glommio-dns-transient-cooldown-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolv_path = dir.join("resolv.conf");
+        let hosts_path = dir.join("hosts");
+
+        std::fs::write(&resolv_path, "nameserver 192.0.2.10\n").unwrap();
+        std::fs::write(&hosts_path, "127.0.0.1 perm-test.local\n").unwrap();
+
+        let dir_for_cleanup = dir.clone();
+        let resolv_for_cleanup = resolv_path.clone();
+        crate::LocalExecutor::default().run(async move {
+            let t0 = Instant::now();
+            let cooldown = Duration::from_secs(5);
+            let resolver = Rc::new(RefCell::new(ShardDnsResolver::with_paths_and_cooldown(
+                DnsConfig::system(),
+                resolv_path.clone(),
+                hosts_path.clone(),
+                cooldown,
+            )));
+
+            let initial = prepare_lookup(&resolver, t0).await;
+            assert_eq!(initial.nameservers, vec!["192.0.2.10:53".parse().unwrap()]);
+
+            let is_root = unsafe { libc::geteuid() == 0 };
+            let mut next_ts = t0 + cooldown;
+            if !is_root {
+                std::fs::set_permissions(&resolv_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let before = resolver.borrow().blocking_reloads;
+                let _ = prepare_lookup(&resolver, next_ts).await;
+                wait_bg_reload_done(&resolver).await;
+                for i in 1..=50u64 {
+                    let cfg = prepare_lookup(&resolver, next_ts + Duration::from_millis(i)).await;
+                    assert!(Rc::ptr_eq(&initial, &cfg));
+                }
+                assert_eq!(
+                    resolver.borrow().blocking_reloads - before,
+                    1,
+                    "mode-000 EACCES must respect cooldown across 50 lookups"
+                );
+                std::fs::set_permissions(&resolv_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                next_ts += cooldown;
+            }
+
+            std::fs::remove_file(&hosts_path).unwrap();
+            std::fs::create_dir(&hosts_path).unwrap();
+            let before_dir = resolver.borrow().blocking_reloads;
+            let _ = prepare_lookup(&resolver, next_ts).await;
+            wait_bg_reload_done(&resolver).await;
+            let after_dir = prepare_lookup(&resolver, next_ts).await;
+            assert_eq!(
+                after_dir.nameservers,
+                vec!["192.0.2.10:53".parse().unwrap()]
+            );
+            assert_eq!(
+                after_dir
+                    .hosts
+                    .as_ref()
+                    .unwrap()
+                    .lookup(&Name::from_ascii("perm-test.local.").unwrap()),
+                Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)][..])
+            );
+            for i in 1..=50u64 {
+                let cfg = prepare_lookup(&resolver, next_ts + Duration::from_millis(i)).await;
+                assert!(Rc::ptr_eq(&after_dir, &cfg));
+            }
+            assert_eq!(
+                resolver.borrow().blocking_reloads - before_dir,
+                1,
+                "directory-at-path EISDIR must respect cooldown across 50 lookups"
+            );
+        });
+
+        let _ =
+            std::fs::set_permissions(&resolv_for_cleanup, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir_for_cleanup);
+    }
+
+    /// Verifies that superseding a 200,000-line `/etc/hosts` table does not
+    /// drop the old `Arc<HostsTable>` on the executor thread during reload
+    /// (`strong_count` remains `>= 1` in `SHARED_HOSTS.retired` while the
+    /// shard swaps, keeping executor CPU time low) and that the subsequent
+    /// blocking reload reaps it off the executor thread.
+    #[cfg(not(miri))]
+    #[test]
+    fn superseded_large_hosts_table_reaped_off_executor_thread() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "glommio-dns-retire-hosts-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolv_path = dir.join("resolv.conf");
+        let hosts_path = dir.join("hosts");
+        let hosts_tmp = dir.join("hosts.new");
+
+        std::fs::write(&resolv_path, "nameserver 127.0.0.1\n").unwrap();
+        {
+            let file = std::fs::File::create(&hosts_path).unwrap();
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+            for i in 0..200_000u32 {
+                writeln!(
+                    writer,
+                    "10.{}.{}.{} retire-{i}.bulk.local",
+                    (i >> 16) & 0xff,
+                    (i >> 8) & 0xff,
+                    i & 0xff
+                )
+                .unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let dir_for_cleanup = dir.clone();
+        crate::LocalExecutor::default().run(async move {
+            let t0 = Instant::now();
+            let cooldown = Duration::from_secs(5);
+            let resolver = Rc::new(RefCell::new(ShardDnsResolver::with_paths_and_cooldown(
+                DnsConfig::system(),
+                resolv_path,
+                hosts_path.clone(),
+                cooldown,
+            )));
+
+            let cfg1 = prepare_lookup(&resolver, t0).await;
+            let old_weak = Arc::downgrade(cfg1.hosts.as_ref().unwrap());
+            assert!(old_weak.strong_count() >= 3);
+            drop(cfg1);
+
+            std::fs::write(&hosts_tmp, "127.0.0.99 replaced.retire.local\n").unwrap();
+            std::fs::rename(&hosts_tmp, &hosts_path).unwrap();
+
+            let cpu_before = thread_cpu_time();
+            let _ = prepare_lookup(&resolver, t0 + cooldown).await;
+            wait_bg_reload_done(&resolver).await;
+            let cpu_used = thread_cpu_time().saturating_sub(cpu_before);
+
+            assert_eq!(
+                old_weak.strong_count(),
+                1,
+                "superseded 200k-line HostsTable must remain retired in SHARED_HOSTS rather than dropping on the executor thread"
+            );
+            assert!(
+                cpu_used < Duration::from_millis(15),
+                "reloading over a 200k-line HostsTable burned {cpu_used:?} executor CPU time (expected < 15ms)"
+            );
+            let cfg2 = prepare_lookup(&resolver, t0 + cooldown).await;
+            assert_eq!(
+                cfg2.hosts
+                    .as_ref()
+                    .unwrap()
+                    .lookup(&Name::from_ascii("replaced.retire.local.").unwrap()),
+                Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 99)), 0)][..])
+            );
+
+            let _ = prepare_lookup(&resolver, t0 + cooldown * 2).await;
+            wait_bg_reload_done(&resolver).await;
+            assert_eq!(
+                old_weak.strong_count(),
+                0,
+                "retired 200k-line HostsTable must be reaped on the blocking thread during the next reload check"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir_for_cleanup);
+    }
+
+    /// Verifies that two executors cold-loading the exact same `/etc/hosts`
+    /// file concurrently coalesce on `SHARED_HOSTS`'s blocking-thread `Condvar`
+    /// so the file is parsed exactly once and both executors share one
+    /// `Arc<HostsTable>`.
+    #[cfg(not(miri))]
+    #[test]
+    fn concurrent_two_executors_cold_load_hosts_parses_once() {
+        use std::io::Write;
+        use std::sync::{atomic::Ordering, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "glommio-dns-cold-coalesce-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolv_path = dir.join("resolv.conf");
+        let hosts_path = dir.join("hosts");
+
+        std::fs::write(&resolv_path, "nameserver 127.0.0.1\n").unwrap();
+        {
+            let file = std::fs::File::create(&hosts_path).unwrap();
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+            for i in 0..80_000u32 {
+                writeln!(
+                    writer,
+                    "10.{}.{}.{} cold-{i}.shared.local",
+                    (i >> 16) & 0xff,
+                    (i >> 8) & 0xff,
+                    i & 0xff
+                )
+                .unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let parse_counter = hosts_parse_counter_for(&hosts_path);
+        let parses_before = parse_counter.load(Ordering::Relaxed);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let spawn_loader = |barrier: Arc<Barrier>, resolv_path: PathBuf, hosts_path: PathBuf| {
+            crate::LocalExecutorBuilder::default()
+                .spawn(move || async move {
+                    let resolver =
+                        Rc::new(RefCell::new(ShardDnsResolver::with_paths_and_cooldown(
+                            DnsConfig::system(),
+                            resolv_path,
+                            hosts_path,
+                            Duration::from_secs(60),
+                        )));
+                    barrier.wait();
+                    let cfg = prepare_lookup(&resolver, Instant::now()).await;
+                    Arc::clone(cfg.hosts.as_ref().unwrap())
+                })
+                .unwrap()
+        };
+
+        let h1 = spawn_loader(
+            Arc::clone(&barrier),
+            resolv_path.clone(),
+            hosts_path.clone(),
+        );
+        let h2 = spawn_loader(barrier, resolv_path, hosts_path);
+
+        let t1 = h1.join().unwrap();
+        let t2 = h2.join().unwrap();
+
+        let parses = parse_counter.load(Ordering::Relaxed) - parses_before;
+        assert_eq!(
+            parses, 1,
+            "two executors concurrently cold-loading the same hosts file must parse it exactly once"
+        );
+        assert!(
+            Arc::ptr_eq(&t1, &t2),
+            "both executors must receive the exact same Arc<HostsTable>"
+        );
+        assert_eq!(
+            t1.lookup(&Name::from_ascii("cold-79999.shared.local.").unwrap()),
+            Some(&[HostIp::new(IpAddr::V4(Ipv4Addr::new(10, 1, 56, 127)), 0)][..])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2548,9 +2548,11 @@ fn generic_to_socket_addrs_forwarding() {
 }
 
 /// Verifies external `DnsError` downcasting (`NoRecords`, `ServerFailure`,
-/// `Timeout`, `NoNameservers`), RFC 6761 `localhost` / `*.localhost` zero-DNS
-/// short-circuiting, and WHATWG numeric-host rejection versus valid
-/// digit-leading hostnames with a search list configured.
+/// `Timeout`, `NoNameservers`, `Unreachable`), RFC 6761 `localhost` /
+/// `*.localhost` (including IDN `日本語.localhost`) zero-DNS short-circuiting,
+/// non-ASCII UTF-8 hostnames without panicking, and WHATWG numeric-host
+/// rejection versus valid digit-leading hostnames with a search list
+/// configured.
 #[test]
 fn dns_error_downcasting_rfc6761_localhost_and_whatwg_numeric_forms() {
     let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2619,7 +2621,14 @@ fn dns_error_downcasting_rfc6761_localhost_and_whatwg_numeric_forms() {
             let live_addr = listener.local_addr().unwrap();
             let port = live_addr.port();
 
-            for host in ["localhost", "LOCALHOST.", "api.localhost", "a.b.localhost."] {
+            for host in [
+                "localhost",
+                "LOCALHOST.",
+                "api.localhost",
+                "a.b.localhost.",
+                "日本語.localhost",
+                "日本語.localhost.",
+            ] {
                 let addrs: Vec<SocketAddr> = lookup_host((host, port)).await.unwrap().collect();
                 assert_eq!(
                     addrs,
@@ -2637,6 +2646,13 @@ fn dns_error_downcasting_rfc6761_localhost_and_whatwg_numeric_forms() {
             .await
             .unwrap();
             echo_round_trip(&mut c, &mut s).await;
+            let (mut s_idn, mut c_idn) = try_zip(
+                listener.accept(),
+                TcpStream::connect(("日本語.localhost", port)),
+            )
+            .await
+            .unwrap();
+            echo_round_trip(&mut c_idn, &mut s_idn).await;
             assert_eq!(
                 query_count.get(),
                 0,
@@ -2672,6 +2688,20 @@ fn dns_error_downcasting_rfc6761_localhost_and_whatwg_numeric_forms() {
                 0,
                 "WHATWG numeric forms and malformed IPv6 must fail locally with zero DNS queries"
             );
+
+            for utf8_host in ["日本語.jp", "aélocalhost", "münchen.de"] {
+                let before = query_count.get();
+                let err = assert_io_err(lookup_host((utf8_host, 80)).await, ErrorKind::Other);
+                assert_eq!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+                    Some(&DnsError::NoRecords),
+                    "expected NoRecords for non-localhost UTF-8 host {utf8_host:?}"
+                );
+                assert!(
+                    query_count.get() > before,
+                    "non-localhost UTF-8 host {utf8_host:?} must query upstream DNS without panicking"
+                );
+            }
 
             for valid_host in ["1password.com", "3m.com", "123.example.com", "example.com."] {
                 let before = query_count.get();
@@ -2770,6 +2800,43 @@ fn dns_error_downcasting_rfc6761_localhost_and_whatwg_numeric_forms() {
             assert_eq!(
                 ns_conn.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
                 Some(&DnsError::NoNameservers)
+            );
+        });
+
+    let ephemeral_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let closed_ns = ephemeral_udp.local_addr().unwrap();
+    drop(ephemeral_udp);
+
+    LocalExecutorBuilder::default()
+        .dns_config(
+            DnsConfig::custom([closed_ns])
+                .timeout(Duration::from_millis(500))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0),
+        )
+        .make()
+        .unwrap()
+        .run(async move {
+            let unreach_lookup = assert_io_err(
+                lookup_host("unreachable.ext.test:80").await,
+                ErrorKind::ConnectionRefused,
+            );
+            assert_eq!(
+                unreach_lookup
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::Unreachable { server: closed_ns })
+            );
+            let unreach_conn = assert_io_err(
+                TcpStream::connect("unreachable.ext.test:80").await,
+                ErrorKind::ConnectionRefused,
+            );
+            assert_eq!(
+                unreach_conn
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::Unreachable { server: closed_ns })
             );
         });
 }

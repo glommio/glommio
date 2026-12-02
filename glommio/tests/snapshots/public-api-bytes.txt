@@ -2334,6 +2334,8 @@ pub glommio::net::DnsError::ServerFailure
 pub glommio::net::DnsError::ServerFailure::rcode: u16
 pub glommio::net::DnsError::ServerFailure::server: core::net::socket_addr::SocketAddr
 pub glommio::net::DnsError::Timeout
+pub glommio::net::DnsError::Unreachable
+pub glommio::net::DnsError::Unreachable::server: core::net::socket_addr::SocketAddr
 impl core::clone::Clone for glommio::net::DnsError
 pub fn glommio::net::DnsError::clone(&self) -> glommio::net::DnsError
 impl core::cmp::Eq for glommio::net::DnsError

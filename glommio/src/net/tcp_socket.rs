@@ -487,6 +487,11 @@ impl TcpListenerBuilder {
     ///
     /// The socket is non-blocking whatever the options, since an accept is
     /// first tried directly and a blocking one would park the executor.
+    ///
+    /// Note that `bind` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a parsed
+    /// [`SocketAddr`] or IP literal to avoid blocking.
     pub fn bind<A: StdToSocketAddrs>(&self, addr: A) -> Result<TcpListener> {
         if let Some(keepalive) = self.keepalive {
             validate_tcp_keepalive(keepalive)?;
@@ -561,6 +566,11 @@ impl TcpListener {
     /// designed to be called from multiple executors to achieve
     /// parallelism. It also sets ReuseAddr and a backlog of 1024. To change
     /// any of these, use [`TcpListenerBuilder`].
+    ///
+    /// Note that `bind` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a parsed
+    /// [`SocketAddr`] or IP literal to avoid blocking.
     ///
     /// # Examples
     ///
@@ -1028,6 +1038,15 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// call so large DNS answers cannot exhaust file descriptors.
 const MAX_IN_FLIGHT_CONNECTS: usize = 8;
 
+/// Short retry backoff used after evicting an in-flight connect attempt under
+/// FD or kernel buffer pressure so the reactor can reap its cancellation CQE
+/// and close the evicted `OwnedFd`.
+const FD_PRESSURE_RETRY_DELAY: Duration = Duration::from_millis(2);
+
+/// Maximum consecutive short retries waiting for an evicted attempt's cancel
+/// CQE to retire when no further in-flight attempts remain to evict.
+const MAX_FD_EVICTION_RETRIES: u8 = 8;
+
 fn make_tcp_socket(addr: &SocketAddr) -> io::Result<Socket> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
@@ -1036,6 +1055,13 @@ fn make_tcp_socket(addr: &SocketAddr) -> io::Result<Socket> {
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     Ok(socket)
+}
+
+fn is_resource_exhausted(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 fn timed_out_error() -> io::Error {
@@ -1051,10 +1077,13 @@ fn empty_addr_error() -> io::Error {
 
 /// Distinguishes per-address socket creation failures (which should fail over
 /// to other resolved addresses, such as `EAFNOSUPPORT` on an IPv4-only host
-/// trying an IPv6 address) from local socket option errors (which should fail
+/// trying an IPv6 address), transient FD or buffer exhaustion (which should
+/// evict an older in-flight attempt and retry after the reactor reaps its
+/// cancellation CQE), and local socket option errors (which should fail
 /// immediately without retrying).
 enum SocketPrepError {
     PerAddress(io::Error),
+    ResourceExhausted(io::Error),
     Config(io::Error),
 }
 
@@ -1128,6 +1157,20 @@ impl HappyEyeballsQueue {
         self.v6.is_empty() && self.v4.is_empty()
     }
 
+    fn peek_next(&self) -> Option<SocketAddr> {
+        if !self.started || self.prefer_v6_next {
+            self.v6
+                .front()
+                .copied()
+                .or_else(|| self.v4.front().copied())
+        } else {
+            self.v4
+                .front()
+                .copied()
+                .or_else(|| self.v6.front().copied())
+        }
+    }
+
     fn pop_next(&mut self) -> Option<SocketAddr> {
         if !self.started {
             if let Some(addr) = self.v6.pop_front() {
@@ -1167,9 +1210,11 @@ impl HappyEyeballsQueue {
 }
 
 /// Computes the Happy Eyeballs stagger delay for a multi-address connect:
-/// 250 ms by default per RFC 8305, scaled down to `min(250 ms, rem / 2)` for
-/// short remaining budgets so fallback addresses still get a chance before the
-/// deadline expires (including when `rem < 20 ms`).
+/// 250 ms by default per RFC 8305 §5, scaled down to `min(250 ms, rem / 2)`
+/// for short remaining budgets so fallback addresses still get a chance before
+/// the deadline expires. Intentionally scales below RFC 8305's 10 ms minimum
+/// when the remaining budget is `< 20 ms` so tight caller timeouts can still
+/// fail over to subsequent addresses.
 fn happy_eyeballs_stagger(remaining_budget: Option<Duration>) -> Duration {
     match remaining_budget {
         Some(rem) => (rem / 2).min(CONNECTION_ATTEMPT_DELAY),
@@ -1236,11 +1281,7 @@ enum CandidateConnectOutcome {
 enum ConnectFuture {
     ImmediateErr(Option<Box<GlommioError<()>>>),
     SingleUntimed(Source),
-    SingleTimed {
-        source: Source,
-        deadline: Instant,
-        timer: Option<Timer>,
-    },
+    SingleTimed { source: Source, deadline: Instant },
     Boxed(Pin<Box<dyn Future<Output = Result<TcpStream>>>>),
 }
 
@@ -1261,44 +1302,19 @@ impl Future for ConnectFuture {
                 }
                 Err(err) => Poll::Ready(Err(err.into())),
             },
-            Self::SingleTimed {
-                source,
-                deadline,
-                timer,
-            } => {
+            Self::SingleTimed { source, deadline } => {
                 if Instant::now() >= *deadline {
-                    *timer = None;
                     return Poll::Ready(Err(timed_out_error().into()));
                 }
-                if let Poll::Ready(res) = source.poll_collect_rw(cx) {
-                    *timer = None;
-                    return match res {
-                        Ok(_) => {
-                            let socket = Socket::from(source.take_connect_fd());
-                            Poll::Ready(Ok(TcpStream {
-                                stream: GlommioStream::from(socket),
-                            }))
-                        }
-                        Err(err) => Poll::Ready(Err(err.into())),
-                    };
-                }
-                let active_timer = match timer.as_mut() {
-                    Some(active_timer) => active_timer,
-                    None => {
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            return Poll::Ready(Err(timed_out_error().into()));
-                        };
-                        if rem.is_zero() {
-                            return Poll::Ready(Err(timed_out_error().into()));
-                        }
-                        timer.insert(Timer::new(rem))
+                match ready!(source.poll_collect_rw(cx)) {
+                    Ok(_) => {
+                        let socket = Socket::from(source.take_connect_fd());
+                        Poll::Ready(Ok(TcpStream {
+                            stream: GlommioStream::from(socket),
+                        }))
                     }
-                };
-                if Pin::new(active_timer).poll(cx).is_ready() {
-                    *timer = None;
-                    return Poll::Ready(Err(timed_out_error().into()));
+                    Err(err) => Poll::Ready(Err(err.into())),
                 }
-                Poll::Pending
             }
             Self::Boxed(fut) => fut.as_mut().poll(cx),
         }
@@ -1441,7 +1457,13 @@ impl TcpConnector {
         &self,
         addr: &SocketAddr,
     ) -> std::result::Result<Socket, SocketPrepError> {
-        let socket = make_tcp_socket(addr).map_err(SocketPrepError::PerAddress)?;
+        let socket = make_tcp_socket(addr).map_err(|err| {
+            if is_resource_exhausted(&err) {
+                SocketPrepError::ResourceExhausted(err)
+            } else {
+                SocketPrepError::PerAddress(err)
+            }
+        })?;
         if let Some(ttl) = self.ttl {
             match addr {
                 SocketAddr::V4(_) => socket.set_ttl_v4(ttl),
@@ -1485,7 +1507,11 @@ impl TcpConnector {
         }
         let socket = match self.make_configured_socket(&addr) {
             Ok(socket) => socket,
-            Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
+            Err(
+                SocketPrepError::PerAddress(err)
+                | SocketPrepError::ResourceExhausted(err)
+                | SocketPrepError::Config(err),
+            ) => {
                 return Err(err.into());
             }
         };
@@ -1510,15 +1536,17 @@ impl TcpConnector {
 
     /// Opens a TCP connection to `addr` with these options.
     ///
-    /// Hostnames are resolved natively on the executor's `io_uring` reactor
-    /// with zero background OS threads, driving concurrent `AAAA` and `A`
-    /// queries with RFC 8305 §3 Resolution Delay (50 ms) and RFC 8305 §4–§5
-    /// Happy Eyeballs racing so a slow or blackholed address family cannot
-    /// block connecting to an already-resolved family. The first connection to
-    /// complete wins and all losing attempts and pending queries are cancelled
-    /// cleanly without closing any FD while its `IORING_OP_CONNECT` is in
-    /// flight. If every resolved address fails to connect, the error from the
-    /// last completed attempt is returned.
+    /// Network DNS queries execute natively on the executor's `io_uring`
+    /// reactor (with zero dedicated DNS threads), while initial and periodic
+    /// `/etc/resolv.conf` and `/etc/hosts` loading runs off the executor thread
+    /// on the executor's blocking thread pool. Hostname resolution drives
+    /// concurrent `AAAA` and `A` queries with RFC 8305 §3 Resolution Delay
+    /// (50 ms) and RFC 8305 §4–§5 Happy Eyeballs racing so a slow or
+    /// blackholed address family cannot block connecting to an already-resolved
+    /// family. The first connection to complete wins and all losing attempts
+    /// and pending queries are cancelled cleanly without closing any FD while
+    /// its `IORING_OP_CONNECT` is in flight. If every resolved address fails to
+    /// connect, the last error observed is returned.
     pub async fn connect<A: AsyncToSocketAddrs>(&self, addr: A) -> Result<TcpStream> {
         let fut = (*self).prepare_connect(addr);
         fut.await
@@ -1564,11 +1592,7 @@ impl TcpConnector {
                     SingleOrMany::One(addr) => match self.prepare_single_connect(addr, deadline) {
                         Ok(source) => match deadline {
                             None => ConnectFuture::SingleUntimed(source),
-                            Some(deadline) => ConnectFuture::SingleTimed {
-                                source,
-                                deadline,
-                                timer: None,
-                            },
+                            Some(deadline) => ConnectFuture::SingleTimed { source, deadline },
                         },
                         Err(err) => ConnectFuture::ImmediateErr(Some(Box::new(err))),
                     },
@@ -1646,14 +1670,7 @@ impl TcpConnector {
                 let source = self.prepare_single_connect(addr, deadline)?;
                 match deadline {
                     None => ConnectFuture::SingleUntimed(source).await,
-                    Some(deadline) => {
-                        ConnectFuture::SingleTimed {
-                            source,
-                            deadline,
-                            timer: None,
-                        }
-                        .await
-                    }
+                    Some(deadline) => ConnectFuture::SingleTimed { source, deadline }.await,
                 }
             }
             SingleOrMany::Many(addrs) => self.connect_happy_eyeballs(addrs, deadline).await,
@@ -1704,11 +1721,24 @@ impl TcpConnector {
         let mut resolution_delay_expired = fut_aaaa.is_none();
         let mut resolution_delay_timer: Option<Timer> = None;
         let mut stagger_timer: Option<Timer> = None;
+        let mut fd_retry_timer: Option<Timer> = None;
+        let mut evicted_awaiting_reap: u8 = 0;
         let mut active: SmallVec<[Source; 4]> = SmallVec::new();
         let mut last_connect_err: Option<io::Error> = None;
         let mut first_dns_err: Option<io::Error> = None;
 
         poll_fn(|cx| loop {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                active.clear();
+                fut_aaaa = None;
+                fut_a = None;
+                stagger_timer = None;
+                fd_retry_timer = None;
+                resolution_delay_timer = None;
+                deadline_timer = None;
+                return Poll::Ready(CandidateConnectOutcome::Fatal(timed_out_error().into()));
+            }
+
             let mut i = 0;
             while i < active.len() {
                 match active[i].poll_collect_rw(cx) {
@@ -1719,6 +1749,7 @@ impl TcpConnector {
                         fut_aaaa = None;
                         fut_a = None;
                         stagger_timer = None;
+                        fd_retry_timer = None;
                         resolution_delay_timer = None;
                         deadline_timer = None;
                         return Poll::Ready(CandidateConnectOutcome::Connected(TcpStream {
@@ -1729,6 +1760,7 @@ impl TcpConnector {
                         last_connect_err = Some(err);
                         let _ = active.remove(i);
                         stagger_timer = None;
+                        fd_retry_timer = None;
                     }
                     Poll::Pending => {
                         i += 1;
@@ -1778,6 +1810,7 @@ impl TcpConnector {
 
             if active.is_empty() && queue.is_empty() && fut_aaaa.is_none() && fut_a.is_none() {
                 stagger_timer = None;
+                fd_retry_timer = None;
                 resolution_delay_timer = None;
                 deadline_timer = None;
                 if !ever_received_addr {
@@ -1790,25 +1823,24 @@ impl TcpConnector {
                 return Poll::Ready(CandidateConnectOutcome::Fatal(err.into()));
             }
 
-            if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                active.clear();
-                fut_aaaa = None;
-                fut_a = None;
-                stagger_timer = None;
-                resolution_delay_timer = None;
-                deadline_timer = None;
-                return Poll::Ready(CandidateConnectOutcome::Fatal(timed_out_error().into()));
-            }
-
             if let Some(ref mut dl_timer) = deadline_timer {
                 if Pin::new(dl_timer).poll(cx).is_ready() {
                     active.clear();
                     fut_aaaa = None;
                     fut_a = None;
                     stagger_timer = None;
+                    fd_retry_timer = None;
                     resolution_delay_timer = None;
                     deadline_timer = None;
                     return Poll::Ready(CandidateConnectOutcome::Fatal(timed_out_error().into()));
+                }
+            }
+
+            if let Some(ref mut retry_timer) = fd_retry_timer {
+                if Pin::new(retry_timer).poll(cx).is_ready() {
+                    fd_retry_timer = None;
+                } else {
+                    return Poll::Pending;
                 }
             }
 
@@ -1851,12 +1883,17 @@ impl TcpConnector {
             let should_launch = !queue.is_empty() && (active.is_empty() || stagger_timer.is_none());
 
             if should_launch {
-                let addr = queue.pop_next().expect("checked non-empty");
+                let mut evicted_this_poll = false;
+                if active.len() >= MAX_IN_FLIGHT_CONNECTS {
+                    drop(active.remove(0));
+                    evicted_this_poll = true;
+                }
+                let addr = queue.peek_next().expect("checked non-empty");
                 match self.start_connect_attempt(reactor, addr) {
                     Ok(source) => {
-                        if active.len() >= MAX_IN_FLIGHT_CONNECTS {
-                            drop(active.remove(0));
-                        }
+                        let popped = queue.pop_next();
+                        debug_assert_eq!(popped, Some(addr));
+                        evicted_awaiting_reap = 0;
                         active.push(source);
                         if !queue.is_empty() || fut_aaaa.is_some() || fut_a.is_some() {
                             let rem =
@@ -1868,14 +1905,74 @@ impl TcpConnector {
                         continue;
                     }
                     Err(SocketPrepError::PerAddress(err)) => {
+                        let popped = queue.pop_next();
+                        debug_assert_eq!(popped, Some(addr));
+                        evicted_awaiting_reap = 0;
                         last_connect_err = Some(err);
                         continue;
+                    }
+                    Err(SocketPrepError::ResourceExhausted(err)) => {
+                        if !evicted_this_poll && !active.is_empty() {
+                            drop(active.remove(0));
+                            evicted_this_poll = true;
+                        }
+                        if evicted_this_poll {
+                            evicted_awaiting_reap = MAX_FD_EVICTION_RETRIES;
+                        } else if evicted_awaiting_reap > 0 {
+                            evicted_awaiting_reap -= 1;
+                        } else {
+                            active.clear();
+                            fut_aaaa = None;
+                            fut_a = None;
+                            stagger_timer = None;
+                            fd_retry_timer = None;
+                            resolution_delay_timer = None;
+                            deadline_timer = None;
+                            return Poll::Ready(CandidateConnectOutcome::Fatal(err.into()));
+                        }
+                        let retry_delay = match deadline {
+                            Some(dl) => {
+                                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                                    active.clear();
+                                    fut_aaaa = None;
+                                    fut_a = None;
+                                    stagger_timer = None;
+                                    fd_retry_timer = None;
+                                    resolution_delay_timer = None;
+                                    deadline_timer = None;
+                                    return Poll::Ready(CandidateConnectOutcome::Fatal(
+                                        timed_out_error().into(),
+                                    ));
+                                };
+                                if rem.is_zero() {
+                                    active.clear();
+                                    fut_aaaa = None;
+                                    fut_a = None;
+                                    stagger_timer = None;
+                                    fd_retry_timer = None;
+                                    resolution_delay_timer = None;
+                                    deadline_timer = None;
+                                    return Poll::Ready(CandidateConnectOutcome::Fatal(
+                                        timed_out_error().into(),
+                                    ));
+                                }
+                                FD_PRESSURE_RETRY_DELAY.min(rem)
+                            }
+                            None => FD_PRESSURE_RETRY_DELAY,
+                        };
+                        let timer = fd_retry_timer.insert(Timer::new(retry_delay));
+                        if Pin::new(timer).poll(cx).is_ready() {
+                            fd_retry_timer = None;
+                            continue;
+                        }
+                        return Poll::Pending;
                     }
                     Err(SocketPrepError::Config(err)) => {
                         active.clear();
                         fut_aaaa = None;
                         fut_a = None;
                         stagger_timer = None;
+                        fd_retry_timer = None;
                         resolution_delay_timer = None;
                         deadline_timer = None;
                         return Poll::Ready(CandidateConnectOutcome::Fatal(err.into()));
@@ -1907,14 +2004,23 @@ impl TcpConnector {
             }
             None => None,
         };
-        let stagger = happy_eyeballs_stagger(remaining_budget);
         let mut deadline_timer = remaining_budget.map(Timer::new);
         let mut stagger_timer: Option<Timer> = None;
+        let mut fd_retry_timer: Option<Timer> = None;
+        let mut evicted_awaiting_reap: u8 = 0;
         let mut active: SmallVec<[Source; 4]> = SmallVec::new();
         let mut next_idx: usize = 0;
         let mut last_err: Option<io::Error> = None;
 
         poll_fn(|cx| loop {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                active.clear();
+                stagger_timer = None;
+                fd_retry_timer = None;
+                deadline_timer = None;
+                return Poll::Ready(Err(timed_out_error().into()));
+            }
+
             let mut i = 0;
             while i < active.len() {
                 match active[i].poll_collect_rw(cx) {
@@ -1923,6 +2029,7 @@ impl TcpConnector {
                         let fd = winner.take_connect_fd();
                         active.clear();
                         stagger_timer = None;
+                        fd_retry_timer = None;
                         deadline_timer = None;
                         return Poll::Ready(Ok(TcpStream {
                             stream: GlommioStream::from(Socket::from(fd)),
@@ -1932,6 +2039,7 @@ impl TcpConnector {
                         last_err = Some(err);
                         let _ = active.remove(i);
                         stagger_timer = None;
+                        fd_retry_timer = None;
                     }
                     Poll::Pending => {
                         i += 1;
@@ -1941,24 +2049,27 @@ impl TcpConnector {
 
             if active.is_empty() && next_idx >= addrs.len() {
                 stagger_timer = None;
+                fd_retry_timer = None;
                 deadline_timer = None;
                 let err = last_err.take().unwrap_or_else(empty_addr_error);
                 return Poll::Ready(Err(err.into()));
-            }
-
-            if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                active.clear();
-                stagger_timer = None;
-                deadline_timer = None;
-                return Poll::Ready(Err(timed_out_error().into()));
             }
 
             if let Some(ref mut dl_timer) = deadline_timer {
                 if Pin::new(dl_timer).poll(cx).is_ready() {
                     active.clear();
                     stagger_timer = None;
+                    fd_retry_timer = None;
                     deadline_timer = None;
                     return Poll::Ready(Err(timed_out_error().into()));
+                }
+            }
+
+            if let Some(ref mut retry_timer) = fd_retry_timer {
+                if Pin::new(retry_timer).poll(cx).is_ready() {
+                    fd_retry_timer = None;
+                } else {
+                    return Poll::Pending;
                 }
             }
 
@@ -1980,28 +2091,79 @@ impl TcpConnector {
             }
 
             if should_launch {
+                let mut evicted_this_poll = false;
+                if active.len() >= MAX_IN_FLIGHT_CONNECTS {
+                    drop(active.remove(0));
+                    evicted_this_poll = true;
+                }
                 let addr = addrs[next_idx];
-                next_idx += 1;
                 match self.start_connect_attempt(&reactor, addr) {
                     Ok(source) => {
-                        if active.len() >= MAX_IN_FLIGHT_CONNECTS {
-                            drop(active.remove(0));
-                        }
+                        next_idx += 1;
+                        evicted_awaiting_reap = 0;
                         active.push(source);
                         if next_idx < addrs.len() {
-                            stagger_timer = Some(Timer::new(stagger));
+                            let rem =
+                                deadline.and_then(|dl| dl.checked_duration_since(Instant::now()));
+                            stagger_timer = Some(Timer::new(happy_eyeballs_stagger(rem)));
                         } else {
                             stagger_timer = None;
                         }
                         continue;
                     }
                     Err(SocketPrepError::PerAddress(err)) => {
+                        next_idx += 1;
+                        evicted_awaiting_reap = 0;
                         last_err = Some(err);
                         continue;
+                    }
+                    Err(SocketPrepError::ResourceExhausted(err)) => {
+                        if !evicted_this_poll && !active.is_empty() {
+                            drop(active.remove(0));
+                            evicted_this_poll = true;
+                        }
+                        if evicted_this_poll {
+                            evicted_awaiting_reap = MAX_FD_EVICTION_RETRIES;
+                        } else if evicted_awaiting_reap > 0 {
+                            evicted_awaiting_reap -= 1;
+                        } else {
+                            active.clear();
+                            stagger_timer = None;
+                            fd_retry_timer = None;
+                            deadline_timer = None;
+                            return Poll::Ready(Err(err.into()));
+                        }
+                        let retry_delay = match deadline {
+                            Some(dl) => {
+                                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                                    active.clear();
+                                    stagger_timer = None;
+                                    fd_retry_timer = None;
+                                    deadline_timer = None;
+                                    return Poll::Ready(Err(timed_out_error().into()));
+                                };
+                                if rem.is_zero() {
+                                    active.clear();
+                                    stagger_timer = None;
+                                    fd_retry_timer = None;
+                                    deadline_timer = None;
+                                    return Poll::Ready(Err(timed_out_error().into()));
+                                }
+                                FD_PRESSURE_RETRY_DELAY.min(rem)
+                            }
+                            None => FD_PRESSURE_RETRY_DELAY,
+                        };
+                        let timer = fd_retry_timer.insert(Timer::new(retry_delay));
+                        if Pin::new(timer).poll(cx).is_ready() {
+                            fd_retry_timer = None;
+                            continue;
+                        }
+                        return Poll::Pending;
                     }
                     Err(SocketPrepError::Config(err)) => {
                         active.clear();
                         stagger_timer = None;
+                        fd_retry_timer = None;
                         deadline_timer = None;
                         return Poll::Ready(Err(err.into()));
                     }
@@ -2017,13 +2179,15 @@ impl TcpConnector {
 impl TcpStream {
     /// Creates a TCP connection to the specified address.
     ///
-    /// Hostnames are resolved natively on the executor's `io_uring` reactor via
-    /// [`ToSocketAddrs`](crate::net::ToSocketAddrs) with zero background OS
-    /// threads, while IP literals and typed socket addresses resolve
+    /// Network DNS queries execute natively on the executor's `io_uring`
+    /// reactor via [`ToSocketAddrs`](crate::net::ToSocketAddrs) (with zero
+    /// dedicated DNS threads), while initial and periodic `/etc/resolv.conf`
+    /// and `/etc/hosts` loading runs off the executor thread on the executor's
+    /// blocking thread pool, and IP literals and typed socket addresses resolve
     /// immediately without network I/O. When `addr` resolves to multiple
     /// addresses, connections are attempted using RFC 8305 Happy Eyeballs; if
-    /// every resolved address fails to connect, the error from the last
-    /// completed attempt is returned.
+    /// every resolved address fails to connect, the last error observed is
+    /// returned.
     ///
     /// To configure socket options (such as `TCP_NODELAY`, `SO_KEEPALIVE`, or
     /// `IP_TTL` / `IPV6_UNICAST_HOPS`) before connecting, use [`TcpConnector`].
@@ -2339,16 +2503,21 @@ impl<B: RxBuf> TcpStream<B> {
     /// parameter is rejected.
     ///
     /// # Examples
-    /// ```no_run
+    ///
+    /// ```
+    /// use futures_lite::future::try_zip;
     /// use glommio::{
-    ///     net::{TcpKeepalive, TcpStream},
+    ///     net::{TcpKeepalive, TcpListener, TcpStream},
     ///     LocalExecutor,
     /// };
     /// use std::time::Duration;
     ///
-    /// let ex = LocalExecutor::default();
-    /// ex.run(async move {
-    ///     let stream = TcpStream::connect("127.0.0.1:10000").await.unwrap();
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (_server, stream) = try_zip(listener.accept(), TcpStream::connect(addr))
+    ///         .await
+    ///         .unwrap();
     ///     let ka = TcpKeepalive::new()
     ///         .with_time(Duration::from_secs(60))
     ///         .with_interval(Duration::from_secs(10))
@@ -6334,30 +6503,55 @@ mod tests {
         q.push(v6_b);
         q.push(v6_a);
         let mut drained = Vec::new();
-        while let Some(addr) = q.pop_next() {
-            drained.push(addr);
+        while let Some(peeked) = q.peek_next() {
+            let popped = q.pop_next();
+            assert_eq!(popped, Some(peeked));
+            drained.push(peeked);
         }
+        assert_eq!(q.pop_next(), None);
         assert_eq!(drained, vec![v6_a, v4_a, v6_b, v4_b]);
 
         let mut late_v6 = HappyEyeballsQueue::default();
         late_v6.push(v4_a);
         late_v6.push(v4_b);
+        assert_eq!(late_v6.peek_next(), Some(v4_a));
         assert_eq!(late_v6.pop_next(), Some(v4_a));
         late_v6.push(v6_a);
         late_v6.push(v6_b);
+        assert_eq!(late_v6.peek_next(), Some(v6_a));
         assert_eq!(late_v6.pop_next(), Some(v6_a));
+        assert_eq!(late_v6.peek_next(), Some(v4_b));
         assert_eq!(late_v6.pop_next(), Some(v4_b));
+        assert_eq!(late_v6.peek_next(), Some(v6_b));
         assert_eq!(late_v6.pop_next(), Some(v6_b));
+        assert_eq!(late_v6.peek_next(), None);
         assert_eq!(late_v6.pop_next(), None);
 
         let mut late_v4 = HappyEyeballsQueue::default();
         late_v4.push(v6_a);
         late_v4.push(v6_b);
+        assert_eq!(late_v4.peek_next(), Some(v6_a));
         assert_eq!(late_v4.pop_next(), Some(v6_a));
+        assert_eq!(late_v4.peek_next(), Some(v6_b));
         assert_eq!(late_v4.pop_next(), Some(v6_b));
         late_v4.push(v4_a);
+        assert_eq!(late_v4.peek_next(), Some(v4_a));
         assert_eq!(late_v4.pop_next(), Some(v4_a));
+        assert_eq!(late_v4.peek_next(), None);
         assert_eq!(late_v4.pop_next(), None);
+
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(
+                is_resource_exhausted(&io::Error::from_raw_os_error(code)),
+                "expected errno {code} to classify as resource exhausted"
+            );
+        }
+        for code in [libc::EAFNOSUPPORT, libc::ECONNREFUSED, libc::EINVAL] {
+            assert!(
+                !is_resource_exhausted(&io::Error::from_raw_os_error(code)),
+                "errno {code} must not classify as resource exhausted"
+            );
+        }
 
         assert!(validate_ttl(1).is_ok());
         assert!(validate_ttl(64).is_ok());
@@ -7456,5 +7650,278 @@ mod tests {
             sz_connector <= 256,
             "TcpConnector::connect(SocketAddr) future grew to {sz_connector} bytes"
         );
+    }
+
+    /// Lowers the process's soft `RLIMIT_NOFILE` so that exactly `spare`
+    /// lowest-numbered file descriptor slots remain available above the
+    /// currently open descriptors.
+    #[cfg(not(miri))]
+    fn set_exact_spare_fds(spare: usize) {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        let new_cur = if spare == 0 {
+            let probe = unsafe { libc::dup(0) };
+            assert!(probe >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+            assert_eq!(unsafe { libc::close(probe) }, 0);
+            probe as libc::rlim_t
+        } else {
+            let mut probes: Vec<OwnedFd> = Vec::with_capacity(spare);
+            for _ in 0..spare {
+                let fd = unsafe { libc::dup(0) };
+                assert!(fd >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+                probes.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let max_fd = probes.iter().map(AsRawFd::as_raw_fd).max().unwrap();
+            drop(probes);
+            (max_fd + 1) as libc::rlim_t
+        };
+        assert!(
+            new_cur <= limit.rlim_max,
+            "requested RLIMIT_NOFILE {new_cur} exceeds hard limit {}",
+            limit.rlim_max
+        );
+        assert_eq!(
+            unsafe {
+                libc::setrlimit(
+                    libc::RLIMIT_NOFILE,
+                    &libc::rlimit {
+                        rlim_cur: new_cur,
+                        rlim_max: limit.rlim_max,
+                    },
+                )
+            },
+            0
+        );
+    }
+
+    #[cfg(not(miri))]
+    rusty_fork_test! {
+        /// With `RLIMIT_NOFILE` tightened to leave exactly 8 spare FDs above
+        /// baseline, Happy Eyeballs over 8 loopback blackholes + 1 live
+        /// listener evicts the oldest in-flight attempt, waits for its cancel
+        /// CQE to close the evicted `OwnedFd`, and connects cleanly in ~2.0 s
+        /// instead of timing out. With 0 spare FDs it fails immediately with
+        /// `EMFILE`.
+        #[test]
+        fn tcp_connect_happy_eyeballs_under_tight_fd_pressure_and_zero_spare_fds() {
+            test_executor!(async move {
+                let blackholes: Vec<LoopbackBlackhole> = (0..MAX_IN_FLIGHT_CONNECTS)
+                    .map(|_| LoopbackBlackhole::new())
+                    .collect();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let live = listener.local_addr().unwrap();
+
+                let mut addrs: Vec<SocketAddr> =
+                    blackholes.iter().map(LoopbackBlackhole::addr).collect();
+                addrs.push(live);
+
+                set_exact_spare_fds(MAX_IN_FLIGHT_CONNECTS);
+
+                let start = Instant::now();
+                let stream = TcpStream::connect_timeout(addrs.as_slice(), Duration::from_secs(4))
+                    .await
+                    .unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(stream.peer_addr().unwrap(), live);
+                assert!(
+                    elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(3800),
+                    "expected ~2.0s connect under exact 8-FD budget, elapsed={elapsed:?}"
+                );
+                drop(stream);
+
+                Timer::new(Duration::from_millis(20)).await;
+                let accepted = listener.accept().await.unwrap();
+                drop(accepted);
+
+                set_exact_spare_fds(0);
+
+                let zero_start = Instant::now();
+                let err = TcpStream::connect_timeout(addrs.as_slice(), Duration::from_secs(4))
+                    .await
+                    .unwrap_err();
+                let zero_elapsed = zero_start.elapsed();
+                let io_err: io::Error = err.into();
+                assert_eq!(
+                    io_err.raw_os_error(),
+                    Some(libc::EMFILE),
+                    "expected EMFILE with 0 spare FDs, got {io_err:?}"
+                );
+                assert!(
+                    zero_elapsed < Duration::from_millis(200),
+                    "0-spare-FD connect must fail immediately with EMFILE, took {zero_elapsed:?}"
+                );
+
+                drop(blackholes);
+            });
+        }
+
+        /// Incremental hostname Happy Eyeballs with 8 blackholed `A` records
+        /// + 1 live `A` record also survives an exact 8-FD ceiling by evicting
+        /// the oldest attempt and retrying after its cancel CQE retires.
+        #[test]
+        fn tcp_connect_incremental_happy_eyeballs_under_tight_fd_pressure() {
+            use hickory_proto::{
+                op::{Message, OpCode},
+                rr::{rdata::A, RData, Record, RecordType},
+            };
+            use std::net::Ipv4Addr;
+
+            let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mock_addr = mock_udp.local_addr().unwrap();
+
+            let ex = LocalExecutorBuilder::default()
+                .dns_config(
+                    crate::net::DnsConfig::custom([mock_addr])
+                        .timeout(Duration::from_secs(2))
+                        .attempts(1)
+                        .use_hosts_file(false),
+                )
+                .make()
+                .unwrap();
+            ex.run(async move {
+                let (listener, blackholes, _refused) =
+                    bind_live_with_loopback_peers(MAX_IN_FLIGHT_CONNECTS, 0);
+                let live = listener.local_addr().unwrap();
+                let blackhole_ips: Vec<Ipv4Addr> =
+                    blackholes.iter().map(LoopbackBlackhole::ip).collect();
+
+                let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+                let dns_task = crate::spawn_local(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        if q.query_type == RecordType::A {
+                            for &ip in &blackhole_ips {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(ip)),
+                                ));
+                            }
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                        }
+                        let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                });
+
+                set_exact_spare_fds(MAX_IN_FLIGHT_CONNECTS);
+
+                let start = Instant::now();
+                let stream = TcpStream::connect_timeout(
+                    ("tight-fd-inc.test", live.port()),
+                    Duration::from_secs(4),
+                )
+                .await
+                .unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(stream.peer_addr().unwrap(), live);
+                assert!(
+                    elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(3800),
+                    "expected ~2.0s incremental connect under exact 8-FD budget, elapsed={elapsed:?}"
+                );
+                drop(stream);
+                drop(blackholes);
+                dns_task.cancel().await;
+            });
+        }
+    }
+
+    /// Both `connect_happy_eyeballs` and `connect_candidate_incremental` check
+    /// the total deadline at the top of `poll_fn` before harvesting a ready
+    /// connect completion, matching `SingleTimed`.
+    #[cfg(not(miri))]
+    #[test]
+    fn tcp_connect_race_loops_enforce_total_deadline_first() {
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{rdata::A, RData, Record, RecordType},
+        };
+        use std::net::Ipv4Addr;
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live1 = listener1.local_addr().unwrap();
+            let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live2 = listener2.local_addr().unwrap();
+            let slice: &[SocketAddr] = &[live1, live2];
+
+            let mut slice_fut =
+                Box::pin(TcpStream::connect_timeout(slice, Duration::from_millis(25)));
+            assert!(futures_lite::future::poll_once(&mut slice_fut)
+                .await
+                .is_none());
+            Timer::new(Duration::from_millis(50)).await;
+            let slice_err: io::Error = slice_fut.await.unwrap_err().into();
+            assert_eq!(slice_err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(slice_err.raw_os_error(), Some(libc::ETIMEDOUT));
+
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_task = crate::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                    let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+
+            let mut inc_fut = Box::pin(TcpStream::connect_timeout(
+                ("deadline-first.test", live1.port()),
+                Duration::from_millis(25),
+            ));
+            assert!(futures_lite::future::poll_once(&mut inc_fut)
+                .await
+                .is_none());
+            Timer::new(Duration::from_millis(50)).await;
+            let inc_err: io::Error = inc_fut.await.unwrap_err().into();
+            assert_eq!(inc_err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(inc_err.raw_os_error(), Some(libc::ETIMEDOUT));
+
+            dns_task.cancel().await;
+        });
     }
 }

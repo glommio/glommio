@@ -108,6 +108,11 @@ impl UdpSocket {
     /// balancing is enough, it is possible to just bind to the same address
     /// from multiple executors.
     ///
+    /// Note that `bind` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a parsed
+    /// [`SocketAddr`] or IP literal to avoid blocking.
+    ///
     /// # Examples
     ///
     /// ```
@@ -146,6 +151,12 @@ impl UdpSocket {
     /// error would only be detected after the first send. If the OS returns an
     /// error for each of the specified addresses, the error returned from
     /// the last connection attempt (the last address) is returned.
+    ///
+    /// Note that `connect` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a
+    /// [`SocketAddr`] or resolve asynchronously with [`crate::net::lookup_host`]
+    /// first to avoid blocking.
     ///
     /// # Examples
     ///
@@ -698,6 +709,12 @@ impl UdpSocket {
     /// [`ToSocketAddrs`] trait. See its documentation for concrete examples.
     /// It is possible for `addr` to yield multiple addresses, but send_to will
     /// only send data to the first address yielded by `addr`.
+    ///
+    /// Note that `send_to` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a
+    /// [`SocketAddr`] or resolve asynchronously with [`crate::net::lookup_host`]
+    /// first to avoid blocking.
     ///
     /// # Examples
     ///

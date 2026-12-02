@@ -6,8 +6,8 @@
 use crate::{
     sys::SockAddrStorage,
     sys::{
-        DmaBuffer, IoBuffer, OsResult, PollableStatus, ReactorQueue, SourceId, Statx, TimeSpec64,
-        Wakers,
+        DmaBuffer, IoBuffer, KernelTimespec, OsResult, PollableStatus, ReactorQueue, SourceId,
+        Statx, TimeSpec64, Wakers,
     },
     GlommioError, IoRequirements, ReactorErrorKind, RingIoStats, TaskQueueHandle,
 };
@@ -147,6 +147,156 @@ impl Drop for ConnectAddr {
     }
 }
 
+/// A heap-allocated C-ABI `__kernel_timespec` whose raw pointer remains valid
+/// across `RefCell<InnerSource>` borrows for the entire lifetime of an
+/// in-flight `IORING_OP_LINK_TIMEOUT` or `IORING_OP_TIMEOUT` submission.
+///
+/// Storing the allocation behind [`NonNull`] instead of inline in
+/// `InnerSource` or behind [`Box`] prevents Stacked Borrows / Tree Borrows
+/// retagging when `InnerSource` is borrowed mutably during submission, waiter
+/// registration, cancellation, or completion while the kernel still holds the
+/// timespec pointer, and preserves niche optimization for
+/// `Option<PinnedTimespec>`.
+pub(crate) struct PinnedTimespec {
+    ptr: NonNull<KernelTimespec>,
+}
+
+impl PinnedTimespec {
+    /// Allocates a heap-pinned [`KernelTimespec`] initialized from `ts`.
+    ///
+    /// # Safety
+    ///
+    /// `Box::into_raw` never returns a null pointer, so
+    /// `NonNull::new_unchecked` is sound.
+    pub(crate) fn new(ts: TimeSpec64) -> Self {
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(ts.raw()))) };
+        Self { ptr }
+    }
+
+    /// Allocates a heap-pinned [`KernelTimespec`] from `dur`, saturating to
+    /// [`TimeSpec64::MAX`] if `dur` exceeds what `__kernel_timespec` can
+    /// represent.
+    pub(crate) fn from_duration(dur: Duration) -> Self {
+        Self::new(TimeSpec64::from_duration_saturating(dur))
+    }
+
+    /// Returns the raw pointer to the heap-pinned [`KernelTimespec`] for
+    /// submission to `io_uring`.
+    ///
+    /// Because the pointer is derived directly from the owned [`NonNull`]
+    /// allocation rather than from a `&RefCell<InnerSource>` borrow, later
+    /// `&mut InnerSource` borrows do not invalidate its provenance.
+    pub(crate) fn as_raw_ptr(&self) -> *const KernelTimespec {
+        self.ptr.as_ptr().cast_const()
+    }
+
+    /// Reads the stored timespec value as a [`Duration`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` points to a valid, initialized [`KernelTimespec`] allocated
+    /// in [`PinnedTimespec::new`] that remains live until `Drop`. Reading via
+    /// `std::ptr::read` avoids creating a shared reference over the allocation
+    /// while an in-flight SQE may hold the same raw pointer.
+    pub(crate) fn as_duration(&self) -> Duration {
+        let raw = unsafe { std::ptr::read(self.ptr.as_ptr()) };
+        Duration::new(raw.tv_sec as u64, raw.tv_nsec as u32)
+    }
+}
+
+impl fmt::Debug for PinnedTimespec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.as_duration(), f)
+    }
+}
+
+impl From<&PinnedTimespec> for Duration {
+    fn from(ts: &PinnedTimespec) -> Self {
+        ts.as_duration()
+    }
+}
+
+impl From<PinnedTimespec> for Duration {
+    fn from(ts: PinnedTimespec) -> Self {
+        ts.as_duration()
+    }
+}
+
+impl Drop for PinnedTimespec {
+    /// Frees the heap-pinned [`KernelTimespec`] owned by this
+    /// [`PinnedTimespec`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`PinnedTimespec::new`]
+    /// and is never aliased or freed elsewhere; [`PinnedTimespec`] is only
+    /// dropped either before submission or after its owning
+    /// [`Source`](super::Source) has retired from the kernel.
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// Static `TimeSpec64::MAX` backing [`TimeoutSpec::Max`] so unbounded
+/// throughput preemption timers incur zero heap allocation and carry stable
+/// `'static` provenance across `RefCell<InnerSource>` borrows.
+static MAX_KERNEL_TIMESPEC: KernelTimespec = TimeSpec64::MAX.raw();
+
+/// Timespec storage for `IORING_OP_TIMEOUT` sources.
+///
+/// Finite durations are heap-pinned via [`PinnedTimespec`] so `&mut
+/// InnerSource` borrows during submission, polling, cancellation, or
+/// completion never invalidate the pointer handed to the kernel. Unbounded
+/// (`TimeSpec64::MAX`) timers point to [`MAX_KERNEL_TIMESPEC`] with zero heap
+/// allocation.
+pub(crate) enum TimeoutSpec {
+    Pinned(PinnedTimespec),
+    Max,
+}
+
+impl TimeoutSpec {
+    /// Creates a [`TimeoutSpec`] from `dur`, using the zero-allocation
+    /// [`TimeoutSpec::Max`] variant when `dur` saturates to
+    /// [`TimeSpec64::MAX`].
+    pub(crate) fn from_duration(dur: Duration) -> Self {
+        match TimeSpec64::try_from(dur) {
+            Ok(ts) => Self::Pinned(PinnedTimespec::new(ts)),
+            Err(_) => Self::Max,
+        }
+    }
+
+    /// Returns the raw pointer to the underlying [`KernelTimespec`] for
+    /// submission to `io_uring`.
+    pub(crate) fn as_raw_ptr(&self) -> *const KernelTimespec {
+        match self {
+            Self::Pinned(ts) => ts.as_raw_ptr(),
+            Self::Max => std::ptr::addr_of!(MAX_KERNEL_TIMESPEC),
+        }
+    }
+
+    /// Returns the stored timeout duration.
+    pub(crate) fn as_duration(&self) -> Duration {
+        match self {
+            Self::Pinned(ts) => ts.as_duration(),
+            Self::Max => Duration::from(TimeSpec64::MAX),
+        }
+    }
+}
+
+impl fmt::Debug for TimeoutSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.as_duration(), f)
+    }
+}
+
+impl From<&TimeoutSpec> for Duration {
+    fn from(ts: &TimeoutSpec) -> Self {
+        ts.as_duration()
+    }
+}
+
 #[derive(Debug)]
 /// Clippy is unhappy with some of the fields on these enums never being read,
 /// but they are certainly used, and read by debug
@@ -181,7 +331,7 @@ pub(crate) enum SourceType {
     LinkRings,
     ForeignNotifier(u64, bool),
     Statx(Box<RefCell<Statx>>),
-    Timeout(TimeSpec64, u32),
+    Timeout(TimeoutSpec, u32),
     /// A connect operation that optionally owns the connecting socket
     /// descriptor until the kernel retires the SQE, preventing synchronous
     /// `close(fd)` from racing with an in-flight `IORING_OP_CONNECT`.
@@ -579,7 +729,7 @@ pub(crate) struct InnerSource {
     /// Whether blocking I/O completion should wake a latency-sensitive executor.
     pub(crate) latency_sensitive: bool,
 
-    pub(crate) timeout: Option<TimeSpec64>,
+    pub(crate) timeout: Option<PinnedTimespec>,
 
     pub(crate) enqueued: Option<EnqueuedSource>,
 
@@ -635,16 +785,22 @@ impl Source {
 
     pub(crate) fn set_timeout(&self, d: Duration) -> Option<Duration> {
         let mut inner = self.inner.borrow_mut();
-        let t = &mut inner.timeout;
-        let old = *t;
-        match TimeSpec64::try_from(d) {
-            Ok(dur) | Err(dur) => *t = Some(dur),
-        }
+        assert!(
+            inner.enqueued.is_none(),
+            "cannot modify timeout while source is enqueued"
+        );
+        let old = inner.timeout.replace(PinnedTimespec::from_duration(d));
         old.map(Duration::from)
     }
 
-    pub(super) fn timeout_ref(&self) -> Ref<'_, Option<TimeSpec64>> {
-        Ref::map(self.inner.borrow(), |x| &x.timeout)
+    /// Returns the raw pointer to this source's heap-pinned linked timeout
+    /// timespec, if one is configured.
+    pub(super) fn timeout_ptr(&self) -> Option<*const KernelTimespec> {
+        self.inner
+            .borrow()
+            .timeout
+            .as_ref()
+            .map(PinnedTimespec::as_raw_ptr)
     }
 
     pub(crate) fn source_type(&self) -> Ref<'_, SourceType> {
@@ -905,9 +1061,12 @@ impl Drop for Source {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrival, ConnectAddr, Source, SourceType};
+    use super::{Arrival, ConnectAddr, PinnedTimespec, Source, SourceType, TimeoutSpec};
     use crate::{sys::ProvidedBuffers, IoRequirements};
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        time::Duration,
+    };
 
     /// `Arrival::contiguous_run_end` caches the current contiguous run boundary
     /// across repeated short consumes within the run, validates lentness once
@@ -1020,5 +1179,84 @@ mod tests {
             u32::from_be(sin.sin_addr.s_addr),
             u32::from(Ipv4Addr::LOCALHOST)
         );
+    }
+
+    /// `PinnedTimespec`'s raw pointer stays valid under Stacked Borrows and
+    /// Tree Borrows across later `RefCell<InnerSource>` mutable borrows, and
+    /// preserves niche optimization for `Option<PinnedTimespec>`.
+    #[test]
+    fn pinned_timespec_pointer_survives_inner_source_mutable_borrows() {
+        assert_eq!(
+            std::mem::size_of::<Option<PinnedTimespec>>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<TimeoutSpec>(),
+            std::mem::size_of::<usize>()
+        );
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Invalid,
+            None,
+            None,
+        );
+        assert!(source.timeout_ptr().is_none());
+        assert_eq!(source.set_timeout(Duration::from_millis(250)), None);
+        assert_eq!(
+            source.set_timeout(Duration::new(60, 123_456_789)),
+            Some(Duration::from_millis(250))
+        );
+
+        let ptr = source.timeout_ptr().expect("timeout must be set");
+        {
+            let mut inner = source.inner.borrow_mut();
+            inner.wakers.result = Some(Ok(0));
+            inner.latency_sensitive = true;
+        }
+        source.add_waiter_single(std::task::Waker::noop());
+
+        let ts = unsafe { std::ptr::read(ptr) };
+        assert_eq!(ts.tv_sec, 60);
+        assert_eq!(ts.tv_nsec, 123_456_789);
+    }
+
+    /// Both finite (`TimeoutSpec::Pinned`) and unbounded (`TimeoutSpec::Max`)
+    /// timespec pointers survive later `RefCell<InnerSource>` mutable borrows.
+    #[test]
+    fn timeout_spec_pointers_survive_inner_source_mutable_borrows() {
+        for (spec, expected_sec, expected_nsec) in [
+            (TimeoutSpec::from_duration(Duration::new(12, 345)), 12, 345),
+            (TimeoutSpec::Max, i64::MAX, 999_999_999),
+            (
+                TimeoutSpec::from_duration(Duration::MAX),
+                i64::MAX,
+                999_999_999,
+            ),
+        ] {
+            let source = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::Timeout(spec, 0),
+                None,
+                None,
+            );
+            let ptr = match &*source.source_type() {
+                SourceType::Timeout(ts, _) => ts.as_raw_ptr(),
+                other => panic!("unexpected source type: {other:?}"),
+            };
+
+            {
+                let mut inner = source.inner.borrow_mut();
+                inner.wakers.result = None;
+                inner.latency_sensitive = true;
+            }
+            source.add_waiter_single(std::task::Waker::noop());
+
+            let ts = unsafe { std::ptr::read(ptr) };
+            assert_eq!(ts.tv_sec, expected_sec);
+            assert_eq!(ts.tv_nsec, expected_nsec);
+        }
     }
 }

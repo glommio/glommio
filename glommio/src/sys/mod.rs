@@ -653,6 +653,19 @@ impl TimeSpec64 {
             tv_nsec: 999_999_999,
         },
     };
+
+    /// Returns the underlying C-ABI [`KernelTimespec`] value.
+    pub(crate) const fn raw(self) -> KernelTimespec {
+        self.raw
+    }
+
+    /// Converts `dur` into a [`TimeSpec64`], saturating to [`TimeSpec64::MAX`]
+    /// if `dur` exceeds what `__kernel_timespec` can represent.
+    pub(crate) fn from_duration_saturating(dur: Duration) -> Self {
+        match Self::try_from(dur) {
+            Ok(ts) | Err(ts) => ts,
+        }
+    }
 }
 
 pub(super) struct Latencies {

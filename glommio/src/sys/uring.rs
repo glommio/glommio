@@ -36,7 +36,7 @@ use crate::{
         blocking::{BlockingThreadOp, BlockingThreadPool},
         dma_buffer::{BufferStorage, DmaBuffer},
         DirectIo, EnqueuedSource, EnqueuedStatus, InnerSource, IoBuffer, PollableStatus,
-        SockAddrStorage, Source, SourceType, Statx, TimeSpec64,
+        SockAddrStorage, Source, SourceType, Statx, TimeoutSpec,
     },
     GlommioError, IoRequirements, IoStats, ReactorErrorKind, RingIoStats, TaskQueueHandle,
 };
@@ -479,9 +479,10 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
 ///
 /// # Notes
 ///
-/// * For `LinkTimeout`, the timespec is borrowed, not copied: it has to
-///   outlive the SQE. Same layout as `__kernel_timespec`, asserted in
-///   `sys/mod.rs`.
+/// * For `LinkTimeout` and `Timeout`, the timespec is borrowed, not copied:
+///   it has to outlive the SQE, and lives in a heap-pinned or `'static`
+///   allocation independent of `RefCell<InnerSource>` borrows. Same layout as
+///   `__kernel_timespec`, asserted in `sys/mod.rs`.
 fn fill_sqe<F>(
     op: &UringDescriptor,
     buffer_allocation: F,
@@ -1966,20 +1967,15 @@ impl SleepableRing {
     /// latency ring. A duration a timespec cannot hold, such as
     /// `Duration::MAX`, saturates to `TimeSpec64::MAX` and never fires.
     fn prepare_latency_preemption_timer(&mut self, d: Duration) -> Source {
-        let ts = match TimeSpec64::try_from(d) {
-            Ok(ts) | Err(ts) => ts,
-        };
         let source = Source::new(
             IoRequirements::default(),
             -1,
-            SourceType::Timeout(ts, 0),
+            SourceType::Timeout(TimeoutSpec::from_duration(d), 0),
             None,
             None,
         );
         let op = match &*source.source_type() {
-            SourceType::Timeout(ts, events) => {
-                UringOpDescriptor::Timeout(&ts.raw as *const _, *events)
-            }
+            SourceType::Timeout(ts, events) => UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events),
             _ => unreachable!(),
         };
 
@@ -2008,7 +2004,7 @@ impl SleepableRing {
         let timer_source = Source::new(
             IoRequirements::default(),
             -1,
-            SourceType::Timeout(TimeSpec64::MAX, min_events),
+            SourceType::Timeout(TimeoutSpec::Max, min_events),
             None,
             None,
         );
@@ -2022,9 +2018,7 @@ impl SleepableRing {
         };
 
         let op = match &*timer_source.source_type() {
-            SourceType::Timeout(ts, events) => {
-                UringOpDescriptor::Timeout(&ts.raw as *const _, *events)
-            }
+            SourceType::Timeout(ts, events) => UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events),
             _ => unreachable!(),
         };
         let queue = self.submission_queue();
@@ -4155,9 +4149,11 @@ fn queue_request_into_ring(
     let q = ring.submission_queue();
     let id = source_map.add_source(source, Rc::clone(&q));
 
-    let flags = match &*source.timeout_ref() {
-        Some(_) => squeue::Flags::IO_LINK,
-        _ => squeue::Flags::empty(),
+    let timeout_ptr = source.timeout_ptr();
+    let flags = if timeout_ptr.is_some() {
+        squeue::Flags::IO_LINK
+    } else {
+        squeue::Flags::empty()
     };
 
     let mut queue = q.borrow_mut();
@@ -4168,9 +4164,9 @@ fn queue_request_into_ring(
         user_data: to_user_data(id),
     });
 
-    if let Some(ref ts) = &*source.timeout_ref() {
+    if let Some(ts_ptr) = timeout_ptr {
         queue.submissions.push_back(UringDescriptor {
-            args: UringOpDescriptor::LinkTimeout(&ts.raw as *const _),
+            args: UringOpDescriptor::LinkTimeout(ts_ptr),
             flags: squeue::Flags::empty(),
             fd: -1,
             user_data: 0,
@@ -4855,13 +4851,13 @@ mod tests {
                 let timer = Source::new(
                     IoRequirements::default(),
                     -1,
-                    SourceType::Timeout(TimeSpec64::try_from(Duration::from_secs(60)).unwrap(), 0),
+                    SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_secs(60)), 0),
                     None,
                     None,
                 );
                 let op = match &*timer.source_type() {
                     SourceType::Timeout(ts, events) => {
-                        UringOpDescriptor::Timeout(&ts.raw as *const _, *events)
+                        UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
                     }
                     _ => unreachable!(),
                 };
@@ -4897,13 +4893,13 @@ mod tests {
             let timer = Source::new(
                 IoRequirements::default(),
                 -1,
-                SourceType::Timeout(TimeSpec64::try_from(Duration::from_millis(5)).unwrap(), 0),
+                SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_millis(5)), 0),
                 None,
                 None,
             );
             let op = match &*timer.source_type() {
                 SourceType::Timeout(ts, events) => {
-                    UringOpDescriptor::Timeout(&ts.raw as *const _, *events)
+                    UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
                 }
                 _ => unreachable!(),
             };
@@ -4949,16 +4945,13 @@ mod tests {
             let source = Source::new(
                 IoRequirements::default(),
                 -1,
-                SourceType::Timeout(
-                    TimeSpec64::try_from(Duration::from_millis(millis)).unwrap(),
-                    0,
-                ),
+                SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_millis(millis)), 0),
                 None,
                 None,
             );
             let op = match &*source.source_type() {
                 SourceType::Timeout(ts, events) => {
-                    UringOpDescriptor::Timeout(&ts.raw as *const _, *events)
+                    UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
                 }
                 _ => unreachable!(),
             };
@@ -5011,7 +5004,7 @@ mod tests {
         let source = Source::new(
             IoRequirements::default(),
             -1,
-            SourceType::Timeout(TimeSpec64::try_from(duration).unwrap(), 0),
+            SourceType::Timeout(TimeoutSpec::from_duration(duration), 0),
             None,
             None,
         );
@@ -5371,7 +5364,7 @@ mod tests {
         let preempt = Source::new(
             IoRequirements::default(),
             -1,
-            SourceType::Timeout(TimeSpec64::try_from(slice).unwrap(), 0),
+            SourceType::Timeout(TimeoutSpec::from_duration(slice), 0),
             None,
             None,
         );
@@ -5406,7 +5399,7 @@ mod tests {
             reactor.latency_preemption_timeout_src.set(Some(Source::new(
                 IoRequirements::default(),
                 -1,
-                SourceType::Timeout(TimeSpec64::try_from(slice).unwrap(), 0),
+                SourceType::Timeout(TimeoutSpec::from_duration(slice), 0),
                 None,
                 None,
             )));
@@ -6338,6 +6331,460 @@ mod tests {
                 assert!(seen.get(), "the arrival was never read");
                 settle(&reactor);
             });
+        }
+    }
+
+    mod submit_soundness {
+        use super::*;
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            os::fd::OwnedFd,
+            task::Waker,
+        };
+
+        /// Extracts the `addr` field (`__u64`) from a `#[repr(C)]` `io_uring_sqe`
+        /// (`squeue::Entry`) to verify the address encoded by `fill_sqe`.
+        fn sqe_addr(entry: &squeue::Entry) -> u64 {
+            let raw: [u64; 8] = unsafe { std::mem::transmute_copy(entry) };
+            raw[2]
+        }
+
+        /// Builds a synthetic `io_uring_cqe` (`cqueue::Entry`) with the given
+        /// `user_data` and signed result code `res`.
+        fn synthetic_cqe(user_data: u64, res: i32) -> cqueue::Entry {
+            let raw: [u64; 2] = [user_data, res as u32 as u64];
+            unsafe { std::mem::transmute(raw) }
+        }
+
+        fn connect_source(fd: Option<OwnedFd>, raw: RawFd, timeout: Option<Duration>) -> Source {
+            let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+            let storage = nix::sys::socket::SockaddrStorage::from(addr);
+            let source = Source::new(
+                IoRequirements::default(),
+                raw,
+                SourceType::Connect(fd, crate::sys::source::ConnectAddr::new(storage)),
+                None,
+                None,
+            );
+            if let Some(dur) = timeout {
+                source.set_timeout(dur);
+            }
+            source
+        }
+
+        /// Mirrors `queue_request_into_ring` without opening a real `io_uring`
+        /// instance so submit-path aliasing and lifecycle probes run under
+        /// isolated Miri.
+        fn enqueue_connect(
+            source: &Source,
+            source_map: &mut SourceMap,
+            queue: &mut VecDeque<UringDescriptor>,
+        ) -> u64 {
+            let q = UringQueueState::with_capacity(4);
+            let id = source_map.add_source(source, q);
+            let timeout_ptr = source.timeout_ptr();
+            let flags = if timeout_ptr.is_some() {
+                squeue::Flags::IO_LINK
+            } else {
+                squeue::Flags::empty()
+            };
+            queue.push_back(UringDescriptor {
+                args: UringOpDescriptor::Connect,
+                fd: source.raw(),
+                flags,
+                user_data: to_user_data(id),
+            });
+            if let Some(ts_ptr) = timeout_ptr {
+                queue.push_back(UringDescriptor {
+                    args: UringOpDescriptor::LinkTimeout(ts_ptr),
+                    flags: squeue::Flags::empty(),
+                    fd: -1,
+                    user_data: 0,
+                });
+            }
+            to_user_data(id)
+        }
+
+        /// Verifies that `ConnectAddr`'s raw pointer encoded by the real submit
+        /// path (`add_source` + `extract_one_chain` + `fill_sqe`) remains valid
+        /// under strict provenance, Stacked Borrows, and Tree Borrows across
+        /// subsequent `&mut InnerSource` retags and a `Dispatched` drop until
+        /// `process_one_event` retires the CQE.
+        #[test]
+        fn connect_addr_survives_real_submit_path_and_dispatched_drop() {
+            let source = connect_source(None, -1, None);
+            let (addr_ptr, expected_len) = match &*source.source_type() {
+                SourceType::Connect(_, addr) => addr.as_raw_parts(),
+                other => panic!("unexpected source type: {other:?}"),
+            };
+            assert!(expected_len as usize >= std::mem::size_of::<libc::sockaddr_in>());
+
+            let mut map = SourceMap::default();
+            let mut queue = VecDeque::new();
+            let ud = enqueue_connect(&source, &mut map, &mut queue);
+
+            let mut now = None;
+            let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+            assert_eq!(ops.len(), 1);
+            let entry = fill_sqe(&ops[0], |_| None, &mut map);
+            assert_eq!(sqe_addr(&entry), addr_ptr.addr() as u64);
+
+            source.add_waiter_single(Waker::noop());
+            {
+                let mut inner = source.inner.borrow_mut();
+                inner.wakers.result = Some(Ok(0));
+                inner.timeout = None;
+            }
+
+            let sin = unsafe { std::ptr::read(addr_ptr.cast::<libc::sockaddr_in>()) };
+            assert_eq!(u16::from_be(sin.sin_port), 8080);
+            assert_eq!(
+                u32::from_be(sin.sin_addr.s_addr),
+                u32::from(Ipv4Addr::LOCALHOST)
+            );
+
+            drop(source);
+
+            let sin = unsafe { std::ptr::read(addr_ptr.cast::<libc::sockaddr_in>()) };
+            assert_eq!(u16::from_be(sin.sin_port), 8080);
+            assert_eq!(
+                u32::from_be(sin.sin_addr.s_addr),
+                u32::from(Ipv4Addr::LOCALHOST)
+            );
+
+            let map = Rc::new(RefCell::new(map));
+            process_one_event(
+                Some(synthetic_cqe(ud, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(map.borrow().occupied(), 0);
+        }
+
+        /// Verifies that a linked `LinkTimeout` pointer survives the real
+        /// submit path (`add_source` + `extract_one_chain` + `fill_sqe`),
+        /// subsequent `&mut InnerSource` retags (`add_waiter_single` /
+        /// `wakers.result`), and a `Dispatched` `Source::drop` under strict
+        /// provenance, Stacked Borrows, and Tree Borrows until CQE retirement.
+        #[test]
+        fn link_timeout_pointer_survives_real_submit_path_and_dispatched_drop() {
+            let source = connect_source(None, -1, Some(Duration::new(60, 250_000)));
+            let mut map = SourceMap::default();
+            let mut queue = VecDeque::new();
+            let ud = enqueue_connect(&source, &mut map, &mut queue);
+
+            let mut now = None;
+            let ops = extract_one_chain(&mut map, &mut queue, 0..2, &mut now);
+            assert_eq!(ops.len(), 2);
+            let ts_ptr = match ops[1].args {
+                UringOpDescriptor::LinkTimeout(ptr) => ptr,
+                ref other => panic!("expected LinkTimeout descriptor, got {other:?}"),
+            };
+
+            let _connect_entry = fill_sqe(&ops[0], |_| None, &mut map);
+            let timeout_entry = fill_sqe(&ops[1], |_| None, &mut map);
+            assert_eq!(sqe_addr(&timeout_entry), ts_ptr.addr() as u64);
+
+            source.add_waiter_single(Waker::noop());
+            {
+                let mut inner = source.inner.borrow_mut();
+                inner.wakers.result = None;
+            }
+
+            let ts = unsafe { std::ptr::read(ts_ptr) };
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (60, 250_000));
+
+            drop(source);
+
+            let ts = unsafe { std::ptr::read(ts_ptr) };
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (60, 250_000));
+
+            let map = Rc::new(RefCell::new(map));
+            process_one_event(
+                Some(synthetic_cqe(ud, -libc::ECANCELED)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(map.borrow().occupied(), 0);
+        }
+
+        /// Verifies that standalone `IORING_OP_TIMEOUT` pointers (both finite
+        /// heap-pinned `TimeoutSpec::Pinned` and static `TimeoutSpec::Max`)
+        /// survive `add_source`, `extract_one_chain`, `fill_sqe`, `result()`,
+        /// `add_waiter_single`, and a `Dispatched` drop until CQE retirement.
+        #[test]
+        fn timeout_source_pointer_survives_real_submit_path_and_dispatched_drop() {
+            for (spec, expected_sec, expected_nsec) in [
+                (
+                    TimeoutSpec::from_duration(Duration::new(5, 500_000)),
+                    5,
+                    500_000,
+                ),
+                (TimeoutSpec::Max, i64::MAX, 999_999_999),
+            ] {
+                let source = Source::new(
+                    IoRequirements::default(),
+                    -1,
+                    SourceType::Timeout(spec, 0),
+                    None,
+                    None,
+                );
+                let ts_ptr = match &*source.source_type() {
+                    SourceType::Timeout(ts, _) => ts.as_raw_ptr(),
+                    other => panic!("unexpected source type: {other:?}"),
+                };
+
+                let mut map = SourceMap::default();
+                let mut queue = VecDeque::new();
+                let q = UringQueueState::with_capacity(4);
+                let id = map.add_source(&source, q);
+                let ud = to_user_data(id);
+                queue.push_back(UringDescriptor {
+                    args: UringOpDescriptor::Timeout(ts_ptr, 0),
+                    fd: -1,
+                    flags: squeue::Flags::empty(),
+                    user_data: ud,
+                });
+
+                let mut now = None;
+                let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                assert_eq!(ops.len(), 1);
+                let entry = fill_sqe(&ops[0], |_| None, &mut map);
+                assert_eq!(sqe_addr(&entry), ts_ptr.addr() as u64);
+
+                assert!(source.result().is_none());
+                source.add_waiter_single(Waker::noop());
+
+                let ts = unsafe { std::ptr::read(ts_ptr) };
+                assert_eq!((ts.tv_sec, ts.tv_nsec), (expected_sec, expected_nsec));
+
+                drop(source);
+
+                let ts = unsafe { std::ptr::read(ts_ptr) };
+                assert_eq!((ts.tv_sec, ts.tv_nsec), (expected_sec, expected_nsec));
+
+                let map = Rc::new(RefCell::new(map));
+                process_one_event(
+                    Some(synthetic_cqe(ud, -libc::ETIME)),
+                    |_| None,
+                    |_, r| r,
+                    map.clone(),
+                    0,
+                );
+                assert_eq!(map.borrow().occupied(), 0);
+            }
+        }
+
+        /// Dropping an `Enqueued` source with a linked timeout cancels and
+        /// drains the entire linked chain in `extract_one_chain`, leaving zero
+        /// entries for `fill_sqe` and freeing the `SourceMap` slot cleanly.
+        #[test]
+        fn enqueued_drop_drains_linked_chain_without_fill_sqe() {
+            let source = connect_source(None, -1, Some(Duration::from_secs(60)));
+            let mut map = SourceMap::default();
+            let mut queue = VecDeque::new();
+            enqueue_connect(&source, &mut map, &mut queue);
+            assert_eq!(queue.len(), 2);
+            assert_eq!(map.occupied(), 1);
+
+            drop(source);
+
+            let mut now = None;
+            let ops = extract_one_chain(&mut map, &mut queue, 0..2, &mut now);
+            assert!(ops.is_empty());
+            assert!(queue.is_empty());
+            assert_eq!(map.occupied(), 0);
+        }
+
+        /// Modifying a source's timeout after it has been enqueued would drop
+        /// the heap-pinned timespec while a queued or in-flight `LinkTimeout`
+        /// holds its raw pointer, so `set_timeout` rejects the call.
+        #[test]
+        #[should_panic(expected = "cannot modify timeout while source is enqueued")]
+        fn set_timeout_while_enqueued_panics() {
+            let source = connect_source(None, -1, Some(Duration::from_secs(60)));
+            let mut map = SourceMap::default();
+            let mut queue = VecDeque::new();
+            enqueue_connect(&source, &mut map, &mut queue);
+            let _ = source.set_timeout(Duration::from_secs(30));
+        }
+
+        #[cfg(not(miri))]
+        mod fd_lifecycle {
+            use super::*;
+            use std::{
+                os::fd::AsRawFd,
+                sync::atomic::{AtomicUsize, Ordering},
+            };
+
+            fn is_open(fd: RawFd) -> bool {
+                unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) >= 0 }
+            }
+
+            fn temp_fd(tag: &str) -> OwnedFd {
+                static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+                let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "glommio-soundness-{tag}-{}-{seq}",
+                    std::process::id()
+                ));
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .read(true)
+                    .open(&path)
+                    .unwrap();
+                let _ = std::fs::remove_file(&path);
+                OwnedFd::from(file)
+            }
+
+            rusty_fork_test! {
+                /// Dropping an `Enqueued` owned connect source closes its FD
+                /// immediately; a newly opened FD reusing that FD number stays
+                /// open after `extract_one_chain` drains the cancelled chain.
+                #[test]
+                fn enqueued_connect_drop_closes_fd_and_reused_fd_stays_open() {
+                    let fd = temp_fd("enq");
+                    let raw = fd.as_raw_fd();
+                    let source = connect_source(Some(fd), raw, Some(Duration::from_secs(60)));
+                    let mut map = SourceMap::default();
+                    let mut queue = VecDeque::new();
+                    enqueue_connect(&source, &mut map, &mut queue);
+
+                    drop(source);
+                    assert!(!is_open(raw), "enqueued fd must close immediately on drop");
+
+                    let reuse = temp_fd("enq-reuse");
+                    assert_eq!(reuse.as_raw_fd(), raw, "fd number reused");
+
+                    let mut now = None;
+                    let ops = extract_one_chain(&mut map, &mut queue, 0..2, &mut now);
+                    assert!(ops.is_empty());
+                    assert_eq!(map.occupied(), 0);
+                    assert!(
+                        is_open(reuse.as_raw_fd()),
+                        "reused fd must stay open after cancelled chain drains"
+                    );
+                }
+
+                /// Dropping a `Dispatched` owned connect source keeps its FD
+                /// open until `process_one_event` retires its CQE, then closes
+                /// it exactly once so a reused FD survives `SourceMap` drop.
+                #[test]
+                fn dispatched_connect_drop_retains_fd_until_cqe_and_closes_once() {
+                    let fd = temp_fd("disp");
+                    let raw = fd.as_raw_fd();
+                    let source = connect_source(Some(fd), raw, None);
+                    let mut map = SourceMap::default();
+                    let mut queue = VecDeque::new();
+                    let ud = enqueue_connect(&source, &mut map, &mut queue);
+
+                    let mut now = None;
+                    let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                    let _entry = fill_sqe(&ops[0], |_| None, &mut map);
+
+                    drop(source);
+                    assert!(is_open(raw), "dispatched fd must stay open until CQE");
+
+                    let map = Rc::new(RefCell::new(map));
+                    process_one_event(
+                        Some(synthetic_cqe(ud, 0)),
+                        |_| None,
+                        |_, r| r,
+                        map.clone(),
+                        0,
+                    );
+                    assert!(!is_open(raw), "fd must close when CQE retires source");
+
+                    let reuse = temp_fd("disp-reuse");
+                    assert_eq!(reuse.as_raw_fd(), raw, "fd number reused");
+
+                    drop(map);
+                    assert!(is_open(reuse.as_raw_fd()), "fd must not be closed twice");
+                }
+
+                /// After a successful connect CQE, dropping the source without
+                /// calling `take_connect_fd` closes the FD once, whereas
+                /// calling `take_connect_fd` transfers ownership so dropping
+                /// the source leaves the FD open until the taken `OwnedFd`
+                /// drops.
+                #[test]
+                fn completed_connect_untaken_closes_once_and_taken_transfers_ownership() {
+                    for take in [false, true] {
+                        let fd = temp_fd("done");
+                        let raw = fd.as_raw_fd();
+                        let source = connect_source(Some(fd), raw, None);
+                        let mut map = SourceMap::default();
+                        let mut queue = VecDeque::new();
+                        let ud = enqueue_connect(&source, &mut map, &mut queue);
+
+                        let mut now = None;
+                        let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                        let _entry = fill_sqe(&ops[0], |_| None, &mut map);
+
+                        let map = Rc::new(RefCell::new(map));
+                        process_one_event(
+                            Some(synthetic_cqe(ud, 0)),
+                            |_| None,
+                            |_, r| r,
+                            map.clone(),
+                            0,
+                        );
+                        assert!(is_open(raw));
+
+                        let taken = take.then(|| source.take_connect_fd());
+                        drop(source);
+                        assert_eq!(is_open(raw), take);
+
+                        if !take {
+                            let reuse = temp_fd("done-reuse");
+                            assert_eq!(reuse.as_raw_fd(), raw, "fd number reused");
+                            drop(map);
+                            assert!(is_open(reuse.as_raw_fd()), "fd must not be closed twice");
+                        } else {
+                            drop(map);
+                            assert!(is_open(raw), "taken fd must stay open after map drop");
+                            drop(taken);
+                            assert!(!is_open(raw), "taken fd must close on OwnedFd drop");
+                        }
+                    }
+                }
+            }
+
+            /// Calling `take_connect_fd` after a failed connect CQE
+            /// (`-ECONNREFUSED`) must panic instead of handing out a failed
+            /// socket descriptor.
+            #[test]
+            #[should_panic(
+                expected = "cannot take connect fd from an incomplete or failed connect source"
+            )]
+            fn take_connect_fd_after_failed_connect_panics() {
+                let fd = temp_fd("fail");
+                let raw = fd.as_raw_fd();
+                let source = connect_source(Some(fd), raw, None);
+                let mut map = SourceMap::default();
+                let mut queue = VecDeque::new();
+                let ud = enqueue_connect(&source, &mut map, &mut queue);
+
+                let mut now = None;
+                let ops = extract_one_chain(&mut map, &mut queue, 0..1, &mut now);
+                let _entry = fill_sqe(&ops[0], |_| None, &mut map);
+
+                let map = Rc::new(RefCell::new(map));
+                process_one_event(
+                    Some(synthetic_cqe(ud, -libc::ECONNREFUSED)),
+                    |_| None,
+                    |_, r| r,
+                    map,
+                    0,
+                );
+                let _ = source.take_connect_fd();
+            }
         }
     }
 }

@@ -209,6 +209,7 @@ fn yolo_sendmsg(fd: RawFd, buf: &[u8], addr: &impl SockaddrLike) -> Option<io::R
 #[cfg(test)]
 mod completion_read_tests;
 mod datagram;
+pub(crate) mod dns;
 #[cfg(test)]
 mod multishot_tests;
 mod stream;
@@ -216,6 +217,7 @@ mod tcp_socket;
 mod udp_socket;
 mod unix;
 pub use self::{
+    dns::{lookup_host, ToSocketAddrs},
     stream::{Buffered, NonBuffered, OwnedRxBuf, Preallocated, RxBuf},
     tcp_socket::{
         AcceptedTcpStream, TcpKeepalive, TcpListener, TcpListenerBuilder, TcpReadHalf, TcpStream,

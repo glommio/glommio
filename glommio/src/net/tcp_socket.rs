@@ -97,7 +97,7 @@ impl TcpKeepalive {
     /// (`TCP_KEEPIDLE`).
     ///
     /// Linux measures this option in whole seconds; sub-second parts are
-    /// truncated, and durations shorter than 1 second are rejected with
+    /// truncated, and values outside `1..=32767` seconds are rejected with
     /// [`io::ErrorKind::InvalidInput`].
     #[must_use]
     pub const fn with_time(mut self, time: Duration) -> Self {
@@ -109,7 +109,7 @@ impl TcpKeepalive {
     /// (`TCP_KEEPINTVL`).
     ///
     /// Linux measures this option in whole seconds; sub-second parts are
-    /// truncated, and durations shorter than 1 second are rejected with
+    /// truncated, and values outside `1..=32767` seconds are rejected with
     /// [`io::ErrorKind::InvalidInput`].
     #[must_use]
     pub const fn with_interval(mut self, interval: Duration) -> Self {
@@ -120,7 +120,8 @@ impl TcpKeepalive {
     /// Sets the number of unacknowledged keepalive probes before the
     /// connection is dropped (`TCP_KEEPCNT`).
     ///
-    /// Zero is rejected with [`io::ErrorKind::InvalidInput`].
+    /// Values outside `1..=127` are rejected with
+    /// [`io::ErrorKind::InvalidInput`].
     #[must_use]
     pub const fn with_retries(mut self, retries: u32) -> Self {
         self.retries = Some(retries);
@@ -143,9 +144,19 @@ impl TcpKeepalive {
     }
 }
 
-/// Validates every configured field of `keepalive` before touching socket
-/// state, converting durations to positive whole-second `c_int` values and
-/// retry counts to positive `c_int` values.
+/// Linux kernel upper bound for `TCP_KEEPIDLE` (`MAX_TCP_KEEPIDLE`, 32767 s).
+const MAX_TCP_KEEPIDLE_SECS: u64 = 32_767;
+
+/// Linux kernel upper bound for `TCP_KEEPINTVL` (`MAX_TCP_KEEPINTVL`, 32767 s).
+const MAX_TCP_KEEPINTVL_SECS: u64 = 32_767;
+
+/// Linux kernel upper bound for `TCP_KEEPCNT` (`MAX_TCP_KEEPCNT`, 127 probes).
+const MAX_TCP_KEEPCNT: u32 = 127;
+
+/// Validates every configured field of `keepalive` against Linux kernel bounds
+/// (`1..=32767` seconds for `TCP_KEEPIDLE`/`TCP_KEEPINTVL` and `1..=127` for
+/// `TCP_KEEPCNT`) before touching socket state, preventing partial `setsockopt`
+/// mutation on invalid parameters.
 pub(crate) fn validate_tcp_keepalive(
     keepalive: TcpKeepalive,
 ) -> io::Result<(
@@ -153,48 +164,48 @@ pub(crate) fn validate_tcp_keepalive(
     Option<libc::c_int>,
     Option<libc::c_int>,
 )> {
-    let parse_secs = |dur: Duration, label: &str| -> io::Result<libc::c_int> {
+    let parse_secs = |dur: Duration, max: u64, label: &str| -> io::Result<libc::c_int> {
         let secs = dur.as_secs();
-        if secs == 0 {
+        if secs == 0 || secs > max {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("TCP keepalive {label} must be at least 1 second"),
+                format!("TCP keepalive {label} must be between 1 and {max} seconds"),
             ));
         }
-        libc::c_int::try_from(secs).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("TCP keepalive {label} exceeds maximum supported value"),
-            )
-        })
+        Ok(secs as libc::c_int)
     };
 
-    let time = keepalive.time.map(|d| parse_secs(d, "time")).transpose()?;
+    let time = keepalive
+        .time
+        .map(|d| parse_secs(d, MAX_TCP_KEEPIDLE_SECS, "time"))
+        .transpose()?;
     let interval = keepalive
         .interval
-        .map(|d| parse_secs(d, "interval"))
+        .map(|d| parse_secs(d, MAX_TCP_KEEPINTVL_SECS, "interval"))
         .transpose()?;
     let retries = keepalive
         .retries
         .map(|r| {
-            if r == 0 {
+            if r == 0 || r > MAX_TCP_KEEPCNT {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "TCP keepalive retries must be at least 1",
+                    format!("TCP keepalive retries must be between 1 and {MAX_TCP_KEEPCNT}"),
                 ));
             }
-            libc::c_int::try_from(r).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TCP keepalive retries exceeds maximum supported value",
-                )
-            })
+            Ok(r as libc::c_int)
         })
         .transpose()?;
 
     Ok((time, interval, retries))
 }
 
+/// Calls `setsockopt(2)` with an integer `c_int` option value on `fd`.
+///
+/// # Safety
+///
+/// `fd` is borrowed as a live descriptor via [`BorrowedFd`], and `&value` is a
+/// valid aligned pointer to `size_of::<libc::c_int>()` initialized bytes for
+/// the duration of the syscall.
 fn set_sockopt_int(
     fd: BorrowedFd<'_>,
     level: libc::c_int,
@@ -217,6 +228,13 @@ fn set_sockopt_int(
     }
 }
 
+/// Calls `getsockopt(2)` for an integer `c_int` option value on `fd`.
+///
+/// # Safety
+///
+/// `fd` is borrowed as a live descriptor via [`BorrowedFd`], `&mut value` is a
+/// valid writable aligned pointer to `size_of::<libc::c_int>()` bytes, and
+/// `len` is initialized to that exact byte size.
 fn get_sockopt_int(
     fd: BorrowedFd<'_>,
     level: libc::c_int,
@@ -1185,26 +1203,30 @@ impl TcpConnector {
         match resolved.into_single_or_many() {
             SingleOrMany::Empty => Err(empty_addr_error().into()),
             SingleOrMany::One(addr) => {
+                let remaining = match deadline {
+                    Some(dl) => {
+                        let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                            return Err(timed_out_error().into());
+                        };
+                        if rem.is_zero() {
+                            return Err(timed_out_error().into());
+                        }
+                        Some(rem)
+                    }
+                    None => None,
+                };
                 let socket = match self.make_configured_socket(&addr) {
                     Ok(socket) => socket,
                     Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
                         return Err(err.into());
                     }
                 };
-                let source = match deadline {
-                    Some(dl) => {
-                        let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
-                            return Err(timed_out_error().into());
-                        };
-                        if remaining.is_zero() {
-                            return Err(timed_out_error().into());
-                        }
-                        reactor.connect_owned_timeout(
-                            OwnedFd::from(socket),
-                            SockaddrStorage::from(addr),
-                            remaining,
-                        )
-                    }
+                let source = match remaining {
+                    Some(rem) => reactor.connect_owned_timeout(
+                        OwnedFd::from(socket),
+                        SockaddrStorage::from(addr),
+                        rem,
+                    ),
                     None => {
                         reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr))
                     }
@@ -5438,6 +5460,9 @@ mod tests {
                 TcpKeepalive::new().with_interval(Duration::MAX),
                 TcpKeepalive::new().with_retries(0),
                 TcpKeepalive::new().with_retries(u32::MAX),
+                TcpKeepalive::new().with_time(Duration::from_secs(32_768)),
+                TcpKeepalive::new().with_interval(Duration::from_secs(32_768)),
+                TcpKeepalive::new().with_retries(128),
                 TcpKeepalive::new()
                     .with_time(Duration::from_secs(30))
                     .with_retries(1000),
@@ -5457,6 +5482,28 @@ mod tests {
                     "failed set_keepalive({case:?}) left SO_KEEPALIVE enabled"
                 );
             }
+
+            let max_valid = TcpKeepalive::new()
+                .with_time(Duration::from_secs(32_767))
+                .with_interval(Duration::from_secs(32_767))
+                .with_retries(127);
+            stream.set_keepalive(Some(max_valid)).unwrap();
+            assert_eq!(stream.keepalive().unwrap(), Some(max_valid));
+
+            let partial_err = stream
+                .set_keepalive(Some(
+                    TcpKeepalive::new()
+                        .with_time(Duration::from_secs(30))
+                        .with_retries(128),
+                ))
+                .unwrap_err();
+            let partial_io: io::Error = partial_err.into();
+            assert_eq!(partial_io.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                stream.keepalive().unwrap(),
+                Some(max_valid),
+                "rejected keepalive update must not partially mutate existing TCP_KEEPIDLE"
+            );
         });
     }
 

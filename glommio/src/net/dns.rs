@@ -121,31 +121,65 @@ impl DnsSlot {
     }
 }
 
+/// RAII guard tracking an unresolved [`DnsJob`] in [`PoolCounts::in_flight`].
+///
+/// Decrements `in_flight` on every exit path: normal completion, cancellation
+/// before execution, drop while waiting in [`ResolveState::Enqueue`], or
+/// worker spawn failure before enqueuing.
+struct InFlightGuard {
+    pool: Arc<DnsPoolInner>,
+}
+
+impl InFlightGuard {
+    fn acquire(pool: &Arc<DnsPoolInner>) -> Self {
+        let mut counts = pool.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts.in_flight += 1;
+        drop(counts);
+        Self {
+            pool: Arc::clone(pool),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut counts = self.pool.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts.in_flight -= 1;
+    }
+}
+
 struct DnsJob {
     host: String,
     port: u16,
     slot: Arc<DnsSlot>,
+    in_flight: InFlightGuard,
     #[cfg(test)]
     resolver: Option<TestResolver>,
 }
 
 impl DnsJob {
     fn execute(self) {
+        let DnsJob {
+            host,
+            port,
+            slot,
+            in_flight,
+            #[cfg(test)]
+            resolver,
+        } = self;
+
         {
-            let state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.cancelled {
+                drop(state);
+                drop(in_flight);
                 return;
             }
         }
 
-        let host = self.host;
-        let port = self.port;
-        #[cfg(test)]
-        let test_resolver = self.resolver;
-
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             #[cfg(test)]
-            if let Some(resolver) = test_resolver {
+            if let Some(resolver) = resolver {
                 return resolver(&host, port);
             }
             std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
@@ -154,7 +188,7 @@ impl DnsJob {
         .unwrap_or_else(|_| Err(io::Error::other("DNS resolver panicked")));
 
         let (waker, dropped_outcome) = {
-            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.cancelled {
                 (None, Some(outcome))
             } else {
@@ -163,6 +197,7 @@ impl DnsJob {
             }
         };
         drop(dropped_outcome);
+        drop(in_flight);
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -171,7 +206,13 @@ impl DnsJob {
 
 struct PoolCounts {
     total_threads: usize,
-    idle_threads: usize,
+    in_flight: usize,
+}
+
+enum WorkerNext {
+    Job(DnsJob),
+    Continue,
+    Exit,
 }
 
 struct DnsPoolInner {
@@ -207,7 +248,7 @@ impl DnsPool {
                 rx,
                 counts: Mutex::new(PoolCounts {
                     total_threads: 0,
-                    idle_threads: 0,
+                    in_flight: 0,
                 }),
                 max_threads: max_threads.max(1),
                 idle_timeout,
@@ -215,16 +256,20 @@ impl DnsPool {
         }
     }
 
-    /// Spawns a detached DNS worker when no worker is idle and the pool is
-    /// below `max_threads`.
+    /// Spawns a detached DNS worker whenever `in_flight` exceeds the current
+    /// worker count and the pool is below `max_threads`.
     ///
-    /// Called *after* sending into the channel so a worker timing out under
-    /// `counts` either observes the job via `rx.try_recv()` or exits before we
-    /// inspect `idle_threads`, eliminating lost-job races.
+    /// Because callers acquire [`InFlightGuard`] (incrementing `in_flight`)
+    /// *before* calling `ensure_worker()`, back-to-back concurrent submissions
+    /// on a warm pool immediately scale up without waiting for parked workers
+    /// to wake, and an exiting worker seeing `total_threads <= in_flight`
+    /// stays alive instead of stranding a job.
     fn ensure_worker(&self) -> io::Result<()> {
         let should_spawn = {
             let mut counts = self.inner.counts.lock().unwrap_or_else(|e| e.into_inner());
-            if counts.idle_threads == 0 && counts.total_threads < self.inner.max_threads {
+            if counts.in_flight > counts.total_threads
+                && counts.total_threads < self.inner.max_threads
+            {
                 counts.total_threads += 1;
                 true
             } else {
@@ -266,35 +311,34 @@ impl DnsPool {
         });
 
         loop {
-            {
-                let mut counts = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
-                counts.idle_threads += 1;
-            }
-
             let received = inner.rx.recv_timeout(inner.idle_timeout);
 
-            let next_job = {
-                let mut counts = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
-                counts.idle_threads -= 1;
-                match received {
-                    Ok(job) => Some(job),
-                    Err(RecvTimeoutError::Timeout) => match inner.rx.try_recv() {
-                        Ok(job) => Some(job),
+            let next = match received {
+                Ok(job) => WorkerNext::Job(job),
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut counts = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+                    match inner.rx.try_recv() {
+                        Ok(job) => WorkerNext::Job(job),
+                        Err(TryRecvError::Empty) if counts.total_threads <= counts.in_flight => {
+                            WorkerNext::Continue
+                        }
                         Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
                             counts.total_threads -= 1;
-                            None
+                            WorkerNext::Exit
                         }
-                    },
-                    Err(RecvTimeoutError::Disconnected) => {
-                        counts.total_threads -= 1;
-                        None
                     }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let mut counts = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+                    counts.total_threads -= 1;
+                    WorkerNext::Exit
                 }
             };
 
-            match next_job {
-                Some(job) => job.execute(),
-                None => {
+            match next {
+                WorkerNext::Job(job) => job.execute(),
+                WorkerNext::Continue => {}
+                WorkerNext::Exit => {
                     let _ = scopeguard::ScopeGuard::into_inner(exit_guard);
                     return;
                 }
@@ -304,29 +348,27 @@ impl DnsPool {
 
     fn resolve(&self, host: String, port: u16) -> ResolveFuture {
         let slot = DnsSlot::new();
+        let in_flight = InFlightGuard::acquire(&self.inner);
         let job = DnsJob {
             host,
             port,
             slot: Arc::clone(&slot),
+            in_flight,
             #[cfg(test)]
             resolver: TEST_RESOLVER.with(|cell| cell.borrow().clone()),
         };
 
+        if let Err(err) = self.ensure_worker() {
+            slot.cancel();
+            drop(job);
+            return ResolveFuture::ready_err(err);
+        }
+
         match self.inner.tx.try_send(job) {
-            Ok(()) => {
-                if let Err(err) = self.ensure_worker() {
-                    slot.cancel();
-                    return ResolveFuture::ready_err(err);
-                }
-                ResolveFuture {
-                    state: ResolveState::Wait { slot },
-                }
-            }
+            Ok(()) => ResolveFuture {
+                state: ResolveState::Wait { slot },
+            },
             Err(TrySendError::Full(job)) => {
-                if let Err(err) = self.ensure_worker() {
-                    slot.cancel();
-                    return ResolveFuture::ready_err(err);
-                }
                 let pool = DnsPool {
                     inner: Arc::clone(&self.inner),
                 };
@@ -335,7 +377,9 @@ impl DnsPool {
                     state: ResolveState::Enqueue { pool, send, slot },
                 }
             }
-            Err(TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Disconnected(job)) => {
+                slot.cancel();
+                drop(job);
                 ResolveFuture::ready_err(io::Error::other("DNS resolver pool disconnected"))
             }
         }
@@ -348,6 +392,15 @@ impl DnsPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .total_threads
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.inner
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
     }
 }
 
@@ -493,9 +546,20 @@ impl ResolveFuture {
     }
 
     /// Synchronously resolves `"host:port"` when it is an IPv4/IPv6 literal,
-    /// rejects malformed syntax or interior NUL bytes immediately, and
-    /// otherwise offloads hostname lookup to the DNS worker pool.
+    /// rejects malformed syntax, portless IPv6 strings, or interior NUL bytes
+    /// immediately, unbrackets scoped IPv6 literals (such as
+    /// `"[fe80::1%lo]:8080"`), and otherwise offloads hostname lookup to the
+    /// DNS worker pool.
     fn resolve_str(s: &str) -> Self {
+        Self::resolve_str_with(s, DnsPool::global)
+    }
+
+    #[cfg(test)]
+    fn resolve_str_on(pool: &DnsPool, s: &str) -> Self {
+        Self::resolve_str_with(s, || pool)
+    }
+
+    fn resolve_str_with<'a>(s: &str, pool: impl FnOnce() -> &'a DnsPool) -> Self {
         if let Ok(addr) = s.parse::<SocketAddr>() {
             return Self::ready_one(addr);
         }
@@ -511,13 +575,60 @@ impl ResolveFuture {
                 "invalid port value",
             ));
         };
-        Self::resolve_host_port(host, port)
+        if host.starts_with('[') || host.ends_with(']') {
+            let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) else {
+                return Self::ready_err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket address",
+                ));
+            };
+            if inner.contains('[') || inner.contains(']') {
+                return Self::ready_err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket address",
+                ));
+            }
+            let addr_part = match inner.split_once('%') {
+                Some((addr, zone)) => {
+                    if zone.is_empty() || zone.contains('%') {
+                        return Self::ready_err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid socket address",
+                        ));
+                    }
+                    addr
+                }
+                None => inner,
+            };
+            if addr_part.parse::<Ipv6Addr>().is_err() {
+                return Self::ready_err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket address",
+                ));
+            }
+            return Self::resolve_host_port_with(inner, port, pool);
+        }
+        if host.is_empty() || host.contains(':') {
+            return Self::ready_err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid socket address",
+            ));
+        }
+        Self::resolve_host_port_with(host, port, pool)
     }
 
     /// Synchronously resolves `(host, port)` when `host` is an IPv4/IPv6
     /// literal, rejects interior NUL bytes immediately, and otherwise
     /// offloads hostname lookup to the DNS worker pool.
     fn resolve_host_port(host: &str, port: u16) -> Self {
+        Self::resolve_host_port_with(host, port, DnsPool::global)
+    }
+
+    fn resolve_host_port_with<'a>(
+        host: &str,
+        port: u16,
+        pool: impl FnOnce() -> &'a DnsPool,
+    ) -> Self {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Self::ready_one(SocketAddr::new(ip, port));
         }
@@ -527,7 +638,7 @@ impl ResolveFuture {
                 "hostname contains interior NUL byte",
             ));
         }
-        DnsPool::global().resolve(host.to_owned(), port)
+        pool().resolve(host.to_owned(), port)
     }
 }
 
@@ -823,7 +934,112 @@ mod tests {
         let bad_nul = futures_lite::future::block_on(("bad\0host", 80).resolve()).unwrap_err();
         assert_eq!(bad_nul.kind(), io::ErrorKind::InvalidInput);
 
+        for invalid in [
+            "2001:db8::1:80",
+            "::1",
+            "fe80::1",
+            ":80",
+            "[localhost]:80",
+            "[127.0.0.1]:80",
+            "[fe80::1%]:8080",
+            "[fe80::1%lo%extra]:8080",
+            "[[::1]]:8080",
+            "[::1:8080",
+            "::1]:8080",
+        ] {
+            let err = futures_lite::future::block_on(invalid.resolve()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {invalid:?}, got {err:?}"
+            );
+        }
+
         assert_eq!(called.load(Ordering::SeqCst), 0);
+    }
+
+    /// Bracketed scoped IPv6 strings (such as `"[fe80::1%lo]:8080"`) are
+    /// validated and forwarded unbracketed (`"fe80::1%lo"`, `8080`) to the
+    /// off-core resolver.
+    #[test]
+    fn bracketed_scoped_ipv6_unbrackets_before_lookup() {
+        let pool = DnsPool::with_config(2, 4, Duration::from_millis(30));
+        let seen = Arc::new(Mutex::new(None::<(String, u16)>));
+        let expected = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 8080, 0, 1));
+        let fut = {
+            let _guard = set_test_resolver({
+                let seen = Arc::clone(&seen);
+                move |host, port| {
+                    *seen.lock().unwrap() = Some((host.to_owned(), port));
+                    Ok(vec![expected])
+                }
+            });
+            ResolveFuture::resolve_str_on(&pool, "[fe80::1%lo]:8080")
+        };
+
+        let got: Vec<_> = futures_lite::future::block_on(fut).unwrap().collect();
+        assert_eq!(got, vec![expected]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((String::from("fe80::1%lo"), 8080))
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool.total_threads() > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Back-to-back concurrent submissions on an already-warm 1-thread pool
+    /// immediately spawn a second worker via `in_flight` accounting, so a fast
+    /// lookup is never head-of-line blocked behind a slow lookup.
+    #[test]
+    fn warm_pool_spawns_extra_worker_on_concurrent_burst() {
+        let pool = DnsPool::with_config(4, 16, Duration::from_millis(200));
+
+        let warm_fut = {
+            let _guard =
+                set_test_resolver(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+            pool.resolve("warm.test".into(), 8000)
+        };
+        let _ = futures_lite::future::block_on(warm_fut).unwrap();
+        assert_eq!(pool.total_threads(), 1);
+        assert_eq!(pool.in_flight(), 0);
+
+        let release_slow = Arc::new(AtomicBool::new(false));
+        let slow_fut = {
+            let _guard = set_test_resolver({
+                let release_slow = Arc::clone(&release_slow);
+                move |_, port| {
+                    while !release_slow.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+                }
+            });
+            pool.resolve("slow-burst.test".into(), 8001)
+        };
+        let fast_fut = {
+            let _guard =
+                set_test_resolver(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+            pool.resolve("fast-burst.test".into(), 8002)
+        };
+
+        assert_eq!(pool.total_threads(), 2);
+
+        let got_fast: Vec<_> = futures_lite::future::block_on(fast_fut).unwrap().collect();
+        assert_eq!(got_fast, vec![SocketAddr::from(([127, 0, 0, 1], 8002))]);
+
+        release_slow.store(true, Ordering::SeqCst);
+        let got_slow: Vec<_> = futures_lite::future::block_on(slow_fut).unwrap().collect();
+        assert_eq!(got_slow, vec![SocketAddr::from(([127, 0, 0, 1], 8001))]);
+        assert_eq!(pool.in_flight(), 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool.total_threads() > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// A cancelled queued DNS lookup skips calling the resolver, and a

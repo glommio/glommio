@@ -69,24 +69,38 @@ impl TryFrom<&Path> for NativePath {
     }
 }
 
-/// A heap-allocated socket address whose raw pointer remains valid across
-/// `RefCell<InnerSource>` borrows for the entire lifetime of an in-flight
-/// `IORING_OP_CONNECT` submission.
+/// A heap-allocated C-ABI `sockaddr_storage` whose raw pointer remains valid
+/// across `RefCell<InnerSource>` borrows for the entire lifetime of an
+/// in-flight `IORING_OP_CONNECT` submission.
 ///
-/// Storing the allocation behind [`NonNull`] instead of [`Box`] prevents
-/// Stacked Borrows retagging when `InnerSource` is borrowed mutably during
-/// cancellation or completion while the kernel still holds the address
-/// pointer.
+/// Storing the allocation as `NonNull<libc::sockaddr_storage>` guarantees
+/// C-ABI `#[repr(C)]` layout at offset 0 (avoiding assumptions about external
+/// wrapper layouts) and prevents Stacked Borrows / Tree Borrows retagging when
+/// `InnerSource` is borrowed mutably during cancellation or completion while
+/// the kernel still holds the address pointer.
 pub(crate) struct ConnectAddr {
-    ptr: NonNull<nix::sys::socket::SockaddrStorage>,
+    ptr: NonNull<libc::sockaddr_storage>,
     len: libc::socklen_t,
 }
 
 impl ConnectAddr {
-    pub(crate) fn new(addr: nix::sys::socket::SockaddrStorage) -> Self {
-        use nix::sys::socket::SockaddrLike;
+    /// Allocates a heap-pinned `libc::sockaddr_storage` copying `addr.len()`
+    /// bytes from `addr.as_ptr()`.
+    pub(crate) fn new(addr: impl nix::sys::socket::SockaddrLike) -> Self {
         let len = addr.len();
-        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(addr))) };
+        assert!(
+            len as usize <= std::mem::size_of::<libc::sockaddr_storage>(),
+            "socket address length {len} exceeds sockaddr_storage"
+        );
+        let mut storage = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                addr.as_ptr().cast::<MaybeUninit<u8>>(),
+                (&mut *storage as *mut libc::sockaddr_storage).cast::<MaybeUninit<u8>>(),
+                len as usize,
+            );
+        }
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(storage)) };
         Self { ptr, len }
     }
 
@@ -979,5 +993,11 @@ mod tests {
 
         let family = unsafe { (*ptr).sa_family };
         assert_eq!(i32::from(family), libc::AF_INET);
+        let sin = unsafe { &*ptr.cast::<libc::sockaddr_in>() };
+        assert_eq!(u16::from_be(sin.sin_port), 8080);
+        assert_eq!(
+            u32::from_be(sin.sin_addr.s_addr),
+            u32::from(Ipv4Addr::LOCALHOST)
+        );
     }
 }

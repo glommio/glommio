@@ -2427,6 +2427,67 @@ pub unsafe fn glommio::net::AcceptedUnixStream::init(init: <T as crossbeam_epoch
 impl<T> tracing::instrument::Instrument for glommio::net::AcceptedUnixStream
 impl<T> tracing::instrument::WithSubscriber for glommio::net::AcceptedUnixStream
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::AcceptedUnixStream where T: ?core::marker::Sized
+pub struct glommio::net::DnsConfig
+impl glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::custom<I>(nameservers: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = core::net::socket_addr::SocketAddr>
+pub fn glommio::net::DnsConfig::system() -> Self
+pub fn glommio::net::DnsConfig::with_attempts(self, attempts: usize) -> Self
+pub fn glommio::net::DnsConfig::with_cache_capacity(self, capacity: usize) -> Self
+pub fn glommio::net::DnsConfig::with_ndots(self, ndots: u8) -> Self
+pub fn glommio::net::DnsConfig::with_search_domains<I, S>(self, domains: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::Into<alloc::string::String>
+pub fn glommio::net::DnsConfig::with_timeout(self, timeout: core::time::Duration) -> Self
+pub fn glommio::net::DnsConfig::with_use_hosts_file(self, enabled: bool) -> Self
+impl core::clone::Clone for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::clone(&self) -> glommio::net::DnsConfig
+impl core::cmp::Eq for glommio::net::DnsConfig
+impl core::cmp::PartialEq for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::eq(&self, other: &glommio::net::DnsConfig) -> bool
+impl core::default::Default for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::default() -> Self
+impl core::fmt::Debug for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for glommio::net::DnsConfig
+impl core::marker::Freeze for glommio::net::DnsConfig
+impl core::marker::Send for glommio::net::DnsConfig
+impl core::marker::Sync for glommio::net::DnsConfig
+impl core::marker::Unpin for glommio::net::DnsConfig
+impl core::marker::UnsafeUnpin for glommio::net::DnsConfig
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::net::DnsConfig
+impl core::panic::unwind_safe::UnwindSafe for glommio::net::DnsConfig
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::net::DnsConfig where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::net::DnsConfig where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::net::DnsConfig where U: core::convert::From<T>
+pub fn glommio::net::DnsConfig::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::net::DnsConfig where U: core::convert::Into<T>
+pub type glommio::net::DnsConfig::Error = core::convert::Infallible
+pub fn glommio::net::DnsConfig::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::net::DnsConfig where U: core::convert::TryFrom<T>
+pub type glommio::net::DnsConfig::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::net::DnsConfig::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for glommio::net::DnsConfig where T: core::clone::Clone
+pub type glommio::net::DnsConfig::Owned = T
+pub fn glommio::net::DnsConfig::clone_into(&self, target: &mut T)
+pub fn glommio::net::DnsConfig::to_owned(&self) -> T
+impl<T> core::any::Any for glommio::net::DnsConfig where T: 'static + ?core::marker::Sized
+pub fn glommio::net::DnsConfig::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::net::DnsConfig where T: ?core::marker::Sized
+pub fn glommio::net::DnsConfig::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::net::DnsConfig where T: ?core::marker::Sized
+pub fn glommio::net::DnsConfig::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for glommio::net::DnsConfig where T: core::clone::Clone
+pub unsafe fn glommio::net::DnsConfig::clone_to_uninit(&self, dest: *mut u8)
+impl<T> core::convert::From<T> for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::net::DnsConfig
+pub type glommio::net::DnsConfig::Init = T
+pub const glommio::net::DnsConfig::ALIGN: usize
+pub unsafe fn glommio::net::DnsConfig::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::net::DnsConfig::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::net::DnsConfig::drop(ptr: usize)
+pub unsafe fn glommio::net::DnsConfig::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::net::DnsConfig
+impl<T> tracing::instrument::WithSubscriber for glommio::net::DnsConfig
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::DnsConfig where T: ?core::marker::Sized
 pub struct glommio::net::NonBuffered
 impl core::default::Default for glommio::net::NonBuffered
 pub fn glommio::net::NonBuffered::default() -> glommio::net::NonBuffered
@@ -3910,6 +3971,7 @@ pub struct glommio::prelude::executor::LocalExecutorBuilder
 impl glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::detect_stalls(self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> Self
+pub fn glommio::LocalExecutorBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorBuilder::io_memory(self, io_memory: usize) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::make(self) -> glommio::Result<glommio::LocalExecutor>
 pub fn glommio::LocalExecutorBuilder::name(self, name: &str) -> glommio::LocalExecutorBuilder
@@ -3964,6 +4026,7 @@ pub struct glommio::prelude::executor::LocalExecutorPoolBuilder
 impl glommio::LocalExecutorPoolBuilder
 pub fn glommio::LocalExecutorPoolBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::detect_stalls(self, handler_gen: core::option::Option<alloc::boxed::Box<dyn core::ops::function::Fn() -> alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>>) -> Self
+pub fn glommio::LocalExecutorPoolBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::io_memory(self, io_memory: usize) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::name(self, name: &str) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::new(placement: glommio::PoolPlacement) -> Self
@@ -4852,6 +4915,7 @@ pub struct glommio::prelude::LocalExecutorBuilder
 impl glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::detect_stalls(self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> Self
+pub fn glommio::LocalExecutorBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorBuilder::io_memory(self, io_memory: usize) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::make(self) -> glommio::Result<glommio::LocalExecutor>
 pub fn glommio::LocalExecutorBuilder::name(self, name: &str) -> glommio::LocalExecutorBuilder
@@ -4906,6 +4970,7 @@ pub struct glommio::prelude::LocalExecutorPoolBuilder
 impl glommio::LocalExecutorPoolBuilder
 pub fn glommio::LocalExecutorPoolBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::detect_stalls(self, handler_gen: core::option::Option<alloc::boxed::Box<dyn core::ops::function::Fn() -> alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>>) -> Self
+pub fn glommio::LocalExecutorPoolBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::io_memory(self, io_memory: usize) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::name(self, name: &str) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::new(placement: glommio::PoolPlacement) -> Self
@@ -5448,6 +5513,21 @@ impl<'a, T> !core::panic::unwind_safe::RefUnwindSafe for glommio::sync::RwLockWr
 impl<'a, T> !core::panic::unwind_safe::UnwindSafe for glommio::sync::RwLockWriteGuard<'a, T>
 impl<P, T> core::ops::deref::Receiver for glommio::sync::RwLockWriteGuard<'a, T> where P: core::ops::deref::Deref<Target = T> + ?core::marker::Sized, T: ?core::marker::Sized
 pub type glommio::sync::RwLockWriteGuard<'a, T>::Target = T
+impl<R> rand::rng::RngExt for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::Rng + ?core::marker::Sized
+impl<R> rand_core::CryptoRng for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::TryCryptoRng<Error = core::convert::Infallible> + ?core::marker::Sized
+impl<R> rand_core::Rng for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::TryRng<Error = core::convert::Infallible> + ?core::marker::Sized
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::fill_bytes(&mut self, dst: &mut [u8])
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::next_u32(&mut self) -> u32
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::next_u64(&mut self) -> u64
+impl<R> rand_core::RngCore for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::Rng
+impl<R> rand_core::TryCryptoRng for glommio::sync::RwLockWriteGuard<'a, T> where R: core::ops::deref::DerefMut, <R as core::ops::deref::Deref>::Target: rand_core::TryCryptoRng
+impl<R> rand_core::TryRng for glommio::sync::RwLockWriteGuard<'a, T> where R: core::ops::deref::DerefMut, <R as core::ops::deref::Deref>::Target: rand_core::TryRng
+pub type glommio::sync::RwLockWriteGuard<'a, T>::Error = <<R as core::ops::deref::Deref>::Target as rand_core::TryRng>::Error
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), <R as rand_core::TryRng>::Error>
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::try_next_u32(&mut self) -> core::result::Result<u32, <R as rand_core::TryRng>::Error>
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::try_next_u64(&mut self) -> core::result::Result<u64, <R as rand_core::TryRng>::Error>
+impl<R> rand_core::TryRngCore for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::TryRng
+pub type glommio::sync::RwLockWriteGuard<'a, T>::Error = <R as rand_core::TryRng>::Error
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::sync::RwLockWriteGuard<'a, T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::sync::RwLockWriteGuard<'a, T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
 impl<T, U> core::convert::Into<U> for glommio::sync::RwLockWriteGuard<'a, T> where U: core::convert::From<T>
@@ -6859,6 +6939,7 @@ pub struct glommio::LocalExecutorBuilder
 impl glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::detect_stalls(self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> Self
+pub fn glommio::LocalExecutorBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorBuilder::io_memory(self, io_memory: usize) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::make(self) -> glommio::Result<glommio::LocalExecutor>
 pub fn glommio::LocalExecutorBuilder::name(self, name: &str) -> glommio::LocalExecutorBuilder
@@ -6913,6 +6994,7 @@ pub struct glommio::LocalExecutorPoolBuilder
 impl glommio::LocalExecutorPoolBuilder
 pub fn glommio::LocalExecutorPoolBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::detect_stalls(self, handler_gen: core::option::Option<alloc::boxed::Box<dyn core::ops::function::Fn() -> alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>>) -> Self
+pub fn glommio::LocalExecutorPoolBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::io_memory(self, io_memory: usize) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::name(self, name: &str) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::new(placement: glommio::PoolPlacement) -> Self

@@ -4,7 +4,7 @@
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
 use super::{
-    dns::{self, SingleOrMany},
+    dns::{self, ConnectTarget, HostnameConnectPlan, SingleOrMany},
     stream::GlommioStream,
     ToSocketAddrs as AsyncToSocketAddrs,
 };
@@ -30,6 +30,7 @@ use smallvec::SmallVec;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     future::Future,
     io::{self, IoSlice},
     mem::MaybeUninit,
@@ -937,6 +938,10 @@ impl TcpStream<NonBuffered> {
     }
 }
 
+/// RFC 8305 §3 Resolution Delay: maximum time to wait for a pending `AAAA`
+/// reply after `A` records arrive before starting IPv4 connection attempts.
+const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+
 /// RFC 8305 §5 default connection attempt delay between staggered Happy
 /// Eyeballs attempts.
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
@@ -1009,6 +1014,84 @@ fn interleave_addresses(addrs: SmallVec<[SocketAddr; 4]>) -> SmallVec<[SocketAdd
     out
 }
 
+/// Incremental RFC 8305 §4 address-family interleaving queue for hostnames
+/// whose `AAAA` and `A` responses arrive asynchronously.
+///
+/// Deduplicates addresses across arrivals, preserves relative order within each
+/// address family, prefers IPv6 when both families are available, and
+/// alternates address families after each launched connection attempt.
+#[derive(Debug, Default)]
+struct HappyEyeballsQueue {
+    v6: VecDeque<SocketAddr>,
+    v4: VecDeque<SocketAddr>,
+    seen: SmallVec<[SocketAddr; 8]>,
+    prefer_v6_next: bool,
+    started: bool,
+}
+
+impl HappyEyeballsQueue {
+    fn push(&mut self, addr: SocketAddr) {
+        if self.seen.contains(&addr) {
+            return;
+        }
+        self.seen.push(addr);
+        if addr.is_ipv6() {
+            self.v6.push_back(addr);
+        } else {
+            self.v4.push_back(addr);
+        }
+    }
+
+    fn has_v6(&self) -> bool {
+        !self.v6.is_empty()
+    }
+
+    fn has_v4(&self) -> bool {
+        !self.v4.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.v6.is_empty() && self.v4.is_empty()
+    }
+
+    fn pop_next(&mut self) -> Option<SocketAddr> {
+        if !self.started {
+            if let Some(addr) = self.v6.pop_front() {
+                self.started = true;
+                self.prefer_v6_next = false;
+                return Some(addr);
+            }
+            if let Some(addr) = self.v4.pop_front() {
+                self.started = true;
+                self.prefer_v6_next = true;
+                return Some(addr);
+            }
+            return None;
+        }
+
+        if self.prefer_v6_next {
+            if let Some(addr) = self.v6.pop_front() {
+                self.prefer_v6_next = false;
+                return Some(addr);
+            }
+            if let Some(addr) = self.v4.pop_front() {
+                self.prefer_v6_next = true;
+                return Some(addr);
+            }
+        } else {
+            if let Some(addr) = self.v4.pop_front() {
+                self.prefer_v6_next = true;
+                return Some(addr);
+            }
+            if let Some(addr) = self.v6.pop_front() {
+                self.prefer_v6_next = false;
+                return Some(addr);
+            }
+        }
+        None
+    }
+}
+
 /// Computes the Happy Eyeballs stagger delay for a multi-address connect:
 /// 250ms by default per RFC 8305, scaled down to `min(250ms, rem / 2)`
 /// (clamped at 10ms) for short total deadlines so fallback addresses still get
@@ -1022,18 +1105,31 @@ fn happy_eyeballs_stagger(remaining_budget: Option<Duration>) -> Duration {
     }
 }
 
-async fn resolve_with_deadline<A: AsyncToSocketAddrs>(
-    addr: A,
-    deadline: Option<Instant>,
-) -> Result<dns::ResolvedAddrs> {
-    let mut resolve_fut = dns::resolve_addrs(&addr);
+/// Computes the RFC 8305 §3 Resolution Delay (50 ms by default), clamped to
+/// half of any remaining connect budget so short timeouts still leave time for
+/// the IPv4 connection attempt.
+fn happy_eyeballs_resolution_delay(remaining_budget: Option<Duration>) -> Duration {
+    match remaining_budget {
+        Some(rem) => (rem / 2).min(RESOLUTION_DELAY),
+        None => RESOLUTION_DELAY,
+    }
+}
+
+async fn run_with_deadline<F, T>(deadline: Option<Instant>, fut: F) -> Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut fut = std::pin::pin!(fut);
     let Some(dl) = deadline else {
-        return Ok(resolve_fut.await?);
+        return Ok(fut.await?);
     };
 
     let mut timer: Option<Timer> = None;
     poll_fn(|cx| {
-        if let Poll::Ready(res) = Pin::new(&mut resolve_fut).poll(cx) {
+        if Instant::now() >= dl {
+            return Poll::Ready(Err(timed_out_error().into()));
+        }
+        if let Poll::Ready(res) = fut.as_mut().poll(cx) {
             return Poll::Ready(res.map_err(GlommioError::from));
         }
         let timer = match timer.as_mut() {
@@ -1054,6 +1150,14 @@ async fn resolve_with_deadline<A: AsyncToSocketAddrs>(
         Poll::Pending
     })
     .await
+}
+
+type FamilyResolveFuture = Pin<Box<dyn Future<Output = io::Result<Vec<std::net::IpAddr>>>>>;
+
+enum CandidateConnectOutcome {
+    Connected(TcpStream),
+    NotFound,
+    Error(GlommioError<()>),
 }
 
 /// Validates that a pre-connect TTL / IPv6 hop-limit value lies in `1..=255`.
@@ -1202,11 +1306,13 @@ impl TcpConnector {
     /// Opens a TCP connection to `addr` with these options.
     ///
     /// Hostnames are resolved natively on the executor's `io_uring` reactor
-    /// with zero background OS threads. When `addr` resolves to multiple
-    /// addresses, they are interleaved by address family and tried using
-    /// RFC 8305 Happy Eyeballs; the first connection to complete wins and all
-    /// losing attempts are cancelled cleanly without closing any FD while its
-    /// `IORING_OP_CONNECT` is in flight.
+    /// with zero background OS threads, driving concurrent `AAAA` and `A`
+    /// queries with RFC 8305 §3 Resolution Delay (50 ms) and RFC 8305 §4–§5
+    /// Happy Eyeballs racing so a slow or blackholed address family cannot
+    /// block connecting to an already-resolved family. The first connection to
+    /// complete wins and all losing attempts and pending queries are cancelled
+    /// cleanly without closing any FD while its `IORING_OP_CONNECT` is in
+    /// flight.
     pub async fn connect<A: AsyncToSocketAddrs>(&self, addr: A) -> Result<TcpStream> {
         if let Some(dur) = self.timeout {
             if dur.is_zero() {
@@ -1225,13 +1331,90 @@ impl TcpConnector {
         }
 
         let deadline = self.timeout.and_then(|dur| Instant::now().checked_add(dur));
-        let resolved = resolve_with_deadline(addr, deadline).await?;
         let reactor = crate::executor().reactor();
 
+        match dns::resolve_addrs(&addr).into_connect_target() {
+            ConnectTarget::Ready(res) => {
+                let resolved = res?;
+                self.connect_resolved(&reactor, resolved, deadline).await
+            }
+            ConnectTarget::Hostname { host, port } => {
+                let plan =
+                    run_with_deadline(deadline, dns::prepare_hostname_connect(host, port)).await?;
+                match plan {
+                    HostnameConnectPlan::Immediate(resolved) => {
+                        self.connect_resolved(&reactor, resolved, deadline).await
+                    }
+                    HostnameConnectPlan::Network {
+                        resolver,
+                        cfg,
+                        root_name,
+                        candidates,
+                        host,
+                        port,
+                    } => {
+                        for candidate in candidates {
+                            if candidate != root_name {
+                                if let Some(resolved) = cfg.lookup_hosts(&candidate, port) {
+                                    return self
+                                        .connect_resolved(&reactor, resolved, deadline)
+                                        .await;
+                                }
+                            }
+                            match self
+                                .connect_candidate_incremental(
+                                    &reactor, &resolver, &cfg, &candidate, port, deadline,
+                                )
+                                .await
+                            {
+                                CandidateConnectOutcome::Connected(stream) => return Ok(stream),
+                                CandidateConnectOutcome::NotFound => continue,
+                                CandidateConnectOutcome::Error(err) => return Err(err),
+                            }
+                        }
+                        Err(io::Error::other(format!(
+                            "failed to lookup address information for {host}"
+                        ))
+                        .into())
+                    }
+                }
+            }
+        }
+    }
+
+    async fn connect_resolved(
+        &self,
+        reactor: &Reactor,
+        resolved: dns::ResolvedAddrs,
+        deadline: Option<Instant>,
+    ) -> Result<TcpStream> {
         match resolved.into_single_or_many() {
             SingleOrMany::Empty => Err(empty_addr_error().into()),
             SingleOrMany::One(addr) => {
-                let remaining = match deadline {
+                if let Some(dl) = deadline {
+                    if dl
+                        .checked_duration_since(Instant::now())
+                        .is_none_or(|rem| rem.is_zero())
+                    {
+                        return Err(timed_out_error().into());
+                    }
+                }
+                let socket = match self.make_configured_socket(&addr) {
+                    Ok(socket) => socket,
+                    Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
+                        return Err(err.into());
+                    }
+                };
+                match deadline {
+                    None => {
+                        let source = reactor
+                            .connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr));
+                        source.collect_rw().await?;
+                        let socket = Socket::from(source.take_connect_fd());
+                        Ok(TcpStream {
+                            stream: GlommioStream::from(socket),
+                        })
+                    }
                     Some(dl) => {
                         let Some(rem) = dl.checked_duration_since(Instant::now()) else {
                             return Err(timed_out_error().into());
@@ -1239,36 +1422,277 @@ impl TcpConnector {
                         if rem.is_zero() {
                             return Err(timed_out_error().into());
                         }
-                        Some(rem)
+                        let source = reactor.connect_owned_timeout(
+                            OwnedFd::from(socket),
+                            SockaddrStorage::from(addr),
+                            rem,
+                        );
+                        let mut deadline_timer: Option<Timer> = None;
+                        poll_fn(|cx| {
+                            if Instant::now() >= dl {
+                                return Poll::Ready(Err(timed_out_error().into()));
+                            }
+                            if let Poll::Ready(res) = source.poll_collect_rw(cx) {
+                                return Poll::Ready(res.map_err(GlommioError::from));
+                            }
+                            let timer = match deadline_timer.as_mut() {
+                                Some(timer) => timer,
+                                None => {
+                                    let Some(rem) = dl.checked_duration_since(Instant::now())
+                                    else {
+                                        return Poll::Ready(Err(timed_out_error().into()));
+                                    };
+                                    if rem.is_zero() {
+                                        return Poll::Ready(Err(timed_out_error().into()));
+                                    }
+                                    deadline_timer.insert(Timer::new(rem))
+                                }
+                            };
+                            if Pin::new(timer).poll(cx).is_ready() {
+                                return Poll::Ready(Err(timed_out_error().into()));
+                            }
+                            Poll::Pending
+                        })
+                        .await?;
+                        let socket = Socket::from(source.take_connect_fd());
+                        Ok(TcpStream {
+                            stream: GlommioStream::from(socket),
+                        })
                     }
-                    None => None,
-                };
-                let socket = match self.make_configured_socket(&addr) {
-                    Ok(socket) => socket,
-                    Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
-                        return Err(err.into());
-                    }
-                };
-                let source = match remaining {
-                    Some(rem) => reactor.connect_owned_timeout(
-                        OwnedFd::from(socket),
-                        SockaddrStorage::from(addr),
-                        rem,
-                    ),
-                    None => {
-                        reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr))
-                    }
-                };
-                source.collect_rw().await?;
-                let socket = Socket::from(source.take_connect_fd());
-                Ok(TcpStream {
-                    stream: GlommioStream::from(socket),
-                })
+                }
             }
             SingleOrMany::Many(addrs) => {
-                self.connect_happy_eyeballs(&reactor, addrs, deadline).await
+                self.connect_happy_eyeballs(reactor, addrs, deadline).await
             }
         }
+    }
+
+    async fn connect_candidate_incremental(
+        &self,
+        reactor: &Reactor,
+        resolver: &Rc<RefCell<dns::ShardDnsResolver>>,
+        cfg: &Rc<dns::EffectiveConfig>,
+        candidate: &hickory_proto::rr::Name,
+        port: u16,
+        deadline: Option<Instant>,
+    ) -> CandidateConnectOutcome {
+        let mut deadline_timer = match deadline {
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return CandidateConnectOutcome::Error(timed_out_error().into());
+                };
+                if rem.is_zero() {
+                    return CandidateConnectOutcome::Error(timed_out_error().into());
+                }
+                Some(Timer::new(rem))
+            }
+            None => None,
+        };
+
+        let mut fut_aaaa: Option<FamilyResolveFuture> = if cfg.no_aaaa() {
+            None
+        } else {
+            Some(Box::pin(dns::resolve_candidate_family(
+                Rc::clone(resolver),
+                Rc::clone(cfg),
+                candidate.clone(),
+                true,
+            )))
+        };
+        let mut fut_a: Option<FamilyResolveFuture> = Some(Box::pin(dns::resolve_candidate_family(
+            Rc::clone(resolver),
+            Rc::clone(cfg),
+            candidate.clone(),
+            false,
+        )));
+
+        let mut queue = HappyEyeballsQueue::default();
+        let mut ever_received_addr = false;
+        let mut resolution_delay_expired = fut_aaaa.is_none();
+        let mut resolution_delay_timer: Option<Timer> = None;
+        let mut stagger_timer: Option<Timer> = None;
+        let mut active: SmallVec<[Source; 4]> = SmallVec::new();
+        let mut last_connect_err: Option<io::Error> = None;
+        let mut first_dns_err: Option<io::Error> = None;
+
+        poll_fn(|cx| loop {
+            let mut i = 0;
+            while i < active.len() {
+                match active[i].poll_collect_rw(cx) {
+                    Poll::Ready(Ok(_)) => {
+                        let winner = active.swap_remove(i);
+                        let fd = winner.take_connect_fd();
+                        active.clear();
+                        fut_aaaa = None;
+                        fut_a = None;
+                        stagger_timer = None;
+                        resolution_delay_timer = None;
+                        deadline_timer = None;
+                        return Poll::Ready(CandidateConnectOutcome::Connected(TcpStream {
+                            stream: GlommioStream::from(Socket::from(fd)),
+                        }));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        last_connect_err = Some(err);
+                        let _ = active.swap_remove(i);
+                    }
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+
+            if let Some(fut) = fut_aaaa.as_mut() {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    fut_aaaa = None;
+                    resolution_delay_timer = None;
+                    resolution_delay_expired = true;
+                    match res {
+                        Ok(ips) => {
+                            for ip in ips {
+                                ever_received_addr = true;
+                                queue.push(SocketAddr::new(ip, port));
+                            }
+                        }
+                        Err(err) => {
+                            if first_dns_err.is_none() {
+                                first_dns_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(fut) = fut_a.as_mut() {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    fut_a = None;
+                    match res {
+                        Ok(ips) => {
+                            for ip in ips {
+                                ever_received_addr = true;
+                                queue.push(SocketAddr::new(ip, port));
+                            }
+                        }
+                        Err(err) => {
+                            if first_dns_err.is_none() {
+                                first_dns_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if active.is_empty() && queue.is_empty() && fut_aaaa.is_none() && fut_a.is_none() {
+                stagger_timer = None;
+                resolution_delay_timer = None;
+                deadline_timer = None;
+                if !ever_received_addr {
+                    return Poll::Ready(match first_dns_err.take() {
+                        Some(err) => CandidateConnectOutcome::Error(err.into()),
+                        None => CandidateConnectOutcome::NotFound,
+                    });
+                }
+                let err = last_connect_err.take().unwrap_or_else(empty_addr_error);
+                return Poll::Ready(CandidateConnectOutcome::Error(err.into()));
+            }
+
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                active.clear();
+                fut_aaaa = None;
+                fut_a = None;
+                stagger_timer = None;
+                resolution_delay_timer = None;
+                deadline_timer = None;
+                return Poll::Ready(CandidateConnectOutcome::Error(timed_out_error().into()));
+            }
+
+            if let Some(ref mut dl_timer) = deadline_timer {
+                if Pin::new(dl_timer).poll(cx).is_ready() {
+                    active.clear();
+                    fut_aaaa = None;
+                    fut_a = None;
+                    stagger_timer = None;
+                    resolution_delay_timer = None;
+                    deadline_timer = None;
+                    return Poll::Ready(CandidateConnectOutcome::Error(timed_out_error().into()));
+                }
+            }
+
+            let waiting_resolution_delay = active.is_empty()
+                && !queue.has_v6()
+                && queue.has_v4()
+                && fut_aaaa.is_some()
+                && !resolution_delay_expired;
+
+            if waiting_resolution_delay {
+                let timer = match resolution_delay_timer.as_mut() {
+                    Some(timer) => timer,
+                    None => {
+                        let rem = deadline.and_then(|dl| dl.checked_duration_since(Instant::now()));
+                        let delay = happy_eyeballs_resolution_delay(rem);
+                        if delay.is_zero() {
+                            resolution_delay_expired = true;
+                            continue;
+                        }
+                        resolution_delay_timer.insert(Timer::new(delay))
+                    }
+                };
+                if Pin::new(timer).poll(cx).is_ready() {
+                    resolution_delay_timer = None;
+                    resolution_delay_expired = true;
+                    continue;
+                }
+                return Poll::Pending;
+            }
+
+            if let Some(ref mut timer) = stagger_timer {
+                if active.is_empty()
+                    || (queue.is_empty() && fut_aaaa.is_none() && fut_a.is_none())
+                    || Pin::new(timer).poll(cx).is_ready()
+                {
+                    stagger_timer = None;
+                }
+            }
+
+            let should_launch = !queue.is_empty()
+                && active.len() < MAX_IN_FLIGHT_CONNECTS
+                && (active.is_empty() || stagger_timer.is_none());
+
+            if should_launch {
+                let addr = queue.pop_next().expect("checked non-empty");
+                match self.start_connect_attempt(reactor, addr) {
+                    Ok(source) => {
+                        active.push(source);
+                        if (!queue.is_empty() || fut_aaaa.is_some() || fut_a.is_some())
+                            && active.len() < MAX_IN_FLIGHT_CONNECTS
+                        {
+                            let rem =
+                                deadline.and_then(|dl| dl.checked_duration_since(Instant::now()));
+                            stagger_timer = Some(Timer::new(happy_eyeballs_stagger(rem)));
+                        } else {
+                            stagger_timer = None;
+                        }
+                        continue;
+                    }
+                    Err(SocketPrepError::PerAddress(err)) => {
+                        last_connect_err = Some(err);
+                        continue;
+                    }
+                    Err(SocketPrepError::Config(err)) => {
+                        active.clear();
+                        fut_aaaa = None;
+                        fut_a = None;
+                        stagger_timer = None;
+                        resolution_delay_timer = None;
+                        deadline_timer = None;
+                        return Poll::Ready(CandidateConnectOutcome::Error(err.into()));
+                    }
+                }
+            }
+
+            return Poll::Pending;
+        })
+        .await
     }
 
     async fn connect_happy_eyeballs(
@@ -5608,6 +6032,51 @@ mod tests {
             Duration::from_millis(10)
         );
 
+        assert_eq!(
+            happy_eyeballs_resolution_delay(None),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            happy_eyeballs_resolution_delay(Some(Duration::from_millis(300))),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            happy_eyeballs_resolution_delay(Some(Duration::from_millis(40))),
+            Duration::from_millis(20)
+        );
+
+        let mut q = HappyEyeballsQueue::default();
+        q.push(v4_a);
+        q.push(v4_b);
+        q.push(v6_a);
+        q.push(v6_b);
+        q.push(v6_a);
+        let mut drained = Vec::new();
+        while let Some(addr) = q.pop_next() {
+            drained.push(addr);
+        }
+        assert_eq!(drained, vec![v6_a, v4_a, v6_b, v4_b]);
+
+        let mut late_v6 = HappyEyeballsQueue::default();
+        late_v6.push(v4_a);
+        late_v6.push(v4_b);
+        assert_eq!(late_v6.pop_next(), Some(v4_a));
+        late_v6.push(v6_a);
+        late_v6.push(v6_b);
+        assert_eq!(late_v6.pop_next(), Some(v6_a));
+        assert_eq!(late_v6.pop_next(), Some(v4_b));
+        assert_eq!(late_v6.pop_next(), Some(v6_b));
+        assert_eq!(late_v6.pop_next(), None);
+
+        let mut late_v4 = HappyEyeballsQueue::default();
+        late_v4.push(v6_a);
+        late_v4.push(v6_b);
+        assert_eq!(late_v4.pop_next(), Some(v6_a));
+        assert_eq!(late_v4.pop_next(), Some(v6_b));
+        late_v4.push(v4_a);
+        assert_eq!(late_v4.pop_next(), Some(v4_a));
+        assert_eq!(late_v4.pop_next(), None);
+
         assert!(validate_ttl(1).is_ok());
         assert!(validate_ttl(64).is_ok());
         assert!(validate_ttl(255).is_ok());
@@ -5816,12 +6285,29 @@ mod tests {
             )
             .await
             .unwrap();
+
+            let mut expired_fut =
+                Box::pin(TcpStream::connect_timeout(addr, Duration::from_millis(20)));
+            assert!(futures_lite::future::poll_once(&mut expired_fut)
+                .await
+                .is_none());
+            Timer::new(Duration::from_millis(45)).await;
+            let expired_err = expired_fut.await.unwrap_err();
+            match expired_err {
+                GlommioError::IoError(ref io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(io_err.raw_os_error(), Some(libc::ETIMEDOUT));
+                }
+                other => panic!("expected TimedOut after expired deadline, got {other:?}"),
+            }
+
             dns_task.cancel().await;
         });
     }
 
     /// `connect_timeout` shares a single deadline across delayed native DNS
-    /// resolution and the subsequent connect attempt.
+    /// resolution and the subsequent connect attempt rather than restarting
+    /// the full timeout after DNS completes.
     #[cfg(not(miri))]
     #[test]
     fn tcp_connect_timeout_shares_total_budget_across_dns_and_connect() {
@@ -5844,8 +6330,12 @@ mod tests {
             .unwrap();
         ex.run(async move {
             let udp = Rc::new(crate::net::UdpSocket::from(Socket::from(mock_udp)));
+            let dns_replies = Rc::new(Cell::new(0usize));
+            let dns_replied_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
             let dns_task = crate::spawn_local({
                 let udp = Rc::clone(&udp);
+                let dns_replies = Rc::clone(&dns_replies);
+                let dns_replied_at = Rc::clone(&dns_replied_at);
                 async move {
                     let mut buf = [0u8; 2048];
                     loop {
@@ -5856,8 +6346,10 @@ mod tests {
                             continue;
                         };
                         let udp_reply = Rc::clone(&udp);
+                        let dns_replies = Rc::clone(&dns_replies);
+                        let dns_replied_at = Rc::clone(&dns_replied_at);
                         crate::spawn_local(async move {
-                            Timer::new(Duration::from_millis(80)).await;
+                            Timer::new(Duration::from_millis(120)).await;
                             let q = req.queries[0].clone();
                             let mut resp = Message::response(req.metadata.id, OpCode::Query);
                             resp.add_query(q.clone());
@@ -5868,7 +6360,12 @@ mod tests {
                                     RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
                                 ));
                             }
-                            let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                            if udp_reply.send_to(&resp.to_vec().unwrap(), peer).await.is_ok() {
+                                dns_replies.set(dns_replies.get() + 1);
+                                if q.query_type == RecordType::A {
+                                    dns_replied_at.set(Some(Instant::now()));
+                                }
+                            }
                         })
                         .detach();
                     }
@@ -5876,19 +6373,34 @@ mod tests {
             });
 
             let start = Instant::now();
-            let err = TcpStream::connect_timeout("budget.test:80", Duration::from_millis(160))
+            let err = TcpStream::connect_timeout("budget.test:80", Duration::from_millis(240))
                 .await
                 .unwrap_err();
-            let elapsed = start.elapsed();
+            let finished = Instant::now();
+            let elapsed = finished.saturating_duration_since(start);
             match err {
                 GlommioError::IoError(ref io_err) => {
                     assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(io_err.raw_os_error(), Some(libc::ETIMEDOUT));
                 }
                 other => panic!("expected TimedOut, got {other:?}"),
             }
+            assert_eq!(
+                dns_replies.get(),
+                2,
+                "expected both A and AAAA replies before connect phase timed out"
+            );
+            let replied_at = dns_replied_at
+                .get()
+                .expect("A record reply must have been sent before connect timed out");
+            let post_dns = finished.saturating_duration_since(replied_at);
             assert!(
-                elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(260),
-                "expected shared ~160ms total budget, elapsed {elapsed:?}"
+                post_dns >= Duration::from_millis(60) && post_dns < Duration::from_millis(195),
+                "expected ~120ms remaining connect budget (not restarted 240ms), post_dns={post_dns:?}, elapsed={elapsed:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(210) && elapsed < Duration::from_millis(310),
+                "expected shared ~240ms total budget (not 360ms), elapsed={elapsed:?}"
             );
             dns_task.cancel().await;
         });
@@ -5936,21 +6448,29 @@ mod tests {
                 assert_eq!(stream.keepalive().unwrap(), Some(ka));
             }
 
-            if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
-                let v6_addr = v6_listener.local_addr().unwrap();
-                let (_accepted, v6_stream) = futures_lite::future::try_zip(
-                    v6_listener.accept(),
-                    TcpConnector::new().ttl(55).connect(v6_addr),
-                )
-                .await
-                .unwrap();
-                let hops = get_sockopt_int(
-                    v6_stream.as_fd(),
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_UNICAST_HOPS,
-                )
-                .unwrap();
-                assert_eq!(hops, 55);
+            match TcpListener::bind("[::1]:0") {
+                Ok(v6_listener) => {
+                    let v6_addr = v6_listener.local_addr().unwrap();
+                    let (_accepted, v6_stream) = futures_lite::future::try_zip(
+                        v6_listener.accept(),
+                        TcpConnector::new().ttl(55).connect(v6_addr),
+                    )
+                    .await
+                    .unwrap();
+                    let hops = get_sockopt_int(
+                        v6_stream.as_fd(),
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_UNICAST_HOPS,
+                    )
+                    .unwrap();
+                    assert_eq!(hops, 55);
+                }
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                    ) => {}
+                Err(err) => panic!("unexpected IPv6 loopback bind error: {err:?}"),
             }
 
             let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));

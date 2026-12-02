@@ -275,6 +275,12 @@ impl BufferedFile {
         self.file.statx().await.map(Into::into)
     }
 
+    /// Performs a raw `statx(2)` operation on this open file descriptor,
+    /// exposing inode and timestamp metadata asynchronously over `io_uring`.
+    pub(crate) async fn statx(&self) -> Result<crate::sys::Statx> {
+        self.file.statx().await
+    }
+
     /// Closes this file.
     pub async fn close(self) -> Result<()> {
         self.file.close().await

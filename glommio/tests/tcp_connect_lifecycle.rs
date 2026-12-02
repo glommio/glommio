@@ -21,7 +21,8 @@ use glommio::{
         TcpStream, UdpSocket, UnixListener, UnixStream,
     },
     timer::Timer,
-    GlommioError, Latency, LocalExecutor, LocalExecutorBuilder, Placement, Shares,
+    GlommioError, Latency, LocalExecutor, LocalExecutorBuilder, LocalExecutorPoolBuilder,
+    Placement, PoolPlacement, Shares,
 };
 use hickory_proto::{
     op::{Message, OpCode, ResponseCode},
@@ -905,23 +906,31 @@ fn tcp_connector_options_and_error_kind_preservation() {
             echo_round_trip(&mut client, &mut server).await;
         }
 
-        if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
-            let v6_addr = v6_listener.local_addr().unwrap();
-            let (mut v6_server, mut v6_client) = try_zip(
-                v6_listener.accept(),
-                TcpConnector::new().ttl(55).nodelay(true).connect(v6_addr),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                raw_getsockopt_int(
-                    v6_client.as_raw_fd(),
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_UNICAST_HOPS,
-                ),
-                55
-            );
-            echo_round_trip(&mut v6_client, &mut v6_server).await;
+        match TcpListener::bind("[::1]:0") {
+            Ok(v6_listener) => {
+                let v6_addr = v6_listener.local_addr().unwrap();
+                let (mut v6_server, mut v6_client) = try_zip(
+                    v6_listener.accept(),
+                    TcpConnector::new().ttl(55).nodelay(true).connect(v6_addr),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    raw_getsockopt_int(
+                        v6_client.as_raw_fd(),
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_UNICAST_HOPS,
+                    ),
+                    55
+                );
+                echo_round_trip(&mut v6_client, &mut v6_server).await;
+            }
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                ) => {}
+            Err(err) => panic!("unexpected IPv6 loopback bind error: {err:?}"),
         }
 
         for bad_ttl in [0, 256, u32::MAX] {
@@ -1237,28 +1246,34 @@ rusty_fork_test! {
                 let tcp = glommio_tcp_listener(std_tcp);
                 let hold_queries = Rc::new(Cell::new(false));
                 let hold_tcp = Rc::new(Cell::new(false));
+                let held_dispatched_udp_queries = Rc::new(Cell::new(0usize));
                 let held_tcp_queries = Rc::new(Cell::new(0usize));
                 let active_tcp_handlers = Rc::new(Cell::new(0usize));
 
                 let udp_task = glommio::spawn_local({
                     let hold_queries = Rc::clone(&hold_queries);
                     let hold_tcp = Rc::clone(&hold_tcp);
+                    let held_dispatched_udp_queries = Rc::clone(&held_dispatched_udp_queries);
                     async move {
                         let mut buf = [0u8; 2048];
                         loop {
                             let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
                                 break;
                             };
-                            if hold_queries.get() {
-                                continue;
-                            }
                             let Ok(req) = Message::from_vec(&buf[..n]) else {
                                 continue;
                             };
                             let q = req.queries[0].clone();
+                            let qname = q.name.to_ascii().to_ascii_lowercase();
+                            if hold_queries.get() {
+                                if qname.starts_with("cancel-dispatched-") {
+                                    held_dispatched_udp_queries
+                                        .set(held_dispatched_udp_queries.get() + 1);
+                                }
+                                continue;
+                            }
                             let mut resp = Message::response(req.metadata.id, OpCode::Query);
                             resp.add_query(q.clone());
-                            let qname = q.name.to_ascii().to_ascii_lowercase();
                             if hold_tcp.get() && qname.starts_with("cancel-tcp-") {
                                 if q.query_type == RecordType::A {
                                     resp.metadata.truncation = true;
@@ -1363,6 +1378,20 @@ rusty_fork_test! {
                         assert!(poll_once(&mut fut).await.is_none());
                         batch.push(fut);
                     }
+                    let expected_udp = (batch_idx + 1) * 16;
+                    let udp_wait_deadline = Instant::now() + Duration::from_secs(2);
+                    while held_dispatched_udp_queries.get() < expected_udp {
+                        assert!(
+                            Instant::now() < udp_wait_deadline,
+                            "expected {expected_udp} dispatched UDP queries to reach server, got {}",
+                            held_dispatched_udp_queries.get()
+                        );
+                        Timer::new(Duration::from_millis(1)).await;
+                    }
+                    for fut in &mut batch {
+                        assert!(poll_once(fut).await.is_none());
+                    }
+                    yield_now().await;
                     Timer::new(Duration::from_millis(2)).await;
                     drop(batch);
                 }
@@ -1817,7 +1846,9 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
     ex.run(async move {
         let udp = UdpSocket::from(Socket::from(mock_udp));
         let stop_flood = Arc::new(AtomicBool::new(false));
+        let flood_started = Arc::new(AtomicBool::new(false));
         let spoof_sent = Arc::new(AtomicUsize::new(0));
+        let lookup_pending = Rc::new(Cell::new(true));
         let sibling_ticks = Rc::new(Cell::new(0usize));
         let ticker_stop = Rc::new(Cell::new(false));
 
@@ -1828,12 +1859,17 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
         );
         let ticker_task = glommio::spawn_local_into(
             {
+                let flood_started = Arc::clone(&flood_started);
+                let lookup_pending = Rc::clone(&lookup_pending);
                 let sibling_ticks = Rc::clone(&sibling_ticks);
                 let ticker_stop = Rc::clone(&ticker_stop);
                 async move {
                     while !ticker_stop.get() {
+                        let flooding_before = flood_started.load(Ordering::Acquire);
                         Timer::new(Duration::from_millis(5)).await;
-                        sibling_ticks.set(sibling_ticks.get() + 1);
+                        if flooding_before && lookup_pending.get() {
+                            sibling_ticks.set(sibling_ticks.get() + 1);
+                        }
                     }
                 }
             },
@@ -1846,6 +1882,7 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
 
         let receiver_task = glommio::spawn_local({
             let stop_flood = Arc::clone(&stop_flood);
+            let flood_started = Arc::clone(&flood_started);
             let spoof_sent = Arc::clone(&spoof_sent);
             let flood_thread = Rc::clone(&flood_thread);
             async move {
@@ -1873,8 +1910,10 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
                 let handle = std::thread::spawn(move || {
                     while !stop_flood.load(Ordering::Relaxed) {
                         for (peer, wire) in &targets {
-                            let _ = flood_udp.send_to(wire, peer);
-                            spoof_sent.fetch_add(1, Ordering::Relaxed);
+                            if flood_udp.send_to(wire, peer).is_ok() {
+                                spoof_sent.fetch_add(1, Ordering::Relaxed);
+                                flood_started.store(true, Ordering::Release);
+                            }
                         }
                     }
                 });
@@ -1884,6 +1923,7 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
 
         let start = Instant::now();
         let lookup_res = lookup_host("flood.test:80").await;
+        lookup_pending.set(false);
         let elapsed = start.elapsed();
 
         stop_flood.store(true, Ordering::Relaxed);
@@ -1905,14 +1945,292 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
             "spoofed UDP flood bypassed deadline: {elapsed:?}"
         );
         assert!(
+            flood_started.load(Ordering::Acquire),
+            "expected spoofed UDP flood thread to send packets during pending lookup"
+        );
+        assert!(
             spoof_sent.load(Ordering::Relaxed) >= 50,
             "expected sustained spoofed UDP packet flood, sent {}",
             spoof_sent.load(Ordering::Relaxed)
         );
         assert!(
             sibling_ticks.get() >= 3,
-            "spoofed UDP flood starved sibling timer ticks on pinned core (got {})",
+            "spoofed UDP flood starved sibling timer ticks strictly during flood (got {})",
             sibling_ticks.get()
         );
     });
+}
+
+/// Verifies RFC 8305 §3 incremental `AAAA`/`A` resolution delay: when a mock
+/// DNS server replies immediately to `A` (`127.0.0.1`) while blackholing
+/// `AAAA` with a 5 s DNS attempt timeout, `TcpStream::connect_timeout(...,
+/// 300 ms)` waits ~50 ms and connects cleanly over IPv4 instead of timing out.
+/// Also verifies zero Resolution Delay when `AAAA` returns `NoData` immediately
+/// or returns IPv6 first while `A` is blackholed.
+#[test]
+fn rfc8305_resolution_delay_connects_ipv4_while_aaaa_blackholed() {
+    let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_udp.local_addr().unwrap();
+
+    let cfg = DnsConfig::custom([mock_addr])
+        .with_timeout(Duration::from_secs(5))
+        .with_attempts(1)
+        .with_use_hosts_file(false)
+        .with_cache_capacity(0);
+
+    let ex = LocalExecutorBuilder::default()
+        .dns_config(cfg)
+        .make()
+        .unwrap();
+
+    ex.run(async move {
+        let udp = UdpSocket::from(Socket::from(mock_udp));
+        let a_seen = Rc::new(Cell::new(0usize));
+        let aaaa_seen = Rc::new(Cell::new(0usize));
+
+        let dns_task = glommio::spawn_local({
+            let a_seen = Rc::clone(&a_seen);
+            let aaaa_seen = Rc::clone(&aaaa_seen);
+            async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let qname = q.name.to_ascii().to_ascii_lowercase();
+                    match q.query_type {
+                        RecordType::A => a_seen.set(a_seen.get() + 1),
+                        RecordType::AAAA => aaaa_seen.set(aaaa_seen.get() + 1),
+                        _ => {}
+                    }
+
+                    match (qname.as_str(), q.query_type) {
+                        ("v4-fast-v6-blackhole.test.", RecordType::AAAA) => {
+                            continue;
+                        }
+                        ("v4-fast-v6-blackhole.test.", RecordType::A) => {
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                        ("v4-only-fast.test.", RecordType::A) => {
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                        ("v4-only-fast.test.", RecordType::AAAA) => {
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q);
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                        ("v6-fast-v4-blackhole.test.", RecordType::A) => {
+                            continue;
+                        }
+                        ("v6-fast-v4-blackhole.test.", RecordType::AAAA) => {
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                60,
+                                RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                            ));
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                        _ => {
+                            let mut resp = Message::error_msg(
+                                req.metadata.id,
+                                OpCode::Query,
+                                ResponseCode::NXDomain,
+                            );
+                            resp.add_query(q);
+                            let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let v4_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_addr = v4_listener.local_addr().unwrap();
+
+        let start = Instant::now();
+        let (mut server, mut client) = try_zip(
+            v4_listener.accept(),
+            TcpStream::connect_timeout(
+                ("v4-fast-v6-blackhole.test", v4_addr.port()),
+                Duration::from_millis(300),
+            ),
+        )
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(client.peer_addr().unwrap(), v4_addr);
+        assert!(
+            a_seen.get() >= 1 && aaaa_seen.get() >= 1,
+            "expected concurrent A and AAAA queries (A={}, AAAA={})",
+            a_seen.get(),
+            aaaa_seen.get()
+        );
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_millis(220),
+            "expected ~50ms RFC 8305 resolution delay then IPv4 connect, elapsed={elapsed:?}"
+        );
+        echo_round_trip(&mut client, &mut server).await;
+
+        let fast_start = Instant::now();
+        let (mut server2, mut client2) = try_zip(
+            v4_listener.accept(),
+            TcpStream::connect_timeout(
+                ("v4-only-fast.test", v4_addr.port()),
+                Duration::from_millis(300),
+            ),
+        )
+        .await
+        .unwrap();
+        let fast_elapsed = fast_start.elapsed();
+        assert_eq!(client2.peer_addr().unwrap(), v4_addr);
+        assert!(
+            fast_elapsed < Duration::from_millis(40),
+            "immediate AAAA NoData must bypass 50ms resolution delay, elapsed={fast_elapsed:?}"
+        );
+        echo_round_trip(&mut client2, &mut server2).await;
+
+        match TcpListener::bind("[::1]:0") {
+            Ok(v6_listener) => {
+                let v6_addr = v6_listener.local_addr().unwrap();
+                let v6_start = Instant::now();
+                let (mut v6_server, mut v6_client) = try_zip(
+                    v6_listener.accept(),
+                    TcpStream::connect_timeout(
+                        ("v6-fast-v4-blackhole.test", v6_addr.port()),
+                        Duration::from_millis(300),
+                    ),
+                )
+                .await
+                .unwrap();
+                let v6_elapsed = v6_start.elapsed();
+                assert_eq!(v6_client.peer_addr().unwrap(), v6_addr);
+                assert!(
+                    v6_elapsed < Duration::from_millis(40),
+                    "immediate AAAA reply must start IPv6 connect without waiting for blackholed A, elapsed={v6_elapsed:?}"
+                );
+                echo_round_trip(&mut v6_client, &mut v6_server).await;
+            }
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                ) => {}
+            Err(err) => panic!("unexpected IPv6 loopback bind error: {err:?}"),
+        }
+
+        dns_task.cancel().await;
+    });
+}
+
+/// Verifies that `LocalExecutorPoolBuilder::dns_config` propagates the
+/// configured `DnsConfig` to every pool shard, resolving hostnames via the
+/// configured upstream mock DNS server with independent shard-local caching.
+#[test]
+fn executor_pool_builder_dns_config_routes_all_shards_to_configured_resolver() {
+    let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = std_udp.local_addr().unwrap();
+    std_udp
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let query_count = Arc::new(AtomicUsize::new(0));
+    let server_thread = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        let query_count = Arc::clone(&query_count);
+        move || {
+            let mut buf = [0u8; 2048];
+            while !stop.load(Ordering::Relaxed) {
+                let Ok((n, peer)) = std_udp.recv_from(&mut buf) else {
+                    continue;
+                };
+                let Ok(req) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                query_count.fetch_add(1, Ordering::Relaxed);
+                let q = req.queries[0].clone();
+                let qname = q.name.to_ascii().to_ascii_lowercase();
+                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                resp.add_query(q.clone());
+                if qname == "pool-shard.test." && q.query_type == RecordType::A {
+                    resp.add_answer(Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(127, 0, 0, 88))),
+                    ));
+                } else if qname == "pool-shard.test." && q.query_type == RecordType::AAAA {
+                    resp.add_authority(Record::from_rdata(
+                        Name::from_ascii("test.").unwrap(),
+                        60,
+                        RData::SOA(SOA::new(
+                            Name::from_ascii("ns.test.").unwrap(),
+                            Name::from_ascii("admin.test.").unwrap(),
+                            1,
+                            3600,
+                            600,
+                            86400,
+                            60,
+                        )),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                }
+                let _ = std_udp.send_to(&resp.to_vec().unwrap(), peer);
+            }
+        }
+    });
+
+    let cfg = DnsConfig::custom([mock_addr])
+        .with_timeout(Duration::from_secs(2))
+        .with_attempts(1)
+        .with_use_hosts_file(false)
+        .with_cache_capacity(64);
+
+    let handles = LocalExecutorPoolBuilder::new(PoolPlacement::Unbound(2))
+        .dns_config(cfg)
+        .on_all_shards(|| async {
+            let first: Vec<SocketAddr> =
+                lookup_host("pool-shard.test:8080").await.unwrap().collect();
+            assert_eq!(first, vec![SocketAddr::from(([127, 0, 0, 88], 8080))]);
+
+            let cached: Vec<SocketAddr> =
+                lookup_host("pool-shard.test:8081").await.unwrap().collect();
+            assert_eq!(cached, vec![SocketAddr::from(([127, 0, 0, 88], 8081))]);
+        })
+        .expect("failed to spawn executor pool");
+
+    for res in handles.join_all() {
+        res.expect("pool shard panicked");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    server_thread
+        .join()
+        .expect("mock DNS server thread panicked");
+
+    assert_eq!(
+        query_count.load(Ordering::Relaxed),
+        4,
+        "expected exactly 1 A + 1 AAAA query per shard across 2 shards (cached on second lookup)"
+    );
 }

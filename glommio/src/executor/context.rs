@@ -7,7 +7,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::{task::registry::TaskRegistry, GlommioError, IoRequirements, Latency, Reactor, Shares};
+use crate::{
+    net::dns::ShardDnsResolver, task::registry::TaskRegistry, GlommioError, IoRequirements,
+    Latency, Reactor, Shares,
+};
 
 use super::{
     multitask, ExecutorQueues, Result, TaskQueue, TaskQueueHandle, UnobservedPanic, LOCAL_EX,
@@ -20,6 +23,7 @@ pub(crate) struct ExecutorContext {
     pub(super) tasks: Rc<TaskRegistry>,
     pub(super) id: usize,
     pub(super) reactor: Rc<Reactor>,
+    pub(super) dns: Rc<RefCell<ShardDnsResolver>>,
     /// What a blocking closure's panic does when nobody awaits it.
     pub(super) on_unobserved_panic: UnobservedPanic,
 }
@@ -378,6 +382,7 @@ pub(crate) struct WeakExecutorContext {
     queues: Weak<RefCell<ExecutorQueues>>,
     id: usize,
     reactor: Weak<Reactor>,
+    dns: Weak<RefCell<ShardDnsResolver>>,
     on_unobserved_panic: UnobservedPanic,
 }
 
@@ -386,12 +391,14 @@ impl WeakExecutorContext {
         id: usize,
         queues: &Rc<RefCell<ExecutorQueues>>,
         reactor: &Rc<Reactor>,
+        dns: &Rc<RefCell<ShardDnsResolver>>,
         on_unobserved_panic: UnobservedPanic,
     ) -> Self {
         Self {
             queues: Rc::downgrade(queues),
             id,
             reactor: Rc::downgrade(reactor),
+            dns: Rc::downgrade(dns),
             on_unobserved_panic,
         }
     }
@@ -402,6 +409,7 @@ impl WeakExecutorContext {
             tasks: tasks.clone(),
             id: self.id,
             reactor: self.reactor.upgrade()?,
+            dns: self.dns.upgrade()?,
             on_unobserved_panic: self.on_unobserved_panic.clone(),
         })
     }

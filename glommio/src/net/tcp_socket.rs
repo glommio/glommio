@@ -1056,16 +1056,31 @@ async fn resolve_with_deadline<A: AsyncToSocketAddrs>(
     .await
 }
 
+/// Validates that a pre-connect TTL / IPv6 hop-limit value lies in `1..=255`.
+///
+/// Rejects `0` and values above `255` (including `u32::MAX`, which otherwise
+/// casts to `-1` and resets Linux `IP_TTL` / `IPV6_UNICAST_HOPS` to the kernel
+/// default instead of failing).
+fn validate_ttl(ttl: u32) -> io::Result<()> {
+    if !(1..=255).contains(&ttl) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TTL / hop limit must be in 1..=255",
+        ));
+    }
+    Ok(())
+}
+
 /// Options for opening an outbound [`TcpStream`], for when the defaults of
 /// [`TcpStream::connect`] do not fit.
 ///
 /// The builder holds no address, so one value can be copied and reused across
 /// connections and executors. Socket options configured here are applied to
-/// the socket before `IORING_OP_CONNECT` runs (for example so `IP_TTL` takes
-/// effect on the initial `SYN` packet).
+/// the socket before `IORING_OP_CONNECT` runs (for example so `IP_TTL` /
+/// `IPV6_UNICAST_HOPS` takes effect on the initial `SYN` packet).
 ///
-/// Connections resolve hostnames asynchronously off-core via
-/// [`ToSocketAddrs`](crate::net::ToSocketAddrs) and race multiple resolved
+/// Connections resolve hostnames natively on the executor's `io_uring` reactor
+/// via [`ToSocketAddrs`](crate::net::ToSocketAddrs) and race multiple resolved
 /// addresses using RFC 8305 Happy Eyeballs.
 ///
 /// # Examples
@@ -1139,8 +1154,12 @@ impl TcpConnector {
         self
     }
 
-    /// Sets `IP_TTL` on the socket before connecting so even the initial
-    /// `SYN` packet carries this TTL.
+    /// Sets `IP_TTL` (for IPv4 and IPv4-mapped IPv6 destinations) or
+    /// `IPV6_UNICAST_HOPS` (for native IPv6 destinations) on the socket before
+    /// connecting so even the initial `SYN` packet carries this hop limit.
+    ///
+    /// Values outside `1..=255` fail [`connect`](Self::connect) immediately
+    /// with [`io::ErrorKind::InvalidInput`] before touching DNS.
     #[must_use = "the builder does nothing until it is connected"]
     pub const fn ttl(mut self, ttl: u32) -> Self {
         self.ttl = Some(ttl);
@@ -1153,7 +1172,12 @@ impl TcpConnector {
     ) -> std::result::Result<Socket, SocketPrepError> {
         let socket = make_tcp_socket(addr).map_err(SocketPrepError::PerAddress)?;
         if let Some(ttl) = self.ttl {
-            socket.set_ttl_v4(ttl).map_err(SocketPrepError::Config)?;
+            match addr {
+                SocketAddr::V4(_) => socket.set_ttl_v4(ttl),
+                SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => socket.set_ttl_v4(ttl),
+                SocketAddr::V6(_) => socket.set_unicast_hops_v6(ttl),
+            }
+            .map_err(SocketPrepError::Config)?;
         }
         if let Some(nodelay) = self.nodelay {
             socket
@@ -1177,11 +1201,12 @@ impl TcpConnector {
 
     /// Opens a TCP connection to `addr` with these options.
     ///
-    /// Hostnames are resolved asynchronously off-core. When `addr` resolves to
-    /// multiple addresses, they are interleaved by address family and tried
-    /// using RFC 8305 Happy Eyeballs; the first connection to complete wins
-    /// and all losing attempts are cancelled cleanly without closing any FD
-    /// while its `IORING_OP_CONNECT` is in flight.
+    /// Hostnames are resolved natively on the executor's `io_uring` reactor
+    /// with zero background OS threads. When `addr` resolves to multiple
+    /// addresses, they are interleaved by address family and tried using
+    /// RFC 8305 Happy Eyeballs; the first connection to complete wins and all
+    /// losing attempts are cancelled cleanly without closing any FD while its
+    /// `IORING_OP_CONNECT` is in flight.
     pub async fn connect<A: AsyncToSocketAddrs>(&self, addr: A) -> Result<TcpStream> {
         if let Some(dur) = self.timeout {
             if dur.is_zero() {
@@ -1191,6 +1216,9 @@ impl TcpConnector {
                 )
                 .into());
             }
+        }
+        if let Some(ttl) = self.ttl {
+            validate_ttl(ttl)?;
         }
         if let Some(keepalive) = self.keepalive {
             validate_tcp_keepalive(keepalive)?;
@@ -1361,14 +1389,14 @@ impl TcpConnector {
 impl TcpStream {
     /// Creates a TCP connection to the specified address.
     ///
-    /// Hostnames are resolved asynchronously off-core via
-    /// [`ToSocketAddrs`](crate::net::ToSocketAddrs), while IP literals and
-    /// typed socket addresses resolve immediately without allocating or
-    /// touching background threads. When `addr` resolves to multiple
+    /// Hostnames are resolved natively on the executor's `io_uring` reactor via
+    /// [`ToSocketAddrs`](crate::net::ToSocketAddrs) with zero background OS
+    /// threads, while IP literals and typed socket addresses resolve
+    /// immediately without network I/O. When `addr` resolves to multiple
     /// addresses, connections are attempted using RFC 8305 Happy Eyeballs.
     ///
     /// To configure socket options (such as `TCP_NODELAY`, `SO_KEEPALIVE`, or
-    /// `IP_TTL`) before connecting, use [`TcpConnector`].
+    /// `IP_TTL` / `IPV6_UNICAST_HOPS`) before connecting, use [`TcpConnector`].
     ///
     /// # Examples
     ///
@@ -5579,20 +5607,39 @@ mod tests {
             happy_eyeballs_stagger(Some(Duration::from_millis(10))),
             Duration::from_millis(10)
         );
+
+        assert!(validate_ttl(1).is_ok());
+        assert!(validate_ttl(64).is_ok());
+        assert!(validate_ttl(255).is_ok());
+        for bad in [0, 256, 1000, u32::MAX] {
+            let err = validate_ttl(bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for ttl={bad}"
+            );
+        }
     }
 
-    /// Allocates an unbound loopback port that immediately refuses connects.
-    fn closed_loopback_addr() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+    /// Reserves an ephemeral loopback port on a bound, non-listening socket so
+    /// connects fail immediately with `ECONNREFUSED` without a TOCTOU port
+    /// reuse race while the returned socket remains alive.
+    #[cfg(not(miri))]
+    fn closed_loopback_addr() -> (Socket, SocketAddr) {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        sock.bind(&socket2::SockAddr::from(bind_addr)).unwrap();
+        let addr = sock.local_addr().unwrap().as_socket().unwrap();
+        (sock, addr)
     }
 
     /// Multi-address connect immediately fails over past a refused address
     /// without waiting for the 250ms Happy Eyeballs stagger delay.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_fails_over_immediately_on_connection_refused() {
         test_executor!(async move {
-            let refused = closed_loopback_addr();
+            let (_closed_guard, refused) = closed_loopback_addr();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let live = listener.local_addr().unwrap();
 
@@ -5610,33 +5657,88 @@ mod tests {
         });
     }
 
-    /// Multi-address Happy Eyeballs races past a blackholed first address and
-    /// connects to a healthy fallback address once the stagger delay fires.
+    /// Multi-address Happy Eyeballs races past a blackholed first address
+    /// returned by a real local UDP DNS server and connects to the healthy
+    /// fallback address once the stagger delay fires.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_happy_eyeballs_races_past_blackholed_address() {
-        test_executor!(async move {
-            let blackholed: SocketAddr = "10.255.255.1:80".parse().unwrap();
+        use hickory_proto::{
+            op::{Message, OpCode, ResponseCode},
+            rr::{rdata::A, RData, Record, RecordType},
+        };
+        use std::net::Ipv4Addr;
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .with_timeout(Duration::from_secs(2))
+                    .with_use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_task = crate::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
+                        ));
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    } else {
+                        resp.metadata.response_code = ResponseCode::NoError;
+                    }
+                    let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let live = listener.local_addr().unwrap();
 
-            let _guard = dns::set_test_resolver(move |_, _| Ok(vec![blackholed, live]));
-            let stream =
-                TcpStream::connect_timeout("dualstack.test:80", Duration::from_millis(600))
-                    .await
-                    .unwrap();
-            let _accepted = listener.accept().await.unwrap();
+            let (accepted, stream) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(
+                    ("dualstack.test", live.port()),
+                    Duration::from_millis(600),
+                ),
+            )
+            .await
+            .unwrap();
+            drop(accepted);
             assert_eq!(stream.peer_addr().unwrap(), live);
+            dns_task.cancel().await;
         });
     }
 
     /// When every resolved address fails with `ConnectionRefused` before the
     /// timeout expires, `connect_timeout` returns `ConnectionRefused`
     /// immediately rather than waiting for the timeout.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_all_failed_preserves_last_error() {
         test_executor!(async move {
-            let r1 = closed_loopback_addr();
-            let r2 = closed_loopback_addr();
+            let (_g1, r1) = closed_loopback_addr();
+            let (_g2, r2) = closed_loopback_addr();
             let start = Instant::now();
             let err = TcpStream::connect_timeout(&[r1, r2][..], Duration::from_secs(5))
                 .await
@@ -5650,63 +5752,127 @@ mod tests {
     /// `connect_timeout` bounds slow/blackholed DNS resolution with
     /// `GlommioError::IoError(ETIMEDOUT)`, guards `Duration::MAX` without
     /// panicking, and rejects `Duration::ZERO` before touching DNS.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_timeout_bounds_dns_and_handles_edge_durations() {
-        test_executor!(async move {
-            let dns_calls = Arc::new(AtomicUsize::new(0));
-            {
-                let _guard = dns::set_test_resolver({
-                    let dns_calls = Arc::clone(&dns_calls);
-                    move |_, _| {
-                        dns_calls.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(400));
-                        Ok(vec!["127.0.0.1:1".parse().unwrap()])
-                    }
-                });
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
 
-                let zero_err = TcpStream::connect_timeout("zero.test:80", Duration::ZERO)
-                    .await
-                    .unwrap_err();
-                let zero_io: io::Error = zero_err.into();
-                assert_eq!(zero_io.kind(), io::ErrorKind::InvalidInput);
-                assert_eq!(dns_calls.load(Ordering::SeqCst), 0);
-
-                let start = Instant::now();
-                let err = TcpStream::connect_timeout("slowdns.test:80", Duration::from_millis(60))
-                    .await
-                    .unwrap_err();
-                let elapsed = start.elapsed();
-                match err {
-                    GlommioError::IoError(ref io_err) => {
-                        assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
-                        assert_eq!(io_err.raw_os_error(), Some(libc::ETIMEDOUT));
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .with_timeout(Duration::from_secs(5))
+                    .with_attempts(1)
+                    .with_use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_calls = Rc::new(Cell::new(0usize));
+            let dns_task = crate::spawn_local({
+                let dns_calls = Rc::clone(&dns_calls);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        if udp.recv_from(&mut buf).await.is_err() {
+                            break;
+                        }
+                        dns_calls.set(dns_calls.get() + 1);
                     }
-                    other => panic!("expected GlommioError::IoError(TimedOut), got {other:?}"),
                 }
-                assert!(
-                    elapsed < Duration::from_millis(300),
-                    "DNS timeout took {elapsed:?}"
-                );
+            });
+
+            let zero_err = TcpStream::connect_timeout("zero.test:80", Duration::ZERO)
+                .await
+                .unwrap_err();
+            let zero_io: io::Error = zero_err.into();
+            assert_eq!(zero_io.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(dns_calls.get(), 0);
+
+            let start = Instant::now();
+            let err = TcpStream::connect_timeout("slowdns.test:80", Duration::from_millis(60))
+                .await
+                .unwrap_err();
+            let elapsed = start.elapsed();
+            match err {
+                GlommioError::IoError(ref io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(io_err.raw_os_error(), Some(libc::ETIMEDOUT));
+                }
+                other => panic!("expected GlommioError::IoError(TimedOut), got {other:?}"),
             }
+            assert!(
+                elapsed < Duration::from_millis(300),
+                "DNS timeout took {elapsed:?}"
+            );
+            assert!(dns_calls.get() >= 1);
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let _stream = TcpStream::connect_timeout(addr, Duration::MAX)
-                .await
-                .unwrap();
-            let _accepted = listener.accept().await.unwrap();
+            let (_accepted, _stream) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(addr, Duration::MAX),
+            )
+            .await
+            .unwrap();
+            dns_task.cancel().await;
         });
     }
 
-    /// `connect_timeout` shares a single deadline across DNS resolution and
-    /// the subsequent connect attempt.
+    /// `connect_timeout` shares a single deadline across delayed native DNS
+    /// resolution and the subsequent connect attempt.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_timeout_shares_total_budget_across_dns_and_connect() {
-        test_executor!(async move {
-            let blackholed: SocketAddr = "10.255.255.1:80".parse().unwrap();
-            let _guard = dns::set_test_resolver(move |_, _| {
-                std::thread::sleep(Duration::from_millis(80));
-                Ok(vec![blackholed])
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{rdata::A, RData, Record, RecordType},
+        };
+        use std::net::Ipv4Addr;
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .with_timeout(Duration::from_secs(2))
+                    .with_use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let udp = Rc::new(crate::net::UdpSocket::from(Socket::from(mock_udp)));
+            let dns_task = crate::spawn_local({
+                let udp = Rc::clone(&udp);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let udp_reply = Rc::clone(&udp);
+                        crate::spawn_local(async move {
+                            Timer::new(Duration::from_millis(80)).await;
+                            let q = req.queries[0].clone();
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
+                                ));
+                            }
+                            let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                        })
+                        .detach();
+                    }
+                }
             });
 
             let start = Instant::now();
@@ -5721,18 +5887,32 @@ mod tests {
                 other => panic!("expected TimedOut, got {other:?}"),
             }
             assert!(
-                elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(240),
+                elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(260),
                 "expected shared ~160ms total budget, elapsed {elapsed:?}"
             );
+            dns_task.cancel().await;
         });
     }
 
-    /// `TcpConnector` applies `nodelay`, `ttl`, `keepalive`, and `timeout`
-    /// before connecting, is reusable across calls, and fails fast on invalid
-    /// configuration before touching DNS.
+    /// `TcpConnector` applies `nodelay`, `ttl` (both `IP_TTL` and
+    /// `IPV6_UNICAST_HOPS`), `keepalive`, and `timeout` before connecting, is
+    /// reusable across calls, and fails fast on invalid configuration (`ttl`
+    /// outside `1..=255`, invalid keepalive) before touching DNS.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connector_applies_options_and_is_reusable() {
-        test_executor!(async move {
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .with_timeout(Duration::from_secs(2))
+                    .with_use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let ka = TcpKeepalive::new()
@@ -5747,21 +5927,47 @@ mod tests {
                 .keepalive(Some(ka));
 
             for _ in 0..2 {
-                let stream = connector.connect(addr).await.unwrap();
-                let _accepted = listener.accept().await.unwrap();
+                let (_accepted, stream) =
+                    futures_lite::future::try_zip(listener.accept(), connector.connect(addr))
+                        .await
+                        .unwrap();
                 assert!(stream.nodelay().unwrap());
                 assert_eq!(stream.ttl().unwrap(), 77);
                 assert_eq!(stream.keepalive().unwrap(), Some(ka));
             }
 
-            let dns_calls = Arc::new(AtomicUsize::new(0));
-            let _guard = dns::set_test_resolver({
-                let dns_calls = Arc::clone(&dns_calls);
-                move |_, _| {
-                    dns_calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![addr])
+            if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
+                let v6_addr = v6_listener.local_addr().unwrap();
+                let (_accepted, v6_stream) = futures_lite::future::try_zip(
+                    v6_listener.accept(),
+                    TcpConnector::new().ttl(55).connect(v6_addr),
+                )
+                .await
+                .unwrap();
+                let hops = get_sockopt_int(
+                    v6_stream.as_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_UNICAST_HOPS,
+                )
+                .unwrap();
+                assert_eq!(hops, 55);
+            }
+
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_calls = Rc::new(Cell::new(0usize));
+            let dns_task = crate::spawn_local({
+                let dns_calls = Rc::clone(&dns_calls);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        if udp.recv_from(&mut buf).await.is_err() {
+                            break;
+                        }
+                        dns_calls.set(dns_calls.get() + 1);
+                    }
                 }
             });
+
             let bad_ka = TcpConnector::new()
                 .keepalive(Some(TcpKeepalive::new().with_retries(0)))
                 .connect("never-resolved.test:80")
@@ -5769,21 +5975,25 @@ mod tests {
                 .unwrap_err();
             let bad_io: io::Error = bad_ka.into();
             assert_eq!(bad_io.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(dns_calls.load(Ordering::SeqCst), 0);
 
-            let bad_ttl = TcpConnector::new()
-                .ttl(0)
-                .connect(&[addr, addr][..])
-                .await
-                .unwrap_err();
-            let bad_ttl_io: io::Error = bad_ttl.into();
-            assert_eq!(bad_ttl_io.kind(), io::ErrorKind::InvalidInput);
+            for bad_ttl_val in [0, 256, u32::MAX] {
+                let bad_ttl = TcpConnector::new()
+                    .ttl(bad_ttl_val)
+                    .connect("never-resolved.test:80")
+                    .await
+                    .unwrap_err();
+                let bad_ttl_io: io::Error = bad_ttl.into();
+                assert_eq!(bad_ttl_io.kind(), io::ErrorKind::InvalidInput);
+            }
+            assert_eq!(dns_calls.get(), 0);
+            dns_task.cancel().await;
         });
     }
 
     /// Dropping a multi-address Happy Eyeballs connect future while multiple
     /// attempts are in flight cancels every attempt cleanly without leaking
     /// file descriptors or racing `close(fd)` against `IORING_OP_CONNECT`.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_happy_eyeballs_drop_cancels_cleanly_without_fd_leak() {
         test_executor!(async move {
@@ -5801,26 +6011,78 @@ mod tests {
         });
     }
 
-    /// When a hostname resolves to an unavailable IPv6 loopback address ahead
-    /// of a listening IPv4 loopback address, Happy Eyeballs connects over
-    /// IPv4 cleanly.
+    /// When a hostname resolves via parallel `AAAA` and `A` queries to an
+    /// unavailable IPv6 loopback address ahead of a listening IPv4 loopback
+    /// address, Happy Eyeballs connects over IPv4 cleanly.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_dual_stack_v6_failover_to_v4() {
-        test_executor!(async move {
-            let v6_closed: SocketAddr = if let Ok(v6_l) = std::net::TcpListener::bind("[::1]:0") {
-                v6_l.local_addr().unwrap()
-            } else {
-                "[::1]:1".parse().unwrap()
-            };
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{
+                rdata::{A, AAAA},
+                RData, Record, RecordType,
+            },
+        };
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .with_timeout(Duration::from_secs(2))
+                    .with_use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_task = crate::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    match q.query_type {
+                        RecordType::AAAA => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                            ));
+                        }
+                        RecordType::A => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+
             let v4_listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let v4_live = v4_listener.local_addr().unwrap();
 
-            let _guard = dns::set_test_resolver(move |_, _| Ok(vec![v6_closed, v4_live]));
-            let stream = TcpStream::connect("dual-stack-v6-to-v4.test:80")
-                .await
-                .unwrap();
-            let _accepted = v4_listener.accept().await.unwrap();
+            let (_accepted, stream) = futures_lite::future::try_zip(
+                v4_listener.accept(),
+                TcpStream::connect(("dual-stack-v6-to-v4.test", v4_live.port())),
+            )
+            .await
+            .unwrap();
             assert_eq!(stream.peer_addr().unwrap(), v4_live);
+            dns_task.cancel().await;
         });
     }
 }

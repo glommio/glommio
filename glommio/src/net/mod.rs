@@ -217,7 +217,7 @@ mod tcp_socket;
 mod udp_socket;
 mod unix;
 pub use self::{
-    dns::{lookup_host, ToSocketAddrs},
+    dns::{lookup_host, DnsConfig, ToSocketAddrs},
     stream::{Buffered, NonBuffered, OwnedRxBuf, Preallocated, RxBuf},
     tcp_socket::{
         AcceptedTcpStream, TcpConnector, TcpKeepalive, TcpListener, TcpListenerBuilder,

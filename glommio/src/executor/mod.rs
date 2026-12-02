@@ -1157,6 +1157,8 @@ pub struct LocalExecutorBuilder {
     /// Receive buffers lent to the kernel for multishot receive
     recv_buffers: RecvBuffers,
     on_unobserved_panic: UnobservedPanic,
+    /// Configuration for this executor's native asynchronous DNS resolver
+    dns_config: crate::net::DnsConfig,
 }
 
 impl LocalExecutorBuilder {
@@ -1178,6 +1180,7 @@ impl LocalExecutorBuilder {
             blocking_thread_pool_placement: PoolPlacement::from(placement),
             detect_stalls: None,
             recv_buffers: RecvBuffers::default(),
+            dns_config: crate::net::DnsConfig::default(),
         }
     }
 
@@ -1360,6 +1363,17 @@ impl LocalExecutorBuilder {
         self
     }
 
+    /// Configures this executor's shard-local asynchronous DNS resolver.
+    ///
+    /// Defaults to [`DnsConfig::system`](crate::net::DnsConfig::system), which
+    /// lazily loads `/etc/resolv.conf` and `/etc/hosts` on the first non-literal
+    /// hostname lookup.
+    #[must_use = "The builder must be built to be useful"]
+    pub fn dns_config(mut self, config: crate::net::DnsConfig) -> Self {
+        self.dns_config = config;
+        self
+    }
+
     /// Make a new [`LocalExecutor`] by taking ownership of the Builder, and
     /// returns a [`Result`](crate::Result) to the executor.
     /// # Examples
@@ -1385,6 +1399,7 @@ impl LocalExecutorBuilder {
                 detect_stalls: self.detect_stalls,
                 recv_buffers: self.recv_buffers,
                 on_unobserved_panic: self.on_unobserved_panic,
+                dns_config: self.dns_config,
             },
         )?;
         le.init();
@@ -1453,6 +1468,7 @@ impl LocalExecutorBuilder {
         let record_io_latencies = self.record_io_latencies;
         let blocking_thread_pool_placement = self.blocking_thread_pool_placement;
         let recv_buffers = self.recv_buffers;
+        let dns_config = self.dns_config;
 
         Builder::new()
             .name(name)
@@ -1470,6 +1486,7 @@ impl LocalExecutorBuilder {
                         detect_stalls,
                         recv_buffers,
                         on_unobserved_panic,
+                        dns_config,
                     },
                 )?;
                 le.init();
@@ -1542,6 +1559,8 @@ pub struct LocalExecutorPoolBuilder {
     handler_gen: Option<Box<dyn Fn() -> Box<dyn stall::StallDetectionHandler + 'static>>>,
     /// Receive buffers each executor lends to the kernel for multishot receive
     recv_buffers: RecvBuffers,
+    /// Configuration for each executor's shard-local asynchronous DNS resolver
+    dns_config: crate::net::DnsConfig,
 }
 
 impl fmt::Debug for LocalExecutorPoolBuilder {
@@ -1558,6 +1577,7 @@ impl fmt::Debug for LocalExecutorPoolBuilder {
                 &self.blocking_thread_pool_placement,
             )
             .field("recv_buffers", &self.recv_buffers)
+            .field("dns_config", &self.dns_config)
             .finish_non_exhaustive()
     }
 }
@@ -1581,6 +1601,7 @@ impl LocalExecutorPoolBuilder {
             blocking_thread_pool_placement: placement.shrink_to(1),
             handler_gen: None,
             recv_buffers: RecvBuffers::default(),
+            dns_config: crate::net::DnsConfig::default(),
         }
     }
 
@@ -1695,6 +1716,14 @@ impl LocalExecutorPoolBuilder {
         self
     }
 
+    /// Configures each executor's shard-local asynchronous DNS resolver.
+    /// See [`LocalExecutorBuilder::dns_config`].
+    #[must_use = "The builder must be built to be useful"]
+    pub fn dns_config(mut self, config: crate::net::DnsConfig) -> Self {
+        self.dns_config = config;
+        self
+    }
+
     /// Spawn a pool of [`LocalExecutor`]s in a new thread according to the
     /// [`PoolPlacement`] policy, which is `Unbound` by default.
     ///
@@ -1772,6 +1801,7 @@ impl LocalExecutorPoolBuilder {
             let detect_stalls = self.handler_gen.as_ref().map(|x| (*x.deref())());
             let recv_buffers = self.recv_buffers;
             let on_unobserved_panic = self.on_unobserved_panic.clone();
+            let dns_config = self.dns_config.clone();
             let latch = Latch::clone(latch);
 
             move || {
@@ -1789,6 +1819,7 @@ impl LocalExecutorPoolBuilder {
                             detect_stalls,
                             recv_buffers,
                             on_unobserved_panic,
+                            dns_config,
                         },
                     )?;
                     le.init();
@@ -1881,6 +1912,12 @@ pub(super) fn with_executor_context<T>(f: impl FnOnce(Option<&ExecutorContext>) 
     }
 }
 
+/// Returns a handle to the active executor's shard-local DNS resolver, or
+/// `None` if called outside [`LocalExecutor::run`].
+pub(crate) fn try_dns_resolver() -> Option<Rc<RefCell<crate::net::dns::ShardDnsResolver>>> {
+    with_executor_context(|context| context.map(|ctx| Rc::clone(&ctx.dns)))
+}
+
 pub struct LocalExecutorConfig {
     pub io_memory: usize,
     pub ring_depth: usize,
@@ -1892,6 +1929,7 @@ pub struct LocalExecutorConfig {
     pub(crate) recv_buffers: RecvBuffers,
     /// What to do with a blocking panic no task is waiting for.
     pub on_unobserved_panic: UnobservedPanic,
+    pub(crate) dns_config: crate::net::DnsConfig,
 }
 
 /// Single-threaded executor.
@@ -1979,7 +2017,6 @@ impl LocalExecutor {
         cpu_binding: Option<impl IntoIterator<Item = usize>>,
         mut config: LocalExecutorConfig,
     ) -> Result<LocalExecutor> {
-        crate::net::dns::record_initial_affinity();
         let blocking_thread =
             BlockingThreadPool::new(config.thread_pool_placement, notifier.clone())?;
 
@@ -2000,10 +2037,14 @@ impl LocalExecutor {
             blocking_thread,
             config.recv_buffers,
         )?);
+        let dns = Rc::new(RefCell::new(crate::net::dns::ShardDnsResolver::new(
+            config.dns_config,
+        )));
         let tasks = Rc::new(TaskRegistry::new(WeakExecutorContext::new(
             id,
             &queues,
             &reactor,
+            &dns,
             config.on_unobserved_panic.clone(),
         )));
         trace!(id = id, "Creating executor");
@@ -2013,6 +2054,7 @@ impl LocalExecutor {
                 tasks,
                 id,
                 reactor,
+                dns,
                 on_unobserved_panic: config.on_unobserved_panic,
             },
             stall_detector: RefCell::new(

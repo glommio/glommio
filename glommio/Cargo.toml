@@ -40,6 +40,7 @@ enclose               = "1.2"
 flume                 = { version = "0.12", features = ["async"] }
 futures-lite          = "2.6"
 glommio-macros        = { path = "../glommio-macros", version = "0.13.0", optional = true }
+hickory-proto         = { version = "0.26.4", default-features = false, features = ["std"] }
 intrusive-collections = "0.10"
 io-uring              = "0.7.14"
 lazy_static           = "1.5"
@@ -48,6 +49,7 @@ log                   = "0.4"
 nix                   = { version = "0.30", features = ["event", "fs", "ioctl", "mman", "net", "poll", "pthread", "sched", "time", "uio"] }
 pin-project           = "1.1"
 pin-project-lite      = "0.2"
+resolv-conf           = { version = "0.7.6", features = ["system"] }
 rlimit                = "0.10"
 scopeguard            = "1.2"
 signal-hook           = { version = "0.4" }

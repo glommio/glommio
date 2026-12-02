@@ -86,6 +86,19 @@ pub(crate) struct ConnectAddr {
 impl ConnectAddr {
     /// Allocates a heap-pinned `libc::sockaddr_storage` copying `addr.len()`
     /// bytes from `addr.as_ptr()`.
+    ///
+    /// # Safety
+    ///
+    /// - `libc::sockaddr_storage` is a plain C-ABI struct for which all-zero
+    ///   bytes are a valid bit pattern, so `std::mem::zeroed()` is sound.
+    /// - `addr.as_ptr()` is valid for reads of `addr.len()` bytes by the
+    ///   [`SockaddrLike`](nix::sys::socket::SockaddrLike) contract, `storage`
+    ///   is a freshly allocated distinct `Box<libc::sockaddr_storage>` whose
+    ///   size is checked to be `>= len`, and copying as `MaybeUninit<u8>`
+    ///   tolerates any padding bytes in `addr`, so `copy_nonoverlapping` is
+    ///   sound.
+    /// - `Box::into_raw` never returns a null pointer, so
+    ///   `NonNull::new_unchecked` is sound.
     pub(crate) fn new(addr: impl nix::sys::socket::SockaddrLike) -> Self {
         let len = addr.len();
         assert!(
@@ -119,6 +132,14 @@ impl fmt::Debug for ConnectAddr {
 }
 
 impl Drop for ConnectAddr {
+    /// Frees the heap-pinned `libc::sockaddr_storage` owned by this
+    /// [`ConnectAddr`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`ConnectAddr::new`] and
+    /// is never aliased or freed elsewhere; [`ConnectAddr`] is only dropped
+    /// after its owning [`Source`](super::Source) has retired from the kernel.
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.ptr.as_ptr()));

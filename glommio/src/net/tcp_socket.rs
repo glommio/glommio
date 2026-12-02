@@ -3,7 +3,11 @@
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
-use super::stream::GlommioStream;
+use super::{
+    dns::{self, SingleOrMany},
+    stream::GlommioStream,
+    ToSocketAddrs as AsyncToSocketAddrs,
+};
 use crate::{
     net::{
         stream::{Buffered, NonBuffered, Preallocated, RxBuf},
@@ -11,6 +15,7 @@ use crate::{
     },
     reactor::Reactor,
     sys::Source,
+    timer::Timer,
     GlommioError,
 };
 use futures_lite::{
@@ -21,12 +26,14 @@ use futures_lite::{
 };
 use nix::sys::socket::SockaddrStorage;
 use pin_project_lite::pin_project;
+use smallvec::SmallVec;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     cell::RefCell,
+    future::Future,
     io::{self, IoSlice},
     mem::MaybeUninit,
-    net::{self, Shutdown, SocketAddr, ToSocketAddrs},
+    net::{self, Shutdown, SocketAddr, ToSocketAddrs as StdToSocketAddrs},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
@@ -34,7 +41,7 @@ use std::{
     pin::Pin,
     rc::{Rc, Weak},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::Result;
@@ -162,10 +169,7 @@ pub(crate) fn validate_tcp_keepalive(
         })
     };
 
-    let time = keepalive
-        .time
-        .map(|d| parse_secs(d, "time"))
-        .transpose()?;
+    let time = keepalive.time.map(|d| parse_secs(d, "time")).transpose()?;
     let interval = keepalive
         .interval
         .map(|d| parse_secs(d, "interval"))
@@ -434,7 +438,7 @@ impl TcpListenerBuilder {
     ///
     /// The socket is non-blocking whatever the options, since an accept is
     /// first tried directly and a blocking one would park the executor.
-    pub fn bind<A: ToSocketAddrs>(&self, addr: A) -> Result<TcpListener> {
+    pub fn bind<A: StdToSocketAddrs>(&self, addr: A) -> Result<TcpListener> {
         if let Some(keepalive) = self.keepalive {
             validate_tcp_keepalive(keepalive)?;
         }
@@ -520,7 +524,7 @@ impl TcpListener {
     ///     println!("Listening on {}", listener.local_addr().unwrap());
     /// });
     /// ```
-    pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<TcpListener> {
+    pub fn bind<A: StdToSocketAddrs>(addr: A) -> Result<TcpListener> {
         TcpListenerBuilder::new().bind(addr)
     }
 
@@ -915,6 +919,18 @@ impl TcpStream<NonBuffered> {
     }
 }
 
+/// RFC 8305 §5 default connection attempt delay between staggered Happy
+/// Eyeballs attempts.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// RFC 8305 §5 minimum connection attempt delay when scaling down for short
+/// caller-supplied connect timeouts.
+const MIN_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+
+/// Upper bound on simultaneous in-flight connect sockets per Happy Eyeballs
+/// call so large DNS answers cannot exhaust file descriptors.
+const MAX_IN_FLIGHT_CONNECTS: usize = 8;
+
 fn make_tcp_socket(addr: &SocketAddr) -> io::Result<Socket> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
@@ -925,8 +941,412 @@ fn make_tcp_socket(addr: &SocketAddr) -> io::Result<Socket> {
     Ok(socket)
 }
 
+fn timed_out_error() -> io::Error {
+    io::Error::from_raw_os_error(libc::ETIMEDOUT)
+}
+
+fn empty_addr_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "could not resolve to any addresses",
+    )
+}
+
+/// Distinguishes per-address socket creation failures (which should fail over
+/// to other resolved addresses, such as `EAFNOSUPPORT` on an IPv4-only host
+/// trying an IPv6 address) from local socket option errors (which should fail
+/// immediately without retrying).
+enum SocketPrepError {
+    PerAddress(io::Error),
+    Config(io::Error),
+}
+
+/// Interleaves IPv6 and IPv4 addresses per RFC 8305 §4 (`First Address Family
+/// Count = 1`), preserving relative order within each address family and
+/// starting with the family of `addrs[0]`.
+fn interleave_addresses(addrs: SmallVec<[SocketAddr; 4]>) -> SmallVec<[SocketAddr; 4]> {
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let first_is_v6 = addrs[0].is_ipv6();
+    let mut primary: SmallVec<[SocketAddr; 4]> = SmallVec::new();
+    let mut secondary: SmallVec<[SocketAddr; 4]> = SmallVec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == first_is_v6 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut out = SmallVec::with_capacity(primary.len() + secondary.len());
+    let max_len = primary.len().max(secondary.len());
+    for i in 0..max_len {
+        if let Some(&addr) = primary.get(i) {
+            out.push(addr);
+        }
+        if let Some(&addr) = secondary.get(i) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Computes the Happy Eyeballs stagger delay for a multi-address connect:
+/// 250ms by default per RFC 8305, scaled down to `min(250ms, rem / 2)`
+/// (clamped at 10ms) for short total deadlines so fallback addresses still get
+/// a chance before the budget expires.
+fn happy_eyeballs_stagger(remaining_budget: Option<Duration>) -> Duration {
+    match remaining_budget {
+        Some(rem) => (rem / 2)
+            .min(CONNECTION_ATTEMPT_DELAY)
+            .max(MIN_CONNECTION_ATTEMPT_DELAY),
+        None => CONNECTION_ATTEMPT_DELAY,
+    }
+}
+
+async fn resolve_with_deadline<A: AsyncToSocketAddrs>(
+    addr: A,
+    deadline: Option<Instant>,
+) -> Result<dns::ResolvedAddrs> {
+    let mut resolve_fut = dns::resolve_addrs(&addr);
+    let Some(dl) = deadline else {
+        return Ok(resolve_fut.await?);
+    };
+
+    let mut timer: Option<Timer> = None;
+    poll_fn(|cx| {
+        if let Poll::Ready(res) = Pin::new(&mut resolve_fut).poll(cx) {
+            return Poll::Ready(res.map_err(GlommioError::from));
+        }
+        let timer = match timer.as_mut() {
+            Some(timer) => timer,
+            None => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Poll::Ready(Err(timed_out_error().into()));
+                };
+                if rem.is_zero() {
+                    return Poll::Ready(Err(timed_out_error().into()));
+                }
+                timer.insert(Timer::new(rem))
+            }
+        };
+        if Pin::new(timer).poll(cx).is_ready() {
+            return Poll::Ready(Err(timed_out_error().into()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Options for opening an outbound [`TcpStream`], for when the defaults of
+/// [`TcpStream::connect`] do not fit.
+///
+/// The builder holds no address, so one value can be copied and reused across
+/// connections and executors. Socket options configured here are applied to
+/// the socket before `IORING_OP_CONNECT` runs (for example so `IP_TTL` takes
+/// effect on the initial `SYN` packet).
+///
+/// Connections resolve hostnames asynchronously off-core via
+/// [`ToSocketAddrs`](crate::net::ToSocketAddrs) and race multiple resolved
+/// addresses using RFC 8305 Happy Eyeballs.
+///
+/// # Examples
+///
+/// ```no_run
+/// use glommio::{
+///     net::{TcpConnector, TcpKeepalive},
+///     LocalExecutor,
+/// };
+/// use std::time::Duration;
+///
+/// let ex = LocalExecutor::default();
+/// ex.run(async {
+///     let connector = TcpConnector::new()
+///         .timeout(Some(Duration::from_secs(5)))
+///         .nodelay(true)
+///         .keepalive(Some(
+///             TcpKeepalive::new()
+///                 .with_time(Duration::from_secs(60))
+///                 .with_interval(Duration::from_secs(10))
+///                 .with_retries(5),
+///         ));
+///     let _stream = connector.connect("127.0.0.1:10000").await.unwrap();
+/// });
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnector {
+    timeout: Option<Duration>,
+    nodelay: Option<bool>,
+    keepalive: Option<TcpKeepalive>,
+    ttl: Option<u32>,
+}
+
+impl TcpConnector {
+    /// Creates a connector with the defaults of [`TcpStream::connect`].
+    #[must_use = "the builder does nothing until it is connected"]
+    pub const fn new() -> Self {
+        Self {
+            timeout: None,
+            nodelay: None,
+            keepalive: None,
+            ttl: None,
+        }
+    }
+
+    /// Sets the total timeout covering DNS resolution and all connection
+    /// attempts.
+    ///
+    /// Passing `Some(Duration::ZERO)` causes [`connect`](Self::connect) to
+    /// fail immediately with [`io::ErrorKind::InvalidInput`]. Timed-out
+    /// connects fail with [`GlommioError::IoError`] of kind
+    /// [`io::ErrorKind::TimedOut`].
+    #[must_use = "the builder does nothing until it is connected"]
+    pub const fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets `TCP_NODELAY` on the socket before connecting.
+    #[must_use = "the builder does nothing until it is connected"]
+    pub const fn nodelay(mut self, nodelay: bool) -> Self {
+        self.nodelay = Some(nodelay);
+        self
+    }
+
+    /// Sets or clears TCP keepalive parameters applied to the socket before
+    /// connecting.
+    #[must_use = "the builder does nothing until it is connected"]
+    pub const fn keepalive(mut self, keepalive: Option<TcpKeepalive>) -> Self {
+        self.keepalive = keepalive;
+        self
+    }
+
+    /// Sets `IP_TTL` on the socket before connecting so even the initial
+    /// `SYN` packet carries this TTL.
+    #[must_use = "the builder does nothing until it is connected"]
+    pub const fn ttl(mut self, ttl: u32) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    fn make_configured_socket(
+        &self,
+        addr: &SocketAddr,
+    ) -> std::result::Result<Socket, SocketPrepError> {
+        let socket = make_tcp_socket(addr).map_err(SocketPrepError::PerAddress)?;
+        if let Some(ttl) = self.ttl {
+            socket.set_ttl_v4(ttl).map_err(SocketPrepError::Config)?;
+        }
+        if let Some(nodelay) = self.nodelay {
+            socket
+                .set_tcp_nodelay(nodelay)
+                .map_err(SocketPrepError::Config)?;
+        }
+        if let Some(keepalive) = self.keepalive {
+            set_tcp_keepalive(socket.as_fd(), Some(keepalive)).map_err(SocketPrepError::Config)?;
+        }
+        Ok(socket)
+    }
+
+    fn start_connect_attempt(
+        &self,
+        reactor: &Reactor,
+        addr: SocketAddr,
+    ) -> std::result::Result<Source, SocketPrepError> {
+        let socket = self.make_configured_socket(&addr)?;
+        Ok(reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr)))
+    }
+
+    /// Opens a TCP connection to `addr` with these options.
+    ///
+    /// Hostnames are resolved asynchronously off-core. When `addr` resolves to
+    /// multiple addresses, they are interleaved by address family and tried
+    /// using RFC 8305 Happy Eyeballs; the first connection to complete wins
+    /// and all losing attempts are cancelled cleanly without closing any FD
+    /// while its `IORING_OP_CONNECT` is in flight.
+    pub async fn connect<A: AsyncToSocketAddrs>(&self, addr: A) -> Result<TcpStream> {
+        if let Some(dur) = self.timeout {
+            if dur.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot set a 0 duration timeout",
+                )
+                .into());
+            }
+        }
+        if let Some(keepalive) = self.keepalive {
+            validate_tcp_keepalive(keepalive)?;
+        }
+
+        let deadline = self.timeout.and_then(|dur| Instant::now().checked_add(dur));
+        let resolved = resolve_with_deadline(addr, deadline).await?;
+        let reactor = crate::executor().reactor();
+
+        match resolved.into_single_or_many() {
+            SingleOrMany::Empty => Err(empty_addr_error().into()),
+            SingleOrMany::One(addr) => {
+                let socket = match self.make_configured_socket(&addr) {
+                    Ok(socket) => socket,
+                    Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
+                        return Err(err.into());
+                    }
+                };
+                let source = match deadline {
+                    Some(dl) => {
+                        let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                            return Err(timed_out_error().into());
+                        };
+                        if remaining.is_zero() {
+                            return Err(timed_out_error().into());
+                        }
+                        reactor.connect_owned_timeout(
+                            OwnedFd::from(socket),
+                            SockaddrStorage::from(addr),
+                            remaining,
+                        )
+                    }
+                    None => {
+                        reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr))
+                    }
+                };
+                source.collect_rw().await?;
+                let socket = Socket::from(source.take_connect_fd());
+                Ok(TcpStream {
+                    stream: GlommioStream::from(socket),
+                })
+            }
+            SingleOrMany::Many(addrs) => {
+                self.connect_happy_eyeballs(&reactor, addrs, deadline).await
+            }
+        }
+    }
+
+    async fn connect_happy_eyeballs(
+        &self,
+        reactor: &Reactor,
+        addrs: SmallVec<[SocketAddr; 4]>,
+        deadline: Option<Instant>,
+    ) -> Result<TcpStream> {
+        let addrs = interleave_addresses(addrs);
+        let remaining_budget = match deadline {
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(timed_out_error().into());
+                };
+                if rem.is_zero() {
+                    return Err(timed_out_error().into());
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        let stagger = happy_eyeballs_stagger(remaining_budget);
+        let mut deadline_timer = remaining_budget.map(Timer::new);
+        let mut stagger_timer: Option<Timer> = None;
+        let mut active: SmallVec<[Source; 4]> = SmallVec::new();
+        let mut next_idx: usize = 0;
+        let mut last_err: Option<io::Error> = None;
+
+        poll_fn(|cx| loop {
+            let mut i = 0;
+            while i < active.len() {
+                match active[i].poll_collect_rw(cx) {
+                    Poll::Ready(Ok(_)) => {
+                        let winner = active.swap_remove(i);
+                        let fd = winner.take_connect_fd();
+                        active.clear();
+                        stagger_timer = None;
+                        deadline_timer = None;
+                        return Poll::Ready(Ok(TcpStream {
+                            stream: GlommioStream::from(Socket::from(fd)),
+                        }));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        last_err = Some(err);
+                        let _ = active.swap_remove(i);
+                    }
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+
+            if active.is_empty() && next_idx >= addrs.len() {
+                stagger_timer = None;
+                deadline_timer = None;
+                let err = last_err.take().unwrap_or_else(empty_addr_error);
+                return Poll::Ready(Err(err.into()));
+            }
+
+            if let Some(ref mut dl_timer) = deadline_timer {
+                if Pin::new(dl_timer).poll(cx).is_ready() {
+                    active.clear();
+                    stagger_timer = None;
+                    deadline_timer = None;
+                    return Poll::Ready(Err(timed_out_error().into()));
+                }
+            }
+
+            let mut should_launch = false;
+            if next_idx < addrs.len() && active.len() < MAX_IN_FLIGHT_CONNECTS {
+                if active.is_empty() {
+                    stagger_timer = None;
+                    should_launch = true;
+                } else if let Some(ref mut timer) = stagger_timer {
+                    if Pin::new(timer).poll(cx).is_ready() {
+                        stagger_timer = None;
+                        should_launch = true;
+                    }
+                } else {
+                    should_launch = true;
+                }
+            } else {
+                stagger_timer = None;
+            }
+
+            if should_launch {
+                let addr = addrs[next_idx];
+                next_idx += 1;
+                match self.start_connect_attempt(reactor, addr) {
+                    Ok(source) => {
+                        active.push(source);
+                        if next_idx < addrs.len() && active.len() < MAX_IN_FLIGHT_CONNECTS {
+                            stagger_timer = Some(Timer::new(stagger));
+                        } else {
+                            stagger_timer = None;
+                        }
+                        continue;
+                    }
+                    Err(SocketPrepError::PerAddress(err)) => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(SocketPrepError::Config(err)) => {
+                        active.clear();
+                        stagger_timer = None;
+                        deadline_timer = None;
+                        return Poll::Ready(Err(err.into()));
+                    }
+                }
+            }
+
+            return Poll::Pending;
+        })
+        .await
+    }
+}
+
 impl TcpStream {
     /// Creates a TCP connection to the specified address.
+    ///
+    /// Hostnames are resolved asynchronously off-core via
+    /// [`ToSocketAddrs`](crate::net::ToSocketAddrs), while IP literals and
+    /// typed socket addresses resolve immediately without allocating or
+    /// touching background threads. When `addr` resolves to multiple
+    /// addresses, connections are attempted using RFC 8305 Happy Eyeballs.
+    ///
+    /// To configure socket options (such as `TCP_NODELAY`, `SO_KEEPALIVE`, or
+    /// `IP_TTL`) before connecting, use [`TcpConnector`].
     ///
     /// # Examples
     ///
@@ -938,23 +1358,12 @@ impl TcpStream {
     ///     TcpStream::connect("127.0.0.1:10000").await.unwrap();
     /// })
     /// ```
-    pub async fn connect<A: ToSocketAddrs>(addr: A) -> Result<TcpStream> {
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("empty address"))?;
-        let socket = make_tcp_socket(&addr)?;
-        let reactor = crate::executor().reactor();
-        let source = reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr));
-        source.collect_rw().await?;
-        let socket = Socket::from(source.take_connect_fd());
-
-        Ok(TcpStream {
-            stream: GlommioStream::from(socket),
-        })
+    pub async fn connect<A: AsyncToSocketAddrs>(addr: A) -> Result<TcpStream> {
+        TcpConnector::new().connect(addr).await
     }
 
-    /// Creates a TCP connection to the specified address with a timeout.
+    /// Creates a TCP connection to the specified address with a total timeout
+    /// covering both asynchronous DNS resolution and all connection attempts.
     ///
     /// It is an error to pass a zero `Duration` to this function.
     ///
@@ -975,36 +1384,14 @@ impl TcpStream {
     ///         .unwrap();
     /// })
     /// ```
-    pub async fn connect_timeout<A: ToSocketAddrs>(
+    pub async fn connect_timeout<A: AsyncToSocketAddrs>(
         addr: A,
         duration: Duration,
     ) -> Result<TcpStream> {
-        if duration.as_secs() == 0 && duration.subsec_nanos() == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot set a 0 duration timeout",
-            )
-            .into());
-        }
-
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("empty address"))?;
-        let socket = make_tcp_socket(&addr)?;
-        let reactor = crate::executor().reactor();
-        let source = reactor.connect_owned_timeout(
-            OwnedFd::from(socket),
-            SockaddrStorage::from(addr),
-            duration,
-        );
-
-        source.collect_rw().await?;
-        let socket = Socket::from(source.take_connect_fd());
-
-        Ok(TcpStream {
-            stream: GlommioStream::from(socket),
-        })
+        TcpConnector::new()
+            .timeout(Some(duration))
+            .connect(addr)
+            .await
     }
 
     /// Creates a buffered TCP connection with default receive buffer.
@@ -5101,6 +5488,292 @@ mod tests {
                 .keepalive(Some(TcpKeepalive::new().with_retries(0)))
                 .bind("127.0.0.1:0");
             assert!(bad.is_err());
+        });
+    }
+
+    /// RFC 8305 §4 interleaving alternates opposite address families starting
+    /// with the first address's family while preserving intra-family order.
+    #[test]
+    fn happy_eyeballs_interleaves_address_families() {
+        let v6_a: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:80".parse().unwrap();
+        let v6_c: SocketAddr = "[2001:db8::3]:80".parse().unwrap();
+        let v4_a: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let v4_b: SocketAddr = "192.0.2.2:80".parse().unwrap();
+
+        assert_eq!(
+            interleave_addresses(smallvec::smallvec![v6_a, v6_b, v6_c, v4_a, v4_b]).as_slice(),
+            &[v6_a, v4_a, v6_b, v4_b, v6_c]
+        );
+        assert_eq!(
+            interleave_addresses(smallvec::smallvec![v4_a, v4_b, v6_a]).as_slice(),
+            &[v4_a, v6_a, v4_b]
+        );
+        assert_eq!(
+            interleave_addresses(smallvec::smallvec![v4_a, v4_b]).as_slice(),
+            &[v4_a, v4_b]
+        );
+        assert_eq!(
+            interleave_addresses(smallvec::smallvec![v6_a]).as_slice(),
+            &[v6_a]
+        );
+        assert!(interleave_addresses(SmallVec::new()).is_empty());
+
+        assert_eq!(happy_eyeballs_stagger(None), Duration::from_millis(250));
+        assert_eq!(
+            happy_eyeballs_stagger(Some(Duration::from_secs(5))),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            happy_eyeballs_stagger(Some(Duration::from_millis(200))),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            happy_eyeballs_stagger(Some(Duration::from_millis(10))),
+            Duration::from_millis(10)
+        );
+    }
+
+    /// Allocates an unbound loopback port that immediately refuses connects.
+    fn closed_loopback_addr() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// Multi-address connect immediately fails over past a refused address
+    /// without waiting for the 250ms Happy Eyeballs stagger delay.
+    #[test]
+    fn tcp_connect_fails_over_immediately_on_connection_refused() {
+        test_executor!(async move {
+            let refused = closed_loopback_addr();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live = listener.local_addr().unwrap();
+
+            let start = Instant::now();
+            let addrs: &[SocketAddr] = &[refused, live];
+            let stream = TcpStream::connect(addrs).await.unwrap();
+            let elapsed = start.elapsed();
+            let _accepted = listener.accept().await.unwrap();
+
+            assert_eq!(stream.peer_addr().unwrap(), live);
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "failover after ECONNREFUSED waited {elapsed:?} instead of retrying immediately"
+            );
+        });
+    }
+
+    /// Multi-address Happy Eyeballs races past a blackholed first address and
+    /// connects to a healthy fallback address once the stagger delay fires.
+    #[test]
+    fn tcp_connect_happy_eyeballs_races_past_blackholed_address() {
+        test_executor!(async move {
+            let blackholed: SocketAddr = "10.255.255.1:80".parse().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live = listener.local_addr().unwrap();
+
+            let _guard = dns::set_test_resolver(move |_, _| Ok(vec![blackholed, live]));
+            let stream =
+                TcpStream::connect_timeout("dualstack.test:80", Duration::from_millis(600))
+                    .await
+                    .unwrap();
+            let _accepted = listener.accept().await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), live);
+        });
+    }
+
+    /// When every resolved address fails with `ConnectionRefused` before the
+    /// timeout expires, `connect_timeout` returns `ConnectionRefused`
+    /// immediately rather than waiting for the timeout.
+    #[test]
+    fn tcp_connect_all_failed_preserves_last_error() {
+        test_executor!(async move {
+            let r1 = closed_loopback_addr();
+            let r2 = closed_loopback_addr();
+            let start = Instant::now();
+            let err = TcpStream::connect_timeout(&[r1, r2][..], Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            let io_err: io::Error = err.into();
+            assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
+            assert!(start.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    /// `connect_timeout` bounds slow/blackholed DNS resolution with
+    /// `GlommioError::IoError(ETIMEDOUT)`, guards `Duration::MAX` without
+    /// panicking, and rejects `Duration::ZERO` before touching DNS.
+    #[test]
+    fn tcp_connect_timeout_bounds_dns_and_handles_edge_durations() {
+        test_executor!(async move {
+            let dns_calls = Arc::new(AtomicUsize::new(0));
+            {
+                let _guard = dns::set_test_resolver({
+                    let dns_calls = Arc::clone(&dns_calls);
+                    move |_, _| {
+                        dns_calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(400));
+                        Ok(vec!["127.0.0.1:1".parse().unwrap()])
+                    }
+                });
+
+                let zero_err = TcpStream::connect_timeout("zero.test:80", Duration::ZERO)
+                    .await
+                    .unwrap_err();
+                let zero_io: io::Error = zero_err.into();
+                assert_eq!(zero_io.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(dns_calls.load(Ordering::SeqCst), 0);
+
+                let start = Instant::now();
+                let err = TcpStream::connect_timeout("slowdns.test:80", Duration::from_millis(60))
+                    .await
+                    .unwrap_err();
+                let elapsed = start.elapsed();
+                match err {
+                    GlommioError::IoError(ref io_err) => {
+                        assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                        assert_eq!(io_err.raw_os_error(), Some(libc::ETIMEDOUT));
+                    }
+                    other => panic!("expected GlommioError::IoError(TimedOut), got {other:?}"),
+                }
+                assert!(
+                    elapsed < Duration::from_millis(300),
+                    "DNS timeout took {elapsed:?}"
+                );
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _stream = TcpStream::connect_timeout(addr, Duration::MAX)
+                .await
+                .unwrap();
+            let _accepted = listener.accept().await.unwrap();
+        });
+    }
+
+    /// `connect_timeout` shares a single deadline across DNS resolution and
+    /// the subsequent connect attempt.
+    #[test]
+    fn tcp_connect_timeout_shares_total_budget_across_dns_and_connect() {
+        test_executor!(async move {
+            let blackholed: SocketAddr = "10.255.255.1:80".parse().unwrap();
+            let _guard = dns::set_test_resolver(move |_, _| {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(vec![blackholed])
+            });
+
+            let start = Instant::now();
+            let err = TcpStream::connect_timeout("budget.test:80", Duration::from_millis(160))
+                .await
+                .unwrap_err();
+            let elapsed = start.elapsed();
+            match err {
+                GlommioError::IoError(ref io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                }
+                other => panic!("expected TimedOut, got {other:?}"),
+            }
+            assert!(
+                elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(240),
+                "expected shared ~160ms total budget, elapsed {elapsed:?}"
+            );
+        });
+    }
+
+    /// `TcpConnector` applies `nodelay`, `ttl`, `keepalive`, and `timeout`
+    /// before connecting, is reusable across calls, and fails fast on invalid
+    /// configuration before touching DNS.
+    #[test]
+    fn tcp_connector_applies_options_and_is_reusable() {
+        test_executor!(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ka = TcpKeepalive::new()
+                .with_time(Duration::from_secs(50))
+                .with_interval(Duration::from_secs(12))
+                .with_retries(3);
+
+            let connector = TcpConnector::new()
+                .timeout(Some(Duration::from_secs(5)))
+                .nodelay(true)
+                .ttl(77)
+                .keepalive(Some(ka));
+
+            for _ in 0..2 {
+                let stream = connector.connect(addr).await.unwrap();
+                let _accepted = listener.accept().await.unwrap();
+                assert!(stream.nodelay().unwrap());
+                assert_eq!(stream.ttl().unwrap(), 77);
+                assert_eq!(stream.keepalive().unwrap(), Some(ka));
+            }
+
+            let dns_calls = Arc::new(AtomicUsize::new(0));
+            let _guard = dns::set_test_resolver({
+                let dns_calls = Arc::clone(&dns_calls);
+                move |_, _| {
+                    dns_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![addr])
+                }
+            });
+            let bad_ka = TcpConnector::new()
+                .keepalive(Some(TcpKeepalive::new().with_retries(0)))
+                .connect("never-resolved.test:80")
+                .await
+                .unwrap_err();
+            let bad_io: io::Error = bad_ka.into();
+            assert_eq!(bad_io.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(dns_calls.load(Ordering::SeqCst), 0);
+
+            let bad_ttl = TcpConnector::new()
+                .ttl(0)
+                .connect(&[addr, addr][..])
+                .await
+                .unwrap_err();
+            let bad_ttl_io: io::Error = bad_ttl.into();
+            assert_eq!(bad_ttl_io.kind(), io::ErrorKind::InvalidInput);
+        });
+    }
+
+    /// Dropping a multi-address Happy Eyeballs connect future while multiple
+    /// attempts are in flight cancels every attempt cleanly without leaking
+    /// file descriptors or racing `close(fd)` against `IORING_OP_CONNECT`.
+    #[test]
+    fn tcp_connect_happy_eyeballs_drop_cancels_cleanly_without_fd_leak() {
+        test_executor!(async move {
+            let blackholed_a: SocketAddr = "10.255.255.1:80".parse().unwrap();
+            let blackholed_b: SocketAddr = "10.255.255.2:80".parse().unwrap();
+            let addrs: &[SocketAddr] = &[blackholed_a, blackholed_b];
+
+            for _ in 0..8 {
+                let mut fut = Box::pin(TcpStream::connect_timeout(addrs, Duration::from_secs(10)));
+                assert!(futures_lite::future::poll_once(&mut fut).await.is_none());
+                Timer::new(Duration::from_millis(5)).await;
+                drop(fut);
+            }
+            Timer::new(Duration::from_millis(20)).await;
+        });
+    }
+
+    /// When a hostname resolves to an unavailable IPv6 loopback address ahead
+    /// of a listening IPv4 loopback address, Happy Eyeballs connects over
+    /// IPv4 cleanly.
+    #[test]
+    fn tcp_connect_dual_stack_v6_failover_to_v4() {
+        test_executor!(async move {
+            let v6_closed: SocketAddr = if let Ok(v6_l) = std::net::TcpListener::bind("[::1]:0") {
+                v6_l.local_addr().unwrap()
+            } else {
+                "[::1]:1".parse().unwrap()
+            };
+            let v4_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let v4_live = v4_listener.local_addr().unwrap();
+
+            let _guard = dns::set_test_resolver(move |_, _| Ok(vec![v6_closed, v4_live]));
+            let stream = TcpStream::connect("dual-stack-v6-to-v4.test:80")
+                .await
+                .unwrap();
+            let _accepted = v4_listener.accept().await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), v4_live);
         });
     }
 }

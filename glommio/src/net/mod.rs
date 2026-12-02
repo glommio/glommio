@@ -220,8 +220,8 @@ pub use self::{
     dns::{lookup_host, ToSocketAddrs},
     stream::{Buffered, NonBuffered, OwnedRxBuf, Preallocated, RxBuf},
     tcp_socket::{
-        AcceptedTcpStream, TcpKeepalive, TcpListener, TcpListenerBuilder, TcpReadHalf, TcpStream,
-        TcpWriteHalf,
+        AcceptedTcpStream, TcpConnector, TcpKeepalive, TcpListener, TcpListenerBuilder,
+        TcpReadHalf, TcpStream, TcpWriteHalf,
     },
     udp_socket::UdpSocket,
     unix::{

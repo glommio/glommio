@@ -53,8 +53,7 @@ fn reset_worker_affinity() {
 fn reset_worker_affinity() {}
 
 #[cfg(test)]
-pub(crate) type TestResolver =
-    Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+pub(crate) type TestResolver = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
@@ -366,13 +365,21 @@ pub enum ResolvedAddrs {
     Many(std::vec::IntoIter<SocketAddr>),
 }
 
+/// Classification used by TCP connect paths to bypass multi-address racing
+/// completely when resolution yields zero or one address.
+pub(crate) enum SingleOrMany {
+    Empty,
+    One(SocketAddr),
+    Many(SmallVec<[SocketAddr; 4]>),
+}
+
 impl ResolvedAddrs {
     pub(crate) fn from_slice(addrs: &[SocketAddr]) -> Self {
         match addrs {
             [] => Self::Empty,
             [one] => Self::One(Some(*one)),
             slice if slice.len() <= 4 => Self::Small(SmallVec::from_slice(slice).into_iter()),
-            slice => Self::Many(slice.to_vec().into_iter()),
+            slice => Self::Many(Vec::from(slice).into_iter()),
         }
     }
 
@@ -381,6 +388,24 @@ impl ResolvedAddrs {
             0 => Self::Empty,
             1 => Self::One(addrs.pop()),
             _ => Self::Many(addrs.into_iter()),
+        }
+    }
+
+    pub(crate) fn into_single_or_many(self) -> SingleOrMany {
+        match self {
+            Self::Empty => SingleOrMany::Empty,
+            Self::One(Some(addr)) => SingleOrMany::One(addr),
+            Self::One(None) => SingleOrMany::Empty,
+            Self::Small(mut iter) => match iter.len() {
+                0 => SingleOrMany::Empty,
+                1 => SingleOrMany::One(iter.next().unwrap()),
+                _ => SingleOrMany::Many(iter.collect()),
+            },
+            Self::Many(mut iter) => match iter.len() {
+                0 => SingleOrMany::Empty,
+                1 => SingleOrMany::One(iter.next().unwrap()),
+                _ => SingleOrMany::Many(iter.collect()),
+            },
         }
     }
 }
@@ -540,21 +565,24 @@ impl Future for ResolveFuture {
                     }
                 },
                 ResolveState::Wait { slot } => {
-                    let result = {
+                    let (result, old_waker) = {
                         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(res) = state.result.take() {
-                            Some(res)
+                            (Some(res), None)
                         } else {
-                            if state
+                            let old = if state
                                 .waker
                                 .as_ref()
                                 .is_none_or(|existing| !existing.will_wake(cx.waker()))
                             {
-                                state.waker = Some(cx.waker().clone());
-                            }
-                            None
+                                state.waker.replace(cx.waker().clone())
+                            } else {
+                                None
+                            };
+                            (None, old)
                         }
                     };
+                    drop(old_waker);
                     match result {
                         Some(res) => {
                             this.state = ResolveState::Done;
@@ -732,6 +760,10 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> Result<impl Iterator<Item
     Ok(addr.resolve().await?)
 }
 
+pub(crate) fn resolve_addrs<A: ToSocketAddrs>(addr: &A) -> ResolveFuture {
+    addr.resolve()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{sealed::Sealed, *};
@@ -755,14 +787,15 @@ mod tests {
 
         let check = |fut: ResolveFuture, expected: &[SocketAddr]| {
             let mut fut = fut;
-            let got: Vec<_> = futures_lite::future::block_on(&mut fut)
-                .unwrap()
-                .collect();
+            let got: Vec<_> = futures_lite::future::block_on(&mut fut).unwrap().collect();
             assert_eq!(got, expected);
         };
 
         check(v4.resolve(), &[v4]);
-        check(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080).resolve(), &[v4]);
+        check(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080).resolve(),
+            &[v4],
+        );
         check(
             SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8080, 0, 0).resolve(),
             &[v6],
@@ -844,9 +877,8 @@ mod tests {
         };
 
         let follow_up_fut = {
-            let _guard = set_test_resolver(|_, port| {
-                Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
-            });
+            let _guard =
+                set_test_resolver(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
             pool.resolve("ok.test".into(), 1004)
         };
 
@@ -876,9 +908,8 @@ mod tests {
         }
 
         let after_idle_fut = {
-            let _guard = set_test_resolver(|_, port| {
-                Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
-            });
+            let _guard =
+                set_test_resolver(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
             pool.resolve("respawn.test".into(), 1005)
         };
         let got_respawn: Vec<_> = futures_lite::future::block_on(after_idle_fut)
@@ -966,9 +997,8 @@ mod tests {
                     let _guard = set_test_resolver({
                         let seen = Arc::clone(&seen);
                         move |_, port| {
-                            let aff =
-                                nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
-                                    .unwrap();
+                            let aff = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
+                                .unwrap();
                             let count = (0..nix::sched::CpuSet::count())
                                 .filter(|&cpu| aff.is_set(cpu).unwrap())
                                 .count();

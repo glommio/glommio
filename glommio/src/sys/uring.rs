@@ -5908,11 +5908,11 @@ mod tests {
     /// Returns the `(st_dev, st_ino)` identity of an open file descriptor, or
     /// `None` if `fd` is closed. Comparing identities instead of bare openness
     /// stays deterministic even when parallel tests reuse a closed FD number.
-    fn fd_identity(fd: RawFd) -> Option<(u64, u64)> {
+    fn fd_identity(fd: RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
         if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
             let stat = unsafe { stat.assume_init() };
-            Some((stat.st_dev as u64, stat.st_ino as u64))
+            Some((stat.st_dev, stat.st_ino))
         } else {
             None
         }

@@ -57,9 +57,17 @@ use crate::Result;
 ///
 /// Any parameter left unset (`None`) preserves the socket's existing kernel
 /// setting (the OS default on a fresh socket). Linux enforces whole-second
-/// granularity for `TCP_KEEPIDLE` and `TCP_KEEPINTVL`, rejecting values below
-/// 1 second or above the kernel's configured limits with `EINVAL`
-/// ([`io::ErrorKind::InvalidInput`]).
+/// granularity for `TCP_KEEPIDLE` and `TCP_KEEPINTVL`, truncating sub-second
+/// parts and rejecting values below 1 second or above the kernel's configured
+/// limits with `EINVAL` ([`io::ErrorKind::InvalidInput`]).
+///
+/// Querying a socket back via [`TcpStream::keepalive`],
+/// [`TcpWriteHalf::keepalive`], or [`TcpListener::keepalive`] reads the
+/// socket's active kernel values when `SO_KEEPALIVE` is enabled: any field
+/// left unset (`None`) when enabling keepalive is reported as the kernel's
+/// current default (or prior socket value), and sub-second durations passed to
+/// [`with_time`](Self::with_time) or [`with_interval`](Self::with_interval)
+/// are read back truncated to whole seconds.
 ///
 /// # Examples
 ///
@@ -444,6 +452,28 @@ impl TcpListenerBuilder {
     /// `listen(2)`, inherited by every connection accepted from it on Linux.
     ///
     /// Off (`None`) by default.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{
+    ///     net::{TcpKeepalive, TcpListenerBuilder},
+    ///     LocalExecutor,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let ka = TcpKeepalive::new()
+    ///         .with_time(Duration::from_secs(60))
+    ///         .with_interval(Duration::from_secs(10))
+    ///         .with_retries(5);
+    ///     let listener = TcpListenerBuilder::new()
+    ///         .keepalive(Some(ka))
+    ///         .bind("127.0.0.1:0")
+    ///         .unwrap();
+    ///     assert_eq!(listener.keepalive().unwrap(), Some(ka));
+    /// });
+    /// ```
     #[must_use = "the builder does nothing until it is bound"]
     pub fn keepalive(mut self, keepalive: Option<TcpKeepalive>) -> Self {
         self.keepalive = keepalive;
@@ -787,12 +817,60 @@ impl TcpListener {
     ///
     /// On Linux, connections subsequently accepted from this listener inherit
     /// these keepalive settings. Passing `None` disables `SO_KEEPALIVE`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{
+    ///     net::{TcpKeepalive, TcpListener},
+    ///     LocalExecutor,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let ka = TcpKeepalive::new()
+    ///         .with_time(Duration::from_secs(60))
+    ///         .with_interval(Duration::from_secs(10))
+    ///         .with_retries(5);
+    ///     listener.set_keepalive(Some(ka)).unwrap();
+    ///     assert_eq!(listener.keepalive().unwrap(), Some(ka));
+    ///     listener.set_keepalive(None).unwrap();
+    ///     assert_eq!(listener.keepalive().unwrap(), None);
+    /// });
+    /// ```
     pub fn set_keepalive(&self, keepalive: Option<TcpKeepalive>) -> Result<()> {
         Ok(set_tcp_keepalive(self.listener.as_fd(), keepalive)?)
     }
 
     /// Returns the active TCP keepalive configuration on this listening
     /// socket, or `None` if `SO_KEEPALIVE` is disabled.
+    ///
+    /// When `SO_KEEPALIVE` is enabled, all fields are populated from the
+    /// kernel's current `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and `TCP_KEEPCNT`
+    /// values (including OS defaults for any fields left unset, with
+    /// sub-second durations truncated to whole seconds).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{
+    ///     net::{TcpKeepalive, TcpListener},
+    ///     LocalExecutor,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     assert_eq!(listener.keepalive().unwrap(), None);
+    ///     let ka = TcpKeepalive::new()
+    ///         .with_time(Duration::from_secs(30))
+    ///         .with_interval(Duration::from_secs(5))
+    ///         .with_retries(4);
+    ///     listener.set_keepalive(Some(ka)).unwrap();
+    ///     assert_eq!(listener.keepalive().unwrap(), Some(ka));
+    /// });
+    /// ```
     pub fn keepalive(&self) -> Result<Option<TcpKeepalive>> {
         Ok(get_tcp_keepalive(self.listener.as_fd())?)
     }
@@ -946,10 +1024,6 @@ const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 /// Eyeballs attempts.
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
-/// RFC 8305 §5 minimum connection attempt delay when scaling down for short
-/// caller-supplied connect timeouts.
-const MIN_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
-
 /// Upper bound on simultaneous in-flight connect sockets per Happy Eyeballs
 /// call so large DNS answers cannot exhaust file descriptors.
 const MAX_IN_FLIGHT_CONNECTS: usize = 8;
@@ -1093,14 +1167,12 @@ impl HappyEyeballsQueue {
 }
 
 /// Computes the Happy Eyeballs stagger delay for a multi-address connect:
-/// 250ms by default per RFC 8305, scaled down to `min(250ms, rem / 2)`
-/// (clamped at 10ms) for short total deadlines so fallback addresses still get
-/// a chance before the budget expires.
+/// 250 ms by default per RFC 8305, scaled down to `min(250 ms, rem / 2)` for
+/// short remaining budgets so fallback addresses still get a chance before the
+/// deadline expires (including when `rem < 20 ms`).
 fn happy_eyeballs_stagger(remaining_budget: Option<Duration>) -> Duration {
     match remaining_budget {
-        Some(rem) => (rem / 2)
-            .min(CONNECTION_ATTEMPT_DELAY)
-            .max(MIN_CONNECTION_ATTEMPT_DELAY),
+        Some(rem) => (rem / 2).min(CONNECTION_ATTEMPT_DELAY),
         None => CONNECTION_ATTEMPT_DELAY,
     }
 }
@@ -1157,7 +1229,80 @@ type FamilyResolveFuture = Pin<Box<dyn Future<Output = io::Result<Vec<std::net::
 enum CandidateConnectOutcome {
     Connected(TcpStream),
     NotFound,
-    Error(GlommioError<()>),
+    DnsError(io::Error),
+    Fatal(GlommioError<()>),
+}
+
+enum ConnectFuture {
+    ImmediateErr(Option<Box<GlommioError<()>>>),
+    SingleUntimed(Source),
+    SingleTimed {
+        source: Source,
+        deadline: Instant,
+        timer: Option<Timer>,
+    },
+    Boxed(Pin<Box<dyn Future<Output = Result<TcpStream>>>>),
+}
+
+impl Future for ConnectFuture {
+    type Output = Result<TcpStream>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut *self {
+            Self::ImmediateErr(err) => Poll::Ready(Err(*err
+                .take()
+                .expect("ConnectFuture polled after completion"))),
+            Self::SingleUntimed(source) => match ready!(source.poll_collect_rw(cx)) {
+                Ok(_) => {
+                    let socket = Socket::from(source.take_connect_fd());
+                    Poll::Ready(Ok(TcpStream {
+                        stream: GlommioStream::from(socket),
+                    }))
+                }
+                Err(err) => Poll::Ready(Err(err.into())),
+            },
+            Self::SingleTimed {
+                source,
+                deadline,
+                timer,
+            } => {
+                if Instant::now() >= *deadline {
+                    *timer = None;
+                    return Poll::Ready(Err(timed_out_error().into()));
+                }
+                if let Poll::Ready(res) = source.poll_collect_rw(cx) {
+                    *timer = None;
+                    return match res {
+                        Ok(_) => {
+                            let socket = Socket::from(source.take_connect_fd());
+                            Poll::Ready(Ok(TcpStream {
+                                stream: GlommioStream::from(socket),
+                            }))
+                        }
+                        Err(err) => Poll::Ready(Err(err.into())),
+                    };
+                }
+                let active_timer = match timer.as_mut() {
+                    Some(active_timer) => active_timer,
+                    None => {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            return Poll::Ready(Err(timed_out_error().into()));
+                        };
+                        if rem.is_zero() {
+                            return Poll::Ready(Err(timed_out_error().into()));
+                        }
+                        timer.insert(Timer::new(rem))
+                    }
+                };
+                if Pin::new(active_timer).poll(cx).is_ready() {
+                    *timer = None;
+                    return Poll::Ready(Err(timed_out_error().into()));
+                }
+                Poll::Pending
+            }
+            Self::Boxed(fut) => fut.as_mut().poll(cx),
+        }
+    }
 }
 
 /// Validates that a pre-connect TTL / IPv6 hop-limit value lies in `1..=255`.
@@ -1264,6 +1409,28 @@ impl TcpConnector {
     ///
     /// Values outside `1..=255` fail [`connect`](Self::connect) immediately
     /// with [`io::ErrorKind::InvalidInput`] before touching DNS.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::future::try_zip;
+    /// use glommio::{
+    ///     net::{TcpConnector, TcpListener},
+    ///     LocalExecutor,
+    /// };
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (_server, client) = try_zip(
+    ///         listener.accept(),
+    ///         TcpConnector::new().ttl(64).connect(addr),
+    ///     )
+    ///     .await
+    ///     .unwrap();
+    ///     assert_eq!(client.ttl().unwrap(), 64);
+    /// });
+    /// ```
     #[must_use = "the builder does nothing until it is connected"]
     pub const fn ttl(mut self, ttl: u32) -> Self {
         self.ttl = Some(ttl);
@@ -1303,6 +1470,44 @@ impl TcpConnector {
         Ok(reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr)))
     }
 
+    fn prepare_single_connect(
+        &self,
+        addr: SocketAddr,
+        deadline: Option<Instant>,
+    ) -> Result<Source> {
+        if let Some(dl) = deadline {
+            if dl
+                .checked_duration_since(Instant::now())
+                .is_none_or(|rem| rem.is_zero())
+            {
+                return Err(timed_out_error().into());
+            }
+        }
+        let socket = match self.make_configured_socket(&addr) {
+            Ok(socket) => socket,
+            Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
+                return Err(err.into());
+            }
+        };
+        let reactor = crate::executor().reactor();
+        match deadline {
+            None => Ok(reactor.connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr))),
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(timed_out_error().into());
+                };
+                if rem.is_zero() {
+                    return Err(timed_out_error().into());
+                }
+                Ok(reactor.connect_owned_timeout(
+                    OwnedFd::from(socket),
+                    SockaddrStorage::from(addr),
+                    rem,
+                ))
+            }
+        }
+    }
+
     /// Opens a TCP connection to `addr` with these options.
     ///
     /// Hostnames are resolved natively on the executor's `io_uring` reactor
@@ -1312,158 +1517,146 @@ impl TcpConnector {
     /// block connecting to an already-resolved family. The first connection to
     /// complete wins and all losing attempts and pending queries are cancelled
     /// cleanly without closing any FD while its `IORING_OP_CONNECT` is in
-    /// flight.
+    /// flight. If every resolved address fails to connect, the error from the
+    /// last completed attempt is returned.
     pub async fn connect<A: AsyncToSocketAddrs>(&self, addr: A) -> Result<TcpStream> {
+        let fut = (*self).prepare_connect(addr);
+        fut.await
+    }
+
+    fn prepare_connect<A: AsyncToSocketAddrs>(self, addr: A) -> ConnectFuture {
         if let Some(dur) = self.timeout {
             if dur.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot set a 0 duration timeout",
-                )
-                .into());
+                return ConnectFuture::ImmediateErr(Some(Box::new(
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot set a 0 duration timeout",
+                    )
+                    .into(),
+                )));
             }
         }
         if let Some(ttl) = self.ttl {
-            validate_ttl(ttl)?;
+            if let Err(err) = validate_ttl(ttl) {
+                return ConnectFuture::ImmediateErr(Some(Box::new(err.into())));
+            }
         }
         if let Some(keepalive) = self.keepalive {
-            validate_tcp_keepalive(keepalive)?;
+            if let Err(err) = validate_tcp_keepalive(keepalive) {
+                return ConnectFuture::ImmediateErr(Some(Box::new(err.into())));
+            }
         }
 
         let deadline = self.timeout.and_then(|dur| Instant::now().checked_add(dur));
-        let reactor = crate::executor().reactor();
+        let target = dns::resolve_addrs(&addr).into_connect_target();
+        drop(addr);
 
-        match dns::resolve_addrs(&addr).into_connect_target() {
+        match target {
             ConnectTarget::Ready(res) => {
-                let resolved = res?;
-                self.connect_resolved(&reactor, resolved, deadline).await
-            }
-            ConnectTarget::Hostname { host, port } => {
-                let plan =
-                    run_with_deadline(deadline, dns::prepare_hostname_connect(host, port)).await?;
-                match plan {
-                    HostnameConnectPlan::Immediate(resolved) => {
-                        self.connect_resolved(&reactor, resolved, deadline).await
+                let resolved = match res {
+                    Ok(resolved) => resolved,
+                    Err(err) => return ConnectFuture::ImmediateErr(Some(Box::new(err.into()))),
+                };
+                match resolved.into_single_or_many() {
+                    SingleOrMany::Empty => {
+                        ConnectFuture::ImmediateErr(Some(Box::new(empty_addr_error().into())))
                     }
-                    HostnameConnectPlan::Network {
-                        resolver,
-                        cfg,
-                        root_name,
-                        candidates,
-                        host,
-                        port,
-                    } => {
-                        for candidate in candidates {
-                            if candidate != root_name {
-                                if let Some(resolved) = cfg.lookup_hosts(&candidate, port) {
-                                    return self
-                                        .connect_resolved(&reactor, resolved, deadline)
-                                        .await;
-                                }
-                            }
-                            match self
-                                .connect_candidate_incremental(
-                                    &reactor, &resolver, &cfg, &candidate, port, deadline,
-                                )
-                                .await
-                            {
-                                CandidateConnectOutcome::Connected(stream) => return Ok(stream),
-                                CandidateConnectOutcome::NotFound => continue,
-                                CandidateConnectOutcome::Error(err) => return Err(err),
-                            }
-                        }
-                        Err(io::Error::other(format!(
-                            "failed to lookup address information for {host}"
-                        ))
-                        .into())
+                    SingleOrMany::One(addr) => match self.prepare_single_connect(addr, deadline) {
+                        Ok(source) => match deadline {
+                            None => ConnectFuture::SingleUntimed(source),
+                            Some(deadline) => ConnectFuture::SingleTimed {
+                                source,
+                                deadline,
+                                timer: None,
+                            },
+                        },
+                        Err(err) => ConnectFuture::ImmediateErr(Some(Box::new(err))),
+                    },
+                    SingleOrMany::Many(addrs) => {
+                        ConnectFuture::Boxed(Box::pin(self.connect_happy_eyeballs(addrs, deadline)))
                     }
                 }
+            }
+            ConnectTarget::Hostname { host, port } => {
+                ConnectFuture::Boxed(Box::pin(self.connect_hostname(host, port, deadline)))
+            }
+        }
+    }
+
+    async fn connect_hostname(
+        self,
+        host: String,
+        port: u16,
+        deadline: Option<Instant>,
+    ) -> Result<TcpStream> {
+        let reactor = crate::executor().reactor();
+        let plan = run_with_deadline(deadline, dns::prepare_hostname_connect(host, port)).await?;
+        match plan {
+            HostnameConnectPlan::Immediate(resolved) => {
+                self.connect_resolved(resolved, deadline).await
+            }
+            HostnameConnectPlan::Network {
+                resolver,
+                cfg,
+                root_name,
+                candidates,
+                host: _host,
+                port,
+            } => {
+                let mut remembered_dns_err: Option<io::Error> = None;
+                for candidate in candidates {
+                    if candidate != root_name {
+                        if let Some(resolved) = cfg.lookup_hosts(&candidate, port) {
+                            return self.connect_resolved(resolved, deadline).await;
+                        }
+                    }
+                    match self
+                        .connect_candidate_incremental(
+                            &reactor, &resolver, &cfg, &candidate, port, deadline,
+                        )
+                        .await
+                    {
+                        CandidateConnectOutcome::Connected(stream) => return Ok(stream),
+                        CandidateConnectOutcome::NotFound => continue,
+                        CandidateConnectOutcome::DnsError(err) => {
+                            if remembered_dns_err.is_none() {
+                                remembered_dns_err = Some(err);
+                            }
+                            continue;
+                        }
+                        CandidateConnectOutcome::Fatal(err) => return Err(err),
+                    }
+                }
+                if let Some(err) = remembered_dns_err {
+                    return Err(err.into());
+                }
+                Err(io::Error::other(dns::DnsError::NoRecords).into())
             }
         }
     }
 
     async fn connect_resolved(
-        &self,
-        reactor: &Reactor,
+        self,
         resolved: dns::ResolvedAddrs,
         deadline: Option<Instant>,
     ) -> Result<TcpStream> {
         match resolved.into_single_or_many() {
             SingleOrMany::Empty => Err(empty_addr_error().into()),
             SingleOrMany::One(addr) => {
-                if let Some(dl) = deadline {
-                    if dl
-                        .checked_duration_since(Instant::now())
-                        .is_none_or(|rem| rem.is_zero())
-                    {
-                        return Err(timed_out_error().into());
-                    }
-                }
-                let socket = match self.make_configured_socket(&addr) {
-                    Ok(socket) => socket,
-                    Err(SocketPrepError::PerAddress(err) | SocketPrepError::Config(err)) => {
-                        return Err(err.into());
-                    }
-                };
+                let source = self.prepare_single_connect(addr, deadline)?;
                 match deadline {
-                    None => {
-                        let source = reactor
-                            .connect_owned(OwnedFd::from(socket), SockaddrStorage::from(addr));
-                        source.collect_rw().await?;
-                        let socket = Socket::from(source.take_connect_fd());
-                        Ok(TcpStream {
-                            stream: GlommioStream::from(socket),
-                        })
-                    }
-                    Some(dl) => {
-                        let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                            return Err(timed_out_error().into());
-                        };
-                        if rem.is_zero() {
-                            return Err(timed_out_error().into());
+                    None => ConnectFuture::SingleUntimed(source).await,
+                    Some(deadline) => {
+                        ConnectFuture::SingleTimed {
+                            source,
+                            deadline,
+                            timer: None,
                         }
-                        let source = reactor.connect_owned_timeout(
-                            OwnedFd::from(socket),
-                            SockaddrStorage::from(addr),
-                            rem,
-                        );
-                        let mut deadline_timer: Option<Timer> = None;
-                        poll_fn(|cx| {
-                            if Instant::now() >= dl {
-                                return Poll::Ready(Err(timed_out_error().into()));
-                            }
-                            if let Poll::Ready(res) = source.poll_collect_rw(cx) {
-                                return Poll::Ready(res.map_err(GlommioError::from));
-                            }
-                            let timer = match deadline_timer.as_mut() {
-                                Some(timer) => timer,
-                                None => {
-                                    let Some(rem) = dl.checked_duration_since(Instant::now())
-                                    else {
-                                        return Poll::Ready(Err(timed_out_error().into()));
-                                    };
-                                    if rem.is_zero() {
-                                        return Poll::Ready(Err(timed_out_error().into()));
-                                    }
-                                    deadline_timer.insert(Timer::new(rem))
-                                }
-                            };
-                            if Pin::new(timer).poll(cx).is_ready() {
-                                return Poll::Ready(Err(timed_out_error().into()));
-                            }
-                            Poll::Pending
-                        })
-                        .await?;
-                        let socket = Socket::from(source.take_connect_fd());
-                        Ok(TcpStream {
-                            stream: GlommioStream::from(socket),
-                        })
+                        .await
                     }
                 }
             }
-            SingleOrMany::Many(addrs) => {
-                self.connect_happy_eyeballs(reactor, addrs, deadline).await
-            }
+            SingleOrMany::Many(addrs) => self.connect_happy_eyeballs(addrs, deadline).await,
         }
     }
 
@@ -1479,10 +1672,10 @@ impl TcpConnector {
         let mut deadline_timer = match deadline {
             Some(dl) => {
                 let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                    return CandidateConnectOutcome::Error(timed_out_error().into());
+                    return CandidateConnectOutcome::Fatal(timed_out_error().into());
                 };
                 if rem.is_zero() {
-                    return CandidateConnectOutcome::Error(timed_out_error().into());
+                    return CandidateConnectOutcome::Fatal(timed_out_error().into());
                 }
                 Some(Timer::new(rem))
             }
@@ -1520,7 +1713,7 @@ impl TcpConnector {
             while i < active.len() {
                 match active[i].poll_collect_rw(cx) {
                     Poll::Ready(Ok(_)) => {
-                        let winner = active.swap_remove(i);
+                        let winner = active.remove(i);
                         let fd = winner.take_connect_fd();
                         active.clear();
                         fut_aaaa = None;
@@ -1534,7 +1727,8 @@ impl TcpConnector {
                     }
                     Poll::Ready(Err(err)) => {
                         last_connect_err = Some(err);
-                        let _ = active.swap_remove(i);
+                        let _ = active.remove(i);
+                        stagger_timer = None;
                     }
                     Poll::Pending => {
                         i += 1;
@@ -1588,12 +1782,12 @@ impl TcpConnector {
                 deadline_timer = None;
                 if !ever_received_addr {
                     return Poll::Ready(match first_dns_err.take() {
-                        Some(err) => CandidateConnectOutcome::Error(err.into()),
+                        Some(err) => CandidateConnectOutcome::DnsError(err),
                         None => CandidateConnectOutcome::NotFound,
                     });
                 }
                 let err = last_connect_err.take().unwrap_or_else(empty_addr_error);
-                return Poll::Ready(CandidateConnectOutcome::Error(err.into()));
+                return Poll::Ready(CandidateConnectOutcome::Fatal(err.into()));
             }
 
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -1603,7 +1797,7 @@ impl TcpConnector {
                 stagger_timer = None;
                 resolution_delay_timer = None;
                 deadline_timer = None;
-                return Poll::Ready(CandidateConnectOutcome::Error(timed_out_error().into()));
+                return Poll::Ready(CandidateConnectOutcome::Fatal(timed_out_error().into()));
             }
 
             if let Some(ref mut dl_timer) = deadline_timer {
@@ -1614,7 +1808,7 @@ impl TcpConnector {
                     stagger_timer = None;
                     resolution_delay_timer = None;
                     deadline_timer = None;
-                    return Poll::Ready(CandidateConnectOutcome::Error(timed_out_error().into()));
+                    return Poll::Ready(CandidateConnectOutcome::Fatal(timed_out_error().into()));
                 }
             }
 
@@ -1654,18 +1848,17 @@ impl TcpConnector {
                 }
             }
 
-            let should_launch = !queue.is_empty()
-                && active.len() < MAX_IN_FLIGHT_CONNECTS
-                && (active.is_empty() || stagger_timer.is_none());
+            let should_launch = !queue.is_empty() && (active.is_empty() || stagger_timer.is_none());
 
             if should_launch {
                 let addr = queue.pop_next().expect("checked non-empty");
                 match self.start_connect_attempt(reactor, addr) {
                     Ok(source) => {
+                        if active.len() >= MAX_IN_FLIGHT_CONNECTS {
+                            drop(active.remove(0));
+                        }
                         active.push(source);
-                        if (!queue.is_empty() || fut_aaaa.is_some() || fut_a.is_some())
-                            && active.len() < MAX_IN_FLIGHT_CONNECTS
-                        {
+                        if !queue.is_empty() || fut_aaaa.is_some() || fut_a.is_some() {
                             let rem =
                                 deadline.and_then(|dl| dl.checked_duration_since(Instant::now()));
                             stagger_timer = Some(Timer::new(happy_eyeballs_stagger(rem)));
@@ -1685,7 +1878,7 @@ impl TcpConnector {
                         stagger_timer = None;
                         resolution_delay_timer = None;
                         deadline_timer = None;
-                        return Poll::Ready(CandidateConnectOutcome::Error(err.into()));
+                        return Poll::Ready(CandidateConnectOutcome::Fatal(err.into()));
                     }
                 }
             }
@@ -1696,11 +1889,11 @@ impl TcpConnector {
     }
 
     async fn connect_happy_eyeballs(
-        &self,
-        reactor: &Reactor,
+        self,
         addrs: SmallVec<[SocketAddr; 4]>,
         deadline: Option<Instant>,
     ) -> Result<TcpStream> {
+        let reactor = crate::executor().reactor();
         let addrs = interleave_addresses(addrs);
         let remaining_budget = match deadline {
             Some(dl) => {
@@ -1726,7 +1919,7 @@ impl TcpConnector {
             while i < active.len() {
                 match active[i].poll_collect_rw(cx) {
                     Poll::Ready(Ok(_)) => {
-                        let winner = active.swap_remove(i);
+                        let winner = active.remove(i);
                         let fd = winner.take_connect_fd();
                         active.clear();
                         stagger_timer = None;
@@ -1737,7 +1930,8 @@ impl TcpConnector {
                     }
                     Poll::Ready(Err(err)) => {
                         last_err = Some(err);
-                        let _ = active.swap_remove(i);
+                        let _ = active.remove(i);
+                        stagger_timer = None;
                     }
                     Poll::Pending => {
                         i += 1;
@@ -1752,6 +1946,13 @@ impl TcpConnector {
                 return Poll::Ready(Err(err.into()));
             }
 
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                active.clear();
+                stagger_timer = None;
+                deadline_timer = None;
+                return Poll::Ready(Err(timed_out_error().into()));
+            }
+
             if let Some(ref mut dl_timer) = deadline_timer {
                 if Pin::new(dl_timer).poll(cx).is_ready() {
                     active.clear();
@@ -1762,7 +1963,7 @@ impl TcpConnector {
             }
 
             let mut should_launch = false;
-            if next_idx < addrs.len() && active.len() < MAX_IN_FLIGHT_CONNECTS {
+            if next_idx < addrs.len() {
                 if active.is_empty() {
                     stagger_timer = None;
                     should_launch = true;
@@ -1781,10 +1982,13 @@ impl TcpConnector {
             if should_launch {
                 let addr = addrs[next_idx];
                 next_idx += 1;
-                match self.start_connect_attempt(reactor, addr) {
+                match self.start_connect_attempt(&reactor, addr) {
                     Ok(source) => {
+                        if active.len() >= MAX_IN_FLIGHT_CONNECTS {
+                            drop(active.remove(0));
+                        }
                         active.push(source);
-                        if next_idx < addrs.len() && active.len() < MAX_IN_FLIGHT_CONNECTS {
+                        if next_idx < addrs.len() {
                             stagger_timer = Some(Timer::new(stagger));
                         } else {
                             stagger_timer = None;
@@ -1817,7 +2021,9 @@ impl TcpStream {
     /// [`ToSocketAddrs`](crate::net::ToSocketAddrs) with zero background OS
     /// threads, while IP literals and typed socket addresses resolve
     /// immediately without network I/O. When `addr` resolves to multiple
-    /// addresses, connections are attempted using RFC 8305 Happy Eyeballs.
+    /// addresses, connections are attempted using RFC 8305 Happy Eyeballs; if
+    /// every resolved address fails to connect, the error from the last
+    /// completed attempt is returned.
     ///
     /// To configure socket options (such as `TCP_NODELAY`, `SO_KEEPALIVE`, or
     /// `IP_TTL` / `IPV6_UNICAST_HOPS`) before connecting, use [`TcpConnector`].
@@ -1833,7 +2039,8 @@ impl TcpStream {
     /// })
     /// ```
     pub async fn connect<A: AsyncToSocketAddrs>(addr: A) -> Result<TcpStream> {
-        TcpConnector::new().connect(addr).await
+        let fut = TcpConnector::new().prepare_connect(addr);
+        fut.await
     }
 
     /// Creates a TCP connection to the specified address with a total timeout
@@ -1862,10 +2069,10 @@ impl TcpStream {
         addr: A,
         duration: Duration,
     ) -> Result<TcpStream> {
-        TcpConnector::new()
+        let fut = TcpConnector::new()
             .timeout(Some(duration))
-            .connect(addr)
-            .await
+            .prepare_connect(addr);
+        fut.await
     }
 
     /// Creates a buffered TCP connection with default receive buffer.
@@ -2159,9 +2366,11 @@ impl<B: RxBuf> TcpStream<B> {
     /// Returns the active TCP keepalive configuration on this socket, or
     /// `None` if `SO_KEEPALIVE` is disabled.
     ///
-    /// When `SO_KEEPALIVE` is enabled, the returned [`TcpKeepalive`] is
-    /// populated with the kernel's current `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
-    /// and `TCP_KEEPCNT` values.
+    /// When `SO_KEEPALIVE` is enabled, all fields of the returned
+    /// [`TcpKeepalive`] are populated with the kernel's current `TCP_KEEPIDLE`,
+    /// `TCP_KEEPINTVL`, and `TCP_KEEPCNT` values (including OS defaults for
+    /// any fields left unset, with sub-second durations truncated to whole
+    /// seconds).
     pub fn keepalive(&self) -> Result<Option<TcpKeepalive>> {
         Ok(get_tcp_keepalive(self.stream.stream().as_fd())?)
     }
@@ -2622,12 +2831,72 @@ impl TcpWriteHalf {
 
     /// Enables or disables TCP keepalive probes, as
     /// [`TcpStream::set_keepalive`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::future::try_zip;
+    /// use glommio::{
+    ///     net::{TcpKeepalive, TcpListener, TcpStream},
+    ///     LocalExecutor,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (_server, client) = try_zip(listener.accept(), TcpStream::connect(addr))
+    ///         .await
+    ///         .unwrap();
+    ///     let (_rx, tx) = client.split();
+    ///     let ka = TcpKeepalive::new()
+    ///         .with_time(Duration::from_secs(60))
+    ///         .with_interval(Duration::from_secs(10))
+    ///         .with_retries(5);
+    ///     tx.set_keepalive(Some(ka)).unwrap();
+    ///     assert_eq!(tx.keepalive().unwrap(), Some(ka));
+    ///     tx.set_keepalive(None).unwrap();
+    ///     assert_eq!(tx.keepalive().unwrap(), None);
+    /// });
+    /// ```
     pub fn set_keepalive(&self, keepalive: Option<TcpKeepalive>) -> Result<()> {
         Ok(set_tcp_keepalive(self.stream.stream().as_fd(), keepalive)?)
     }
 
     /// Returns the active TCP keepalive configuration, or `None` if
     /// `SO_KEEPALIVE` is disabled.
+    ///
+    /// When `SO_KEEPALIVE` is enabled, all fields are populated from the
+    /// kernel's current `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and `TCP_KEEPCNT`
+    /// values (including OS defaults for any fields left unset, with
+    /// sub-second durations truncated to whole seconds).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use futures_lite::future::try_zip;
+    /// use glommio::{
+    ///     net::{TcpKeepalive, TcpListener, TcpStream},
+    ///     LocalExecutor,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ///     let addr = listener.local_addr().unwrap();
+    ///     let (_server, client) = try_zip(listener.accept(), TcpStream::connect(addr))
+    ///         .await
+    ///         .unwrap();
+    ///     let (_rx, tx) = client.split();
+    ///     assert_eq!(tx.keepalive().unwrap(), None);
+    ///     let ka = TcpKeepalive::new()
+    ///         .with_time(Duration::from_secs(30))
+    ///         .with_interval(Duration::from_secs(5))
+    ///         .with_retries(4);
+    ///     tx.set_keepalive(Some(ka)).unwrap();
+    ///     assert_eq!(tx.keepalive().unwrap(), Some(ka));
+    /// });
+    /// ```
     pub fn keepalive(&self) -> Result<Option<TcpKeepalive>> {
         Ok(get_tcp_keepalive(self.stream.stream().as_fd())?)
     }
@@ -3650,14 +3919,15 @@ mod tests {
         });
     }
 
-    /// Adapted from socket2 test:
-    /// <https://docs.rs/socket2/0.3.19/src/socket2/socket.rs.html#971-982>
-    ///
-    /// This IP is unroutable, so connections should always time out.
+    /// A saturated loopback listener drops incoming SYNs without replying, so
+    /// `connect_timeout` deterministically fails with `TimedOut` without
+    /// emitting any off-machine packets.
+    #[cfg(not(miri))]
     #[test]
     fn tcp_connect_timeout_error() {
         test_executor!(async move {
-            match TcpStream::connect_timeout("10.255.255.1:80", Duration::from_millis(250)).await {
+            let blackhole = LoopbackBlackhole::new();
+            match TcpStream::connect_timeout(blackhole.addr(), Duration::from_millis(250)).await {
                 Ok(_) => panic!("unexpected success"),
                 Err(GlommioError::IoError(ref e)) if e.kind() == io::ErrorKind::TimedOut => {}
                 Err(e) => panic!("unexpected error {}", e),
@@ -6028,8 +6298,20 @@ mod tests {
             Duration::from_millis(100)
         );
         assert_eq!(
-            happy_eyeballs_stagger(Some(Duration::from_millis(10))),
+            happy_eyeballs_stagger(Some(Duration::from_millis(20))),
             Duration::from_millis(10)
+        );
+        assert_eq!(
+            happy_eyeballs_stagger(Some(Duration::from_millis(10))),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            happy_eyeballs_stagger(Some(Duration::from_millis(8))),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            happy_eyeballs_stagger(Some(Duration::from_millis(4))),
+            Duration::from_millis(2)
         );
 
         assert_eq!(
@@ -6102,6 +6384,162 @@ mod tests {
         (sock, addr)
     }
 
+    /// Local loopback TCP blackhole backed by a `listen(0)` socket whose
+    /// accept queue is saturated with unaccepted filler connections so
+    /// subsequent connects genuinely hang in `SYN_SENT` on loopback with zero
+    /// off-machine traffic.
+    #[cfg(not(miri))]
+    struct LoopbackBlackhole {
+        _listener: Socket,
+        _fillers: Vec<Socket>,
+        addr: SocketAddr,
+    }
+
+    #[cfg(not(miri))]
+    impl LoopbackBlackhole {
+        fn new() -> Self {
+            Self::bind_ip_port(std::net::Ipv4Addr::LOCALHOST, 0)
+                .expect("failed to create loopback blackhole")
+        }
+
+        fn bind_ip_port(ip: std::net::Ipv4Addr, port: u16) -> io::Result<Self> {
+            let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            let bind_addr = SocketAddr::from((ip, port));
+            listener.bind(&socket2::SockAddr::from(bind_addr))?;
+            listener.listen(0)?;
+            let addr = listener.local_addr()?.as_socket().unwrap();
+            let sock_addr = socket2::SockAddr::from(addr);
+            let mut fillers = Vec::new();
+            let mut saturated = false;
+            for _ in 0..32 {
+                let client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+                client.set_nonblocking(true)?;
+                let stayed_pending = match client.connect(&sock_addr) {
+                    Ok(()) => false,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.raw_os_error() == Some(libc::EINPROGRESS) =>
+                    {
+                        let mut pfd = libc::pollfd {
+                            fd: client.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let ready = loop {
+                            let ret = unsafe { libc::poll(&mut pfd, 1, 15) };
+                            if ret < 0
+                                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break ret;
+                        };
+                        if ready == 0 {
+                            true
+                        } else if ready > 0 {
+                            if let Some(so_err) = client.take_error()? {
+                                return Err(so_err);
+                            }
+                            false
+                        } else {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                if stayed_pending {
+                    saturated = true;
+                    break;
+                }
+                fillers.push(client);
+            }
+            assert!(
+                saturated,
+                "failed to saturate loopback listener backlog at {addr}"
+            );
+            Ok(Self {
+                _listener: listener,
+                _fillers: fillers,
+                addr,
+            })
+        }
+
+        fn addr(&self) -> SocketAddr {
+            self.addr
+        }
+
+        fn ip(&self) -> std::net::Ipv4Addr {
+            match self.addr {
+                SocketAddr::V4(v4) => *v4.ip(),
+                SocketAddr::V6(_) => unreachable!("LoopbackBlackhole binds IPv4"),
+            }
+        }
+
+        fn port(&self) -> u16 {
+            self.addr.port()
+        }
+    }
+
+    /// Binds a live `TcpListener` on `127.0.0.1:0` and `blackhole_count`
+    /// `LoopbackBlackhole` listeners plus `refused_count` bound non-listening
+    /// sockets on distinct `127.0.0.x` loopback IPs sharing the listener's
+    /// port, retrying on `EADDRINUSE` so parallel tests never collide.
+    #[cfg(not(miri))]
+    fn bind_live_with_loopback_peers(
+        blackhole_count: usize,
+        refused_count: usize,
+    ) -> (
+        TcpListener,
+        Vec<LoopbackBlackhole>,
+        Vec<(Socket, std::net::Ipv4Addr)>,
+    ) {
+        assert!(blackhole_count + refused_count <= 200);
+        for _ in 0..32 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut blackholes = Vec::with_capacity(blackhole_count);
+            let mut refused = Vec::with_capacity(refused_count);
+            let mut conflict = false;
+            for i in 0..blackhole_count {
+                let ip = std::net::Ipv4Addr::new(127, 0, 0, (2 + i) as u8);
+                match LoopbackBlackhole::bind_ip_port(ip, port) {
+                    Ok(bh) => blackholes.push(bh),
+                    Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                        conflict = true;
+                        break;
+                    }
+                    Err(err) => panic!("failed to bind loopback blackhole {ip}:{port}: {err}"),
+                }
+            }
+            if conflict {
+                continue;
+            }
+            for i in 0..refused_count {
+                let ip = std::net::Ipv4Addr::new(127, 0, 0, (2 + blackhole_count + i) as u8);
+                let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+                match sock.bind(&socket2::SockAddr::from(SocketAddr::from((ip, port)))) {
+                    Ok(()) => refused.push((sock, ip)),
+                    Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                        conflict = true;
+                        break;
+                    }
+                    Err(err) => panic!("failed to bind closed loopback socket {ip}:{port}: {err}"),
+                }
+            }
+            if !conflict {
+                return (listener, blackholes, refused);
+            }
+        }
+        panic!("failed to reserve shared ephemeral port for loopback peers");
+    }
+
+    #[cfg(not(miri))]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("failed to read /proc/self/fd")
+            .count()
+    }
+
     /// Multi-address connect immediately fails over past a refused address
     /// without waiting for the 250ms Happy Eyeballs stagger delay.
     #[cfg(not(miri))]
@@ -6150,6 +6588,10 @@ mod tests {
             .make()
             .unwrap();
         ex.run(async move {
+            let (listener, blackholes, _refused) = bind_live_with_loopback_peers(1, 0);
+            let live = listener.local_addr().unwrap();
+            let blackhole_ip = blackholes[0].ip();
+
             let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
             let dns_task = crate::spawn_local(async move {
                 let mut buf = [0u8; 2048];
@@ -6167,7 +6609,7 @@ mod tests {
                         resp.add_answer(Record::from_rdata(
                             q.name.clone(),
                             60,
-                            RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
+                            RData::A(A(blackhole_ip)),
                         ));
                         resp.add_answer(Record::from_rdata(
                             q.name.clone(),
@@ -6181,9 +6623,6 @@ mod tests {
                 }
             });
 
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let live = listener.local_addr().unwrap();
-
             let (accepted, stream) = futures_lite::future::try_zip(
                 listener.accept(),
                 TcpStream::connect_timeout(
@@ -6195,6 +6634,7 @@ mod tests {
             .unwrap();
             drop(accepted);
             assert_eq!(stream.peer_addr().unwrap(), live);
+            drop(blackholes);
             dns_task.cancel().await;
         });
     }
@@ -6315,7 +6755,6 @@ mod tests {
             op::{Message, OpCode},
             rr::{rdata::A, RData, Record, RecordType},
         };
-        use std::net::Ipv4Addr;
 
         let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let mock_addr = mock_udp.local_addr().unwrap();
@@ -6329,6 +6768,10 @@ mod tests {
             .make()
             .unwrap();
         ex.run(async move {
+            let blackhole = LoopbackBlackhole::new();
+            let blackhole_ip = blackhole.ip();
+            let blackhole_port = blackhole.port();
+
             let udp = Rc::new(crate::net::UdpSocket::from(Socket::from(mock_udp)));
             let dns_replies = Rc::new(Cell::new(0usize));
             let dns_replied_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -6357,7 +6800,7 @@ mod tests {
                                 resp.add_answer(Record::from_rdata(
                                     q.name.clone(),
                                     60,
-                                    RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
+                                    RData::A(A(blackhole_ip)),
                                 ));
                             }
                             if udp_reply.send_to(&resp.to_vec().unwrap(), peer).await.is_ok() {
@@ -6373,9 +6816,10 @@ mod tests {
             });
 
             let start = Instant::now();
-            let err = TcpStream::connect_timeout("budget.test:80", Duration::from_millis(240))
-                .await
-                .unwrap_err();
+            let err =
+                TcpStream::connect_timeout(("budget.test", blackhole_port), Duration::from_millis(240))
+                    .await
+                    .unwrap_err();
             let finished = Instant::now();
             let elapsed = finished.saturating_duration_since(start);
             match err {
@@ -6402,6 +6846,7 @@ mod tests {
                 elapsed >= Duration::from_millis(210) && elapsed < Duration::from_millis(310),
                 "expected shared ~240ms total budget (not 360ms), elapsed={elapsed:?}"
             );
+            drop(blackhole);
             dns_task.cancel().await;
         });
     }
@@ -6510,25 +6955,55 @@ mod tests {
         });
     }
 
-    /// Dropping a multi-address Happy Eyeballs connect future while multiple
-    /// attempts are in flight cancels every attempt cleanly without leaking
-    /// file descriptors or racing `close(fd)` against `IORING_OP_CONNECT`.
     #[cfg(not(miri))]
-    #[test]
-    fn tcp_connect_happy_eyeballs_drop_cancels_cleanly_without_fd_leak() {
-        test_executor!(async move {
-            let blackholed_a: SocketAddr = "10.255.255.1:80".parse().unwrap();
-            let blackholed_b: SocketAddr = "10.255.255.2:80".parse().unwrap();
-            let addrs: &[SocketAddr] = &[blackholed_a, blackholed_b];
+    rusty_fork_test! {
+        /// Dropping a multi-address Happy Eyeballs connect future while multiple
+        /// attempts are in flight cancels every attempt cleanly without leaking
+        /// file descriptors or racing `close(fd)` against `IORING_OP_CONNECT`.
+        /// Forked so `/proc/self/fd` has zero cross-test noise.
+        #[test]
+        fn tcp_connect_happy_eyeballs_drop_cancels_cleanly_without_fd_leak() {
+            test_executor!(async move {
+                Timer::new(Duration::from_millis(2)).await;
+                let bh_a = LoopbackBlackhole::new();
+                let bh_b = LoopbackBlackhole::new();
+                let addrs: &[SocketAddr] = &[bh_a.addr(), bh_b.addr()];
+                let baseline_fds = count_open_fds();
 
-            for _ in 0..8 {
-                let mut fut = Box::pin(TcpStream::connect_timeout(addrs, Duration::from_secs(10)));
-                assert!(futures_lite::future::poll_once(&mut fut).await.is_none());
+                for _ in 0..8 {
+                    let mut fut =
+                        Box::pin(TcpStream::connect_timeout(addrs, Duration::from_secs(10)));
+                    assert!(futures_lite::future::poll_once(&mut fut).await.is_none());
+                    Timer::new(Duration::from_millis(5)).await;
+                    drop(fut);
+                }
+
+                let mut multi_batch = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    let mut fut =
+                        Box::pin(TcpStream::connect_timeout(addrs, Duration::from_secs(10)));
+                    assert!(futures_lite::future::poll_once(&mut fut).await.is_none());
+                    multi_batch.push(fut);
+                }
+                Timer::new(Duration::from_millis(265)).await;
+                for fut in &mut multi_batch {
+                    assert!(futures_lite::future::poll_once(fut).await.is_none());
+                }
                 Timer::new(Duration::from_millis(5)).await;
-                drop(fut);
-            }
-            Timer::new(Duration::from_millis(20)).await;
-        });
+                drop(multi_batch);
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while count_open_fds() != baseline_fds && Instant::now() < deadline {
+                    Timer::new(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    count_open_fds(),
+                    baseline_fds,
+                    "Happy Eyeballs connect cancellation leaked FDs (baseline {baseline_fds})"
+                );
+                drop((bh_a, bh_b));
+            });
+        }
     }
 
     /// When a hostname resolves via parallel `AAAA` and `A` queries to an
@@ -6604,5 +7079,382 @@ mod tests {
             assert_eq!(stream.peer_addr().unwrap(), v4_live);
             dns_task.cancel().await;
         });
+    }
+
+    /// Eight blackholed addresses at the front of a slice do not starve the
+    /// ninth live address: once `MAX_IN_FLIGHT_CONNECTS` is reached, the
+    /// stagger timer stays armed and retires the oldest pending attempt to
+    /// launch the live fallback (~2.0 s, not `TimedOut`).
+    #[cfg(not(miri))]
+    #[test]
+    fn tcp_connect_happy_eyeballs_survives_eight_blackholes_slice() {
+        test_executor!(async move {
+            let blackholes: Vec<LoopbackBlackhole> = (0..MAX_IN_FLIGHT_CONNECTS)
+                .map(|_| LoopbackBlackhole::new())
+                .collect();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live = listener.local_addr().unwrap();
+
+            let mut addrs: Vec<SocketAddr> =
+                blackholes.iter().map(LoopbackBlackhole::addr).collect();
+            addrs.push(live);
+
+            let start = Instant::now();
+            let (_accepted, stream) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(addrs.as_slice(), Duration::from_secs(3)),
+            )
+            .await
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(stream.peer_addr().unwrap(), live);
+            assert!(
+                elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(2900),
+                "expected ~2.0s stagger across 8 blackholes before live connect, elapsed={elapsed:?}"
+            );
+            drop(blackholes);
+        });
+    }
+
+    /// Incremental hostname resolution with eight blackholed `A` records
+    /// followed by one live `A` record retires the oldest pending attempt when
+    /// at `MAX_IN_FLIGHT_CONNECTS` and connects to the live listener (~2.0 s,
+    /// not `TimedOut`).
+    #[cfg(not(miri))]
+    #[test]
+    fn tcp_connect_happy_eyeballs_survives_eight_blackholes_incremental() {
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{rdata::A, RData, Record, RecordType},
+        };
+        use std::net::Ipv4Addr;
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let (listener, blackholes, _refused) =
+                bind_live_with_loopback_peers(MAX_IN_FLIGHT_CONNECTS, 0);
+            let live = listener.local_addr().unwrap();
+            let blackhole_ips: Vec<Ipv4Addr> =
+                blackholes.iter().map(LoopbackBlackhole::ip).collect();
+
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_task = crate::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        for &ip in &blackhole_ips {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(ip)),
+                            ));
+                        }
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                    let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+
+            let start = Instant::now();
+            let (_accepted, stream) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(
+                    ("eight-blackholes.test", live.port()),
+                    Duration::from_secs(3),
+                ),
+            )
+            .await
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(stream.peer_addr().unwrap(), live);
+            assert!(
+                elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(2900),
+                "expected ~2.0s incremental stagger across 8 blackholes, elapsed={elapsed:?}"
+            );
+            drop(blackholes);
+            dns_task.cancel().await;
+        });
+    }
+
+    /// Fast failures (`ECONNREFUSED`) immediately launch the next address even
+    /// while an older blackholed attempt remains pending, connecting in ~250 ms
+    /// (< 500 ms, not ~750 ms) for both slice and incremental hostname connects.
+    #[cfg(not(miri))]
+    #[test]
+    fn tcp_connect_fast_failover_with_pending_blackhole() {
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{rdata::A, RData, Record, RecordType},
+        };
+        use std::net::Ipv4Addr;
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let (listener, blackholes, refused) = bind_live_with_loopback_peers(1, 2);
+            let live = listener.local_addr().unwrap();
+            let bh_addr = blackholes[0].addr();
+            let bh_ip = blackholes[0].ip();
+            let ref1_ip = refused[0].1;
+            let ref2_ip = refused[1].1;
+            let slice_addrs: &[SocketAddr] = &[
+                bh_addr,
+                SocketAddr::from((ref1_ip, live.port())),
+                SocketAddr::from((ref2_ip, live.port())),
+                live,
+            ];
+
+            let start = Instant::now();
+            let (_accepted, stream) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(slice_addrs, Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            let slice_elapsed = start.elapsed();
+            assert_eq!(stream.peer_addr().unwrap(), live);
+            assert!(
+                slice_elapsed < Duration::from_millis(500),
+                "slice fast failover with pending blackhole took {slice_elapsed:?} (expected ~250ms, not ~750ms)"
+            );
+
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let dns_task = crate::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        for ip in [bh_ip, ref1_ip, ref2_ip, Ipv4Addr::LOCALHOST] {
+                            resp.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(ip)),
+                            ));
+                        }
+                    }
+                    let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+
+            let inc_start = Instant::now();
+            let (_accepted2, stream2) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(("fast-failover.test", live.port()), Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            let inc_elapsed = inc_start.elapsed();
+            assert_eq!(stream2.peer_addr().unwrap(), live);
+            assert!(
+                inc_elapsed < Duration::from_millis(500),
+                "incremental fast failover with pending blackhole took {inc_elapsed:?} (expected ~250ms, not ~750ms)"
+            );
+
+            drop((blackholes, refused));
+            dns_task.cancel().await;
+        });
+    }
+
+    /// In `TcpConnector`, a `SERVFAIL` on one search candidate continues
+    /// searching remaining candidates, while a candidate that resolves to an
+    /// address whose connect fails returns that connect error immediately
+    /// without probing subsequent search domains. If all candidates fail
+    /// without resolving, the remembered DNS error (or `DnsError::NoRecords`)
+    /// is returned.
+    #[cfg(not(miri))]
+    #[test]
+    fn tcp_connect_search_domain_continues_on_servfail_and_stops_on_connect_refused() {
+        use crate::net::DnsError;
+        use hickory_proto::{
+            op::{Message, OpCode, ResponseCode},
+            rr::{rdata::A, RData, Record, RecordType},
+        };
+        use std::net::Ipv4Addr;
+
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        let ex = LocalExecutorBuilder::default()
+            .dns_config(
+                crate::net::DnsConfig::custom([mock_addr])
+                    .search_domains(["a.test", "b.test"])
+                    .ndots(1)
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false)
+                    .cache_capacity(0),
+            )
+            .make()
+            .unwrap();
+        ex.run(async move {
+            let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+            let refused_b_queries = Rc::new(Cell::new(0usize));
+            let dns_task = crate::spawn_local({
+                let refused_b_queries = Rc::clone(&refused_b_queries);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        match (qname.as_str(), q.query_type) {
+                            ("host.a.test.", _) | ("allfail.a.test.", _) => {
+                                resp.metadata.response_code = ResponseCode::ServFail;
+                            }
+                            ("host.b.test.", RecordType::A)
+                            | ("refused.a.test.", RecordType::A) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            ("host.b.test.", RecordType::AAAA)
+                            | ("refused.a.test.", RecordType::AAAA) => {}
+                            ("refused.b.test.", _) => {
+                                refused_b_queries.set(refused_b_queries.get() + 1);
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            _ => {
+                                resp.metadata.response_code = ResponseCode::NXDomain;
+                            }
+                        }
+                        let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                }
+            });
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live = listener.local_addr().unwrap();
+            let (_accepted, stream) = futures_lite::future::try_zip(
+                listener.accept(),
+                TcpStream::connect(("host", live.port())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), live);
+
+            let (_closed_guard, closed) = closed_loopback_addr();
+            let err = TcpStream::connect(("refused", closed.port()))
+                .await
+                .unwrap_err();
+            let io_err: io::Error = err.into();
+            assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
+            assert_eq!(
+                refused_b_queries.get(),
+                0,
+                "must not search b.test after a.test resolved and connect failed"
+            );
+
+            let allfail_err: io::Error = TcpStream::connect(("allfail", 80))
+                .await
+                .unwrap_err()
+                .into();
+            assert_eq!(
+                allfail_err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::ServerFailure {
+                    server: mock_addr,
+                    rcode: u16::from(ResponseCode::ServFail),
+                })
+            );
+
+            let nx_err: io::Error = TcpStream::connect(("missing", 80))
+                .await
+                .unwrap_err()
+                .into();
+            assert_eq!(
+                nx_err.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::NoRecords)
+            );
+
+            dns_task.cancel().await;
+        });
+    }
+
+    /// Verifies that boxing the multi-address Happy Eyeballs and hostname
+    /// resolution paths keeps the single-address `TcpStream::connect` future
+    /// compact on the stack.
+    #[test]
+    fn tcp_connect_future_size_stays_compact() {
+        let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let connector = TcpConnector::new();
+        let f_connect = TcpStream::connect(addr);
+        let f_timeout = TcpStream::connect_timeout(addr, Duration::from_secs(1));
+        let f_connector = connector.connect(addr);
+        let f_str = TcpStream::connect("127.0.0.1:80");
+        let sz_connect = std::mem::size_of_val(&f_connect);
+        let sz_timeout = std::mem::size_of_val(&f_timeout);
+        let sz_connector = std::mem::size_of_val(&f_connector);
+        let sz_str = std::mem::size_of_val(&f_str);
+        println!(
+            "AFTER sizes: TcpStream::connect(SocketAddr)={sz_connect}, TcpStream::connect_timeout(SocketAddr)={sz_timeout}, TcpConnector::connect(SocketAddr)={sz_connector}, TcpStream::connect(&str)={sz_str}"
+        );
+        assert!(
+            sz_connect <= 256,
+            "TcpStream::connect(SocketAddr) future grew to {sz_connect} bytes"
+        );
+        assert!(
+            sz_timeout <= 256,
+            "TcpStream::connect_timeout(SocketAddr) future grew to {sz_timeout} bytes"
+        );
+        assert!(
+            sz_connector <= 256,
+            "TcpConnector::connect(SocketAddr) future grew to {sz_connector} bytes"
+        );
     }
 }

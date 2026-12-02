@@ -17,8 +17,8 @@ use futures_lite::{
 };
 use glommio::{
     net::{
-        lookup_host, DnsConfig, DnsError, TcpConnector, TcpKeepalive, TcpListener,
-        TcpListenerBuilder, TcpStream, UdpSocket, UnixListener, UnixStream,
+        lookup_host, DnsConfig, DnsError, Preallocated, TcpConnector, TcpKeepalive, TcpListener,
+        TcpListenerBuilder, TcpStream, ToSocketAddrs, UdpSocket, UnixListener, UnixStream,
     },
     timer::Timer,
     GlommioError, Latency, LocalExecutor, LocalExecutorBuilder, LocalExecutorPoolBuilder,
@@ -49,14 +49,124 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Unroutable test-net address used to hold outbound TCP connects in flight.
-const BLACKHOLE_A: &str = "10.255.255.1:80";
-
-/// Second unroutable address used for multi-address Happy Eyeballs tests.
-const BLACKHOLE_B: &str = "10.255.255.2:80";
-
 /// Unique counter for temporary test directory names within a process.
 static TMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Local loopback TCP blackhole backed by a `listen(0)` socket whose accept
+/// queue is saturated with unaccepted filler connections so subsequent TCP
+/// connects genuinely hang in `SYN_SENT` on loopback with zero off-machine
+/// traffic.
+struct LoopbackBlackhole {
+    _listener: Socket,
+    _fillers: Vec<Socket>,
+    addr: SocketAddr,
+}
+
+impl LoopbackBlackhole {
+    fn new() -> Self {
+        Self::bind_ip_port(Ipv4Addr::LOCALHOST, 0).expect("failed to create loopback blackhole")
+    }
+
+    fn bind_ip_port(ip: Ipv4Addr, port: u16) -> io::Result<Self> {
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let bind_addr = SocketAddr::from((ip, port));
+        listener.bind(&SockAddr::from(bind_addr))?;
+        listener.listen(0)?;
+        let addr = listener.local_addr()?.as_socket().unwrap();
+        let sock_addr = SockAddr::from(addr);
+        let mut fillers = Vec::new();
+        let mut saturated = false;
+        for _ in 0..32 {
+            let client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            client.set_nonblocking(true)?;
+            let stayed_pending = match client.connect(&sock_addr) {
+                Ok(()) => false,
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(libc::EINPROGRESS) =>
+                {
+                    let mut pfd = libc::pollfd {
+                        fd: client.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ready = loop {
+                        let ret = unsafe { libc::poll(&mut pfd, 1, 15) };
+                        if ret < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break ret;
+                    };
+                    if ready == 0 {
+                        true
+                    } else if ready > 0 {
+                        if let Some(so_err) = client.take_error()? {
+                            return Err(so_err);
+                        }
+                        false
+                    } else {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            if stayed_pending {
+                saturated = true;
+                break;
+            }
+            fillers.push(client);
+        }
+        assert!(
+            saturated,
+            "failed to saturate loopback listener backlog at {addr}"
+        );
+        Ok(Self {
+            _listener: listener,
+            _fillers: fillers,
+            addr,
+        })
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn ip(&self) -> Ipv4Addr {
+        match self.addr {
+            SocketAddr::V4(v4) => *v4.ip(),
+            SocketAddr::V6(_) => unreachable!("LoopbackBlackhole binds IPv4"),
+        }
+    }
+}
+
+/// Binds a live `TcpListener` on `127.0.0.1:0` alongside `blackhole_count`
+/// `LoopbackBlackhole` listeners on distinct `127.0.0.x` loopback IPs sharing
+/// the listener's port, retrying on `EADDRINUSE` so parallel tests never
+/// collide.
+fn bind_live_with_blackholes(blackhole_count: usize) -> (TcpListener, Vec<LoopbackBlackhole>) {
+    assert!(blackhole_count <= 200);
+    for _ in 0..32 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut blackholes = Vec::with_capacity(blackhole_count);
+        let mut conflict = false;
+        for i in 0..blackhole_count {
+            let ip = Ipv4Addr::new(127, 0, 0, (2 + i) as u8);
+            match LoopbackBlackhole::bind_ip_port(ip, port) {
+                Ok(bh) => blackholes.push(bh),
+                Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                    conflict = true;
+                    break;
+                }
+                Err(err) => panic!("failed to bind loopback blackhole {ip}:{port}: {err}"),
+            }
+        }
+        if !conflict {
+            return (listener, blackholes);
+        }
+    }
+    panic!("failed to reserve shared ephemeral port for loopback blackholes");
+}
 
 /// RAII temporary directory removed automatically on drop.
 struct TempDir {
@@ -561,7 +671,8 @@ fn multi_address_failover_and_error_preservation() {
         echo_round_trip(&mut client, &mut server).await;
         drop((client, server));
 
-        let blackholed: SocketAddr = BLACKHOLE_A.parse().unwrap();
+        let bh = LoopbackBlackhole::new();
+        let blackholed = bh.addr();
         let (mut server, mut client) = try_zip(
             listener.accept(),
             TcpStream::connect_timeout(&[blackholed, live_addr][..], Duration::from_secs(2)),
@@ -570,7 +681,7 @@ fn multi_address_failover_and_error_preservation() {
         .unwrap();
         assert_eq!(client.peer_addr().unwrap(), live_addr);
         echo_round_trip(&mut client, &mut server).await;
-        drop((client, server));
+        drop((client, server, bh));
 
         let (_closed_guard_1, closed_1) = closed_loopback_v4();
         let (_closed_guard_2, closed_2) = closed_loopback_v4();
@@ -605,31 +716,64 @@ fn multi_address_failover_and_error_preservation() {
     });
 }
 
-/// Verifies asynchronous hostname resolution of `"localhost"` via
-/// `lookup_host` and `TcpStream::connect` while a sibling `Timer` task keeps
-/// ticking on the same pinned executor core.
+/// Verifies real asynchronous network hostname resolution via `lookup_host`
+/// and `TcpStream::connect` against a delayed local mock UDP DNS server (using
+/// `DnsConfig::custom` with `use_hosts_file(false)` and a non-localhost name,
+/// never touching host `/etc/resolv.conf` or `/etc/hosts`) while a sibling
+/// `Timer` task keeps ticking on the same pinned executor core.
 #[test]
 fn non_blocking_dns_resolution_with_sibling_timer() {
+    let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_udp.local_addr().unwrap();
+
     let ex = LocalExecutorBuilder::new(pinned_placement())
+        .dns_config(
+            DnsConfig::custom([mock_addr])
+                .timeout(Duration::from_secs(2))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0),
+        )
         .make()
         .unwrap();
-    ex.run(async {
-        let initial_addrs: Vec<SocketAddr> = lookup_host(("localhost", 0))
-            .await
-            .expect("resolving localhost must succeed")
-            .collect();
-        assert!(
-            !initial_addrs.is_empty(),
-            "localhost must resolve to at least one address"
-        );
-        assert!(initial_addrs.iter().all(|a| a.ip().is_loopback()));
+    ex.run(async move {
+        let udp = Rc::new(UdpSocket::from(Socket::from(mock_udp)));
+        let dns_queries = Rc::new(Cell::new(0usize));
+        let dns_task = glommio::spawn_local({
+            let udp = Rc::clone(&udp);
+            let dns_queries = Rc::clone(&dns_queries);
+            async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    dns_queries.set(dns_queries.get() + 1);
+                    let udp_reply = Rc::clone(&udp);
+                    glommio::spawn_local(async move {
+                        Timer::new(Duration::from_millis(12)).await;
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        if qname == "service.nonblocking.test." && q.query_type == RecordType::A {
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                60,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                        }
+                        let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                    })
+                    .detach();
+                }
+            }
+        });
 
-        let bind_addr = if initial_addrs.iter().any(SocketAddr::is_ipv4) {
-            "127.0.0.1:0"
-        } else {
-            "[::1]:0"
-        };
-        let listener = TcpListener::bind(bind_addr).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_addr = listener.local_addr().unwrap();
         let port = live_addr.port();
 
@@ -654,34 +798,35 @@ fn non_blocking_dns_resolution_with_sibling_timer() {
                 "sibling timer stalled at {} ticks after {attempts} DNS connects",
                 ticks.get()
             );
-            let resolved: Vec<SocketAddr> =
-                lookup_host(("localhost", port)).await.unwrap().collect();
-            assert!(!resolved.is_empty());
-            assert!(
-                resolved
-                    .iter()
-                    .all(|a| a.ip().is_loopback() && a.port() == port),
-                "unexpected localhost resolution: {resolved:?}"
-            );
+            let resolved: Vec<SocketAddr> = lookup_host(("service.nonblocking.test", port))
+                .await
+                .unwrap()
+                .collect();
+            assert_eq!(resolved, vec![live_addr]);
 
-            let (mut server, mut client) =
-                try_zip(listener.accept(), TcpStream::connect(("localhost", port)))
-                    .await
-                    .unwrap();
+            let (mut server, mut client) = try_zip(
+                listener.accept(),
+                TcpStream::connect(("service.nonblocking.test", port)),
+            )
+            .await
+            .unwrap();
             assert_eq!(client.peer_addr().unwrap(), live_addr);
             echo_round_trip(&mut client, &mut server).await;
             attempts += 1;
         }
 
-        let str_resolved: Vec<SocketAddr> = lookup_host(format!("localhost:{port}"))
+        let str_resolved: Vec<SocketAddr> = lookup_host(format!("service.nonblocking.test:{port}"))
             .await
             .unwrap()
             .collect();
-        assert!(str_resolved.contains(&live_addr));
+        assert_eq!(str_resolved, vec![live_addr]);
 
         let (mut server, mut client) = try_zip(
             listener.accept(),
-            TcpStream::connect_timeout(format!("localhost:{port}"), Duration::from_secs(5)),
+            TcpStream::connect_timeout(
+                format!("service.nonblocking.test:{port}"),
+                Duration::from_secs(5),
+            ),
         )
         .await
         .unwrap();
@@ -689,10 +834,16 @@ fn non_blocking_dns_resolution_with_sibling_timer() {
 
         stop.set(true);
         ticker.await;
+        dns_task.cancel().await;
         assert!(
             ticks.get() >= 5,
             "expected sibling timer ticks >= 5, got {}",
             ticks.get()
+        );
+        assert!(
+            dns_queries.get() >= 10,
+            "expected real mock UDP DNS queries >= 10, got {}",
+            dns_queries.get()
         );
     });
 }
@@ -849,6 +1000,32 @@ fn tcp_keepalive_verified_via_api_and_raw_getsockopt() {
             Some((45, 10, 5)),
         );
 
+        let (_server_buf, raw_buf_stream) = try_zip(listener.accept(), TcpStream::connect(addr))
+            .await
+            .unwrap();
+        let buffered_stream: TcpStream<Preallocated> = raw_buf_stream.buffered();
+        assert_keepalive_exact(
+            buffered_stream.as_raw_fd(),
+            buffered_stream.keepalive().unwrap(),
+            None,
+        );
+        let trunc_ka = TcpKeepalive::new()
+            .with_time(Duration::from_millis(2500))
+            .with_interval(Duration::from_millis(1900))
+            .with_retries(3);
+        buffered_stream.set_keepalive(Some(trunc_ka)).unwrap();
+        assert_keepalive_exact(
+            buffered_stream.as_raw_fd(),
+            buffered_stream.keepalive().unwrap(),
+            Some((2, 1, 3)),
+        );
+        buffered_stream.set_keepalive(None).unwrap();
+        assert_keepalive_exact(
+            buffered_stream.as_raw_fd(),
+            buffered_stream.keepalive().unwrap(),
+            None,
+        );
+
         for bad in invalid_cases {
             assert_io_err(
                 TcpListenerBuilder::new()
@@ -958,8 +1135,11 @@ fn tcp_connector_options_and_error_kind_preservation() {
             ErrorKind::InvalidInput,
         );
 
+        let bh_a = LoopbackBlackhole::new();
+        let bh_b = LoopbackBlackhole::new();
+
         let single_err = assert_io_err(
-            TcpStream::connect_timeout(BLACKHOLE_A, Duration::from_millis(80)).await,
+            TcpStream::connect_timeout(bh_a.addr(), Duration::from_millis(80)).await,
             ErrorKind::TimedOut,
         );
         assert_eq!(single_err.raw_os_error(), Some(libc::ETIMEDOUT));
@@ -967,14 +1147,13 @@ fn tcp_connector_options_and_error_kind_preservation() {
         let connector_err = assert_io_err(
             TcpConnector::new()
                 .timeout(Some(Duration::from_millis(80)))
-                .connect(BLACKHOLE_A)
+                .connect(bh_a.addr())
                 .await,
             ErrorKind::TimedOut,
         );
         assert_eq!(connector_err.raw_os_error(), Some(libc::ETIMEDOUT));
 
-        let blackhole_addrs: &[SocketAddr] =
-            &[BLACKHOLE_A.parse().unwrap(), BLACKHOLE_B.parse().unwrap()];
+        let blackhole_addrs: &[SocketAddr] = &[bh_a.addr(), bh_b.addr()];
         let multi_err = assert_io_err(
             TcpConnector::new()
                 .timeout(Some(Duration::from_millis(120)))
@@ -983,6 +1162,7 @@ fn tcp_connector_options_and_error_kind_preservation() {
             ErrorKind::TimedOut,
         );
         assert_eq!(multi_err.raw_os_error(), Some(libc::ETIMEDOUT));
+        drop((bh_a, bh_b));
     });
 }
 
@@ -1054,9 +1234,11 @@ rusty_fork_test! {
             }
             Timer::new(Duration::from_millis(10)).await;
 
+            let bh_a = LoopbackBlackhole::new();
+            let bh_b = LoopbackBlackhole::new();
             let baseline_fds = count_open_fds();
-            let blackhole_a: SocketAddr = BLACKHOLE_A.parse().unwrap();
-            let blackhole_b: SocketAddr = BLACKHOLE_B.parse().unwrap();
+            let blackhole_a = bh_a.addr();
+            let blackhole_b = bh_b.addr();
             let multi_blackhole: &[SocketAddr] = &[blackhole_a, blackhole_b];
             let ka = TcpKeepalive::new()
                 .with_time(Duration::from_secs(45))
@@ -1220,6 +1402,7 @@ rusty_fork_test! {
                 baseline_fds,
                 "FD count drifted after follow-up fresh TcpStream::connect"
             );
+            drop((bh_a, bh_b));
         });
     }
 
@@ -1588,6 +1771,10 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
         .unwrap();
 
     ex.run(async move {
+        let (v4_listener, blackholes) = bind_live_with_blackholes(1);
+        let v4_live = v4_listener.local_addr().unwrap();
+        let blackhole_ip = blackholes[0].ip();
+
         let bad_udp = UdpSocket::from(Socket::from(servfail_udp));
         let good_udp = UdpSocket::from(Socket::from(std_udp));
         let good_tcp = glommio_tcp_listener(std_tcp);
@@ -1657,7 +1844,7 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
                             resp.add_answer(Record::from_rdata(
                                 q.name.clone(),
                                 60,
-                                RData::A(A(Ipv4Addr::new(10, 255, 255, 1))),
+                                RData::A(A(blackhole_ip)),
                             ));
                             resp.add_answer(Record::from_rdata(
                                 q.name.clone(),
@@ -1755,8 +1942,6 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
             }
         });
 
-        let v4_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let v4_live = v4_listener.local_addr().unwrap();
         let (mut server, mut client) = try_zip(
             v4_listener.accept(),
             TcpStream::connect_timeout(("dual.ext.test", v4_live.port()), Duration::from_secs(2)),
@@ -1766,6 +1951,7 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
         assert_eq!(client.peer_addr().unwrap(), v4_live);
         assert!(servfail_hits.get() >= 1);
         echo_round_trip(&mut client, &mut server).await;
+        drop(blackholes);
 
         let trunc_addrs: Vec<SocketAddr> =
             lookup_host("trunc.ext.test:443").await.unwrap().collect();
@@ -2236,4 +2422,463 @@ fn executor_pool_builder_dns_config_routes_all_shards_to_configured_resolver() {
         4,
         "expected exactly 1 A + 1 AAAA query per shard across 2 shards (cached on second lookup)"
     );
+}
+
+/// Verifies explicit `DnsConfig::system()` and `DnsConfig::default()`
+/// executor configurations using RFC 6761 `localhost` / `*.localhost` and
+/// literal IP addresses with zero external network traffic.
+#[test]
+fn dns_config_system_and_default_with_rfc6761_localhost_and_literals() {
+    assert_eq!(DnsConfig::system(), DnsConfig::default());
+
+    for cfg in [DnsConfig::system(), DnsConfig::default()] {
+        LocalExecutorBuilder::default()
+            .dns_config(cfg)
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let port = addr.port();
+
+                let lit: Vec<SocketAddr> = lookup_host(addr).await.unwrap().collect();
+                assert_eq!(lit, vec![addr]);
+
+                let local_addrs: Vec<SocketAddr> =
+                    lookup_host(("localhost", port)).await.unwrap().collect();
+                assert!(local_addrs.contains(&addr));
+                assert!(local_addrs.iter().all(|a| a.ip().is_loopback()));
+
+                let sub_addrs: Vec<SocketAddr> = lookup_host(format!("svc.localhost:{port}"))
+                    .await
+                    .unwrap()
+                    .collect();
+                assert!(sub_addrs.contains(&addr));
+                assert!(sub_addrs.iter().all(|a| a.ip().is_loopback()));
+
+                let (mut server, mut client) =
+                    try_zip(listener.accept(), TcpStream::connect(("localhost", port)))
+                        .await
+                        .unwrap();
+                assert_eq!(client.peer_addr().unwrap(), addr);
+                echo_round_trip(&mut client, &mut server).await;
+
+                let (mut server2, mut client2) = try_zip(
+                    listener.accept(),
+                    TcpStream::connect(format!("api.localhost:{port}")),
+                )
+                .await
+                .unwrap();
+                assert_eq!(client2.peer_addr().unwrap(), addr);
+                echo_round_trip(&mut client2, &mut server2).await;
+            });
+    }
+}
+
+/// Generic user helper forwarding an arbitrary `glommio::net::ToSocketAddrs`
+/// address to `lookup_host`, `TcpStream::connect`, and `TcpConnector::connect`.
+async fn connect_via<A: ToSocketAddrs + Copy>(
+    listener: &TcpListener,
+    connector: &TcpConnector,
+    addr: A,
+) {
+    let resolved: Vec<SocketAddr> = lookup_host(addr).await.unwrap().collect();
+    assert!(!resolved.is_empty());
+
+    let (mut s1, mut c1) = try_zip(listener.accept(), TcpStream::connect(addr))
+        .await
+        .unwrap();
+    echo_round_trip(&mut c1, &mut s1).await;
+
+    let (mut s2, mut c2) = try_zip(listener.accept(), connector.connect(addr))
+        .await
+        .unwrap();
+    echo_round_trip(&mut c2, &mut s2).await;
+}
+
+/// Generic single-ownership helpers verifying non-`Copy` `ToSocketAddrs`
+/// types (`String`, `(String, u16)`) forward cleanly without extra bounds.
+async fn lookup_via<A: ToSocketAddrs>(addr: A) -> Vec<SocketAddr> {
+    lookup_host(addr).await.unwrap().collect()
+}
+
+async fn stream_connect_via<A: ToSocketAddrs>(addr: A) -> glommio::Result<TcpStream> {
+    TcpStream::connect(addr).await
+}
+
+async fn connector_connect_via<A: ToSocketAddrs>(
+    connector: &TcpConnector,
+    addr: A,
+) -> glommio::Result<TcpStream> {
+    connector.connect(addr).await
+}
+
+/// Verifies external user code written generically over
+/// `glommio::net::ToSocketAddrs` compiles and works across `lookup_host`,
+/// `TcpStream::connect`, and `TcpConnector::connect`.
+#[test]
+fn generic_to_socket_addrs_forwarding() {
+    LocalExecutor::default().run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let addr_str = format!("127.0.0.1:{port}");
+        let addr_slice: &[SocketAddr] = &[addr];
+        let connector = TcpConnector::new().nodelay(true);
+
+        connect_via(&listener, &connector, addr).await;
+        connect_via(&listener, &connector, addr_str.as_str()).await;
+        connect_via(&listener, &connector, ("127.0.0.1", port)).await;
+        connect_via(&listener, &connector, addr_slice).await;
+
+        assert_eq!(lookup_via(addr_str.clone()).await, vec![addr]);
+        let (mut s1, mut c1) = try_zip(listener.accept(), stream_connect_via(addr_str.clone()))
+            .await
+            .unwrap();
+        echo_round_trip(&mut c1, &mut s1).await;
+
+        let (mut s2, mut c2) = try_zip(
+            listener.accept(),
+            connector_connect_via(&connector, (String::from("127.0.0.1"), port)),
+        )
+        .await
+        .unwrap();
+        echo_round_trip(&mut c2, &mut s2).await;
+    });
+}
+
+/// Verifies external `DnsError` downcasting (`NoRecords`, `ServerFailure`,
+/// `Timeout`, `NoNameservers`), RFC 6761 `localhost` / `*.localhost` zero-DNS
+/// short-circuiting, and WHATWG numeric-host rejection versus valid
+/// digit-leading hostnames with a search list configured.
+#[test]
+fn dns_error_downcasting_rfc6761_localhost_and_whatwg_numeric_forms() {
+    let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_udp.local_addr().unwrap();
+
+    let cfg = DnsConfig::custom([mock_addr])
+        .timeout(Duration::from_millis(80))
+        .attempts(1)
+        .search_domains(["search.test"])
+        .ndots(1)
+        .use_hosts_file(false)
+        .cache_capacity(0);
+
+    LocalExecutorBuilder::default()
+        .dns_config(cfg)
+        .make()
+        .unwrap()
+        .run(async move {
+            let udp = UdpSocket::from(Socket::from(mock_udp));
+            let query_count = Rc::new(Cell::new(0usize));
+            let dns_task = glommio::spawn_local({
+                let query_count = Rc::clone(&query_count);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        query_count.set(query_count.get() + 1);
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        match (qname.as_str(), q.query_type) {
+                            ("timeout.ext.test.", _) => continue,
+                            ("servfail.ext.test.", _) => {
+                                resp.metadata.response_code = ResponseCode::ServFail;
+                            }
+                            ("1password.com.", RecordType::A)
+                            | ("3m.com.", RecordType::A)
+                            | ("123.example.com.", RecordType::A)
+                            | ("example.com.", RecordType::A) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::new(127, 0, 0, 91))),
+                                ));
+                            }
+                            ("1password.com.", RecordType::AAAA)
+                            | ("3m.com.", RecordType::AAAA)
+                            | ("123.example.com.", RecordType::AAAA)
+                            | ("example.com.", RecordType::AAAA) => {}
+                            _ => {
+                                resp.metadata.response_code = ResponseCode::NXDomain;
+                            }
+                        }
+                        let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                }
+            });
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live_addr = listener.local_addr().unwrap();
+            let port = live_addr.port();
+
+            for host in ["localhost", "LOCALHOST.", "api.localhost", "a.b.localhost."] {
+                let addrs: Vec<SocketAddr> = lookup_host((host, port)).await.unwrap().collect();
+                assert_eq!(
+                    addrs,
+                    vec![
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+                    ],
+                    "unexpected RFC 6761 resolution for {host}"
+                );
+            }
+            let (mut s, mut c) = try_zip(
+                listener.accept(),
+                TcpStream::connect(("sub.localhost", port)),
+            )
+            .await
+            .unwrap();
+            echo_round_trip(&mut c, &mut s).await;
+            assert_eq!(
+                query_count.get(),
+                0,
+                "RFC 6761 localhost and *.localhost must issue zero DNS queries"
+            );
+
+            for bad_str in [
+                "127.1:80",
+                "0x7f.0.0.1:80",
+                "2130706433:80",
+                "1.2.3.4.5:80",
+                "127.0.0.1.:80",
+                "::1:1",
+            ] {
+                assert_io_err(lookup_host(bad_str).await, ErrorKind::InvalidInput);
+                assert_io_err(TcpStream::connect(bad_str).await, ErrorKind::InvalidInput);
+            }
+            for bad_host in [
+                "127.1",
+                "0x7f.0.0.1",
+                "2130706433",
+                "1.2.3.4.5",
+                "127.0.0.1.",
+            ] {
+                assert_io_err(lookup_host((bad_host, 80)).await, ErrorKind::InvalidInput);
+                assert_io_err(
+                    TcpStream::connect((bad_host, 80)).await,
+                    ErrorKind::InvalidInput,
+                );
+            }
+            assert_eq!(
+                query_count.get(),
+                0,
+                "WHATWG numeric forms and malformed IPv6 must fail locally with zero DNS queries"
+            );
+
+            for valid_host in ["1password.com", "3m.com", "123.example.com", "example.com."] {
+                let before = query_count.get();
+                let addrs: Vec<SocketAddr> =
+                    lookup_host((valid_host, 8080)).await.unwrap().collect();
+                assert_eq!(addrs, vec![SocketAddr::from(([127, 0, 0, 91], 8080))]);
+                assert!(
+                    query_count.get() > before,
+                    "{valid_host} must query upstream DNS"
+                );
+            }
+
+            let no_rec_lookup =
+                assert_io_err(lookup_host("missing.ext.test:80").await, ErrorKind::Other);
+            assert_eq!(
+                no_rec_lookup
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::NoRecords)
+            );
+            let no_rec_conn = assert_io_err(
+                TcpStream::connect("missing.ext.test:80").await,
+                ErrorKind::Other,
+            );
+            assert_eq!(
+                no_rec_conn
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::NoRecords)
+            );
+
+            let sf_lookup =
+                assert_io_err(lookup_host("servfail.ext.test:80").await, ErrorKind::Other);
+            assert_eq!(
+                sf_lookup
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::ServerFailure {
+                    server: mock_addr,
+                    rcode: u16::from(ResponseCode::ServFail),
+                })
+            );
+            let sf_conn = assert_io_err(
+                TcpStream::connect("servfail.ext.test:80").await,
+                ErrorKind::Other,
+            );
+            assert_eq!(
+                sf_conn.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::ServerFailure {
+                    server: mock_addr,
+                    rcode: u16::from(ResponseCode::ServFail),
+                })
+            );
+
+            let to_lookup = assert_io_err(
+                lookup_host("timeout.ext.test:80").await,
+                ErrorKind::TimedOut,
+            );
+            assert_eq!(
+                to_lookup
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::Timeout)
+            );
+            let to_conn = assert_io_err(
+                TcpStream::connect("timeout.ext.test:80").await,
+                ErrorKind::TimedOut,
+            );
+            assert_eq!(
+                to_conn.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::Timeout)
+            );
+
+            dns_task.cancel().await;
+        });
+
+    LocalExecutorBuilder::default()
+        .dns_config(DnsConfig::custom([]).use_hosts_file(false))
+        .make()
+        .unwrap()
+        .run(async {
+            let ns_lookup = assert_io_err(
+                lookup_host("no-ns.ext.test:80").await,
+                ErrorKind::InvalidInput,
+            );
+            assert_eq!(
+                ns_lookup
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::NoNameservers)
+            );
+            let ns_conn = assert_io_err(
+                TcpStream::connect("no-ns.ext.test:80").await,
+                ErrorKind::InvalidInput,
+            );
+            assert_eq!(
+                ns_conn.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+                Some(&DnsError::NoNameservers)
+            );
+        });
+}
+
+/// Verifies Happy Eyeballs fast failover past refused addresses while an older
+/// blackholed attempt remains pending (`[blackhole, refused, refused, live]`
+/// in `< 500 ms`) and `TcpStream::connect` search-domain continuation on
+/// `SERVFAIL` vs immediate stop on `ConnectionRefused`.
+#[test]
+fn happy_eyeballs_fast_failover_and_search_servfail_continuation() {
+    let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_udp.local_addr().unwrap();
+
+    LocalExecutorBuilder::default()
+        .dns_config(
+            DnsConfig::custom([mock_addr])
+                .search_domains(["a.test", "b.test"])
+                .ndots(1)
+                .timeout(Duration::from_secs(2))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0),
+        )
+        .make()
+        .unwrap()
+        .run(async move {
+            let bh = LoopbackBlackhole::new();
+            let (_g1, refused1) = closed_loopback_v4();
+            let (_g2, refused2) = closed_loopback_v4();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let live = listener.local_addr().unwrap();
+            let addrs: &[SocketAddr] = &[bh.addr(), refused1, refused2, live];
+
+            let start = Instant::now();
+            let (mut server, mut client) = try_zip(
+                listener.accept(),
+                TcpStream::connect_timeout(addrs, Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(client.peer_addr().unwrap(), live);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "expected ~250ms fast failover past refused addresses, elapsed={elapsed:?}"
+            );
+            echo_round_trip(&mut client, &mut server).await;
+            drop(bh);
+
+            let udp = UdpSocket::from(Socket::from(mock_udp));
+            let refused_b_hits = Rc::new(Cell::new(0usize));
+            let dns_task = glommio::spawn_local({
+                let refused_b_hits = Rc::clone(&refused_b_hits);
+                async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        match (qname.as_str(), q.query_type) {
+                            ("host.a.test.", _) => {
+                                resp.metadata.response_code = ResponseCode::ServFail;
+                            }
+                            ("host.b.test.", RecordType::A)
+                            | ("refused.a.test.", RecordType::A) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            ("host.b.test.", RecordType::AAAA)
+                            | ("refused.a.test.", RecordType::AAAA) => {}
+                            ("refused.b.test.", _) => {
+                                refused_b_hits.set(refused_b_hits.get() + 1);
+                            }
+                            _ => {
+                                resp.metadata.response_code = ResponseCode::NXDomain;
+                            }
+                        }
+                        let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                }
+            });
+
+            let (mut s2, mut c2) =
+                try_zip(listener.accept(), TcpStream::connect(("host", live.port())))
+                    .await
+                    .unwrap();
+            assert_eq!(c2.peer_addr().unwrap(), live);
+            echo_round_trip(&mut c2, &mut s2).await;
+
+            assert_io_err(
+                TcpStream::connect(("refused", refused1.port())).await,
+                ErrorKind::ConnectionRefused,
+            );
+            assert_eq!(
+                refused_b_hits.get(),
+                0,
+                "must not continue to b.test after a.test resolved and connect failed"
+            );
+
+            dns_task.cancel().await;
+        });
 }

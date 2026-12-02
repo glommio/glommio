@@ -5415,167 +5415,170 @@ mod tests {
             .count()
     }
 
-    /// Verifies singleflight coalescing (200 concurrent cold-cache lookups ->
-    /// 1 `A` + 1 `AAAA` upstream query), leader early cancellation while
-    /// follower waits and succeeds, and full cancellation of all waiters with
-    /// zero leaked FDs.
     #[cfg(not(miri))]
-    #[test]
-    fn singleflight_coalescing_leader_cancel_and_all_cancel_fd_hygiene() {
-        use hickory_proto::rr::rdata::AAAA;
-        use std::cell::Cell;
+    use rusty_fork::rusty_fork_test;
 
-        let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = std_udp.local_addr().unwrap();
+    #[cfg(not(miri))]
+    rusty_fork_test! {
+        /// Verifies singleflight coalescing (200 concurrent cold-cache lookups
+        /// -> 1 `A` + 1 `AAAA` upstream query), leader early cancellation while
+        /// follower waits and succeeds, and full cancellation of all waiters
+        /// with zero leaked FDs. Forked so `/proc/self/fd` has zero cross-test
+        /// noise.
+        #[test]
+        fn singleflight_coalescing_leader_cancel_and_all_cancel_fd_hygiene() {
+            use hickory_proto::rr::rdata::AAAA;
+            use std::cell::Cell;
 
-        let cfg = DnsConfig::custom([server_addr])
-            .timeout(Duration::from_secs(2))
-            .attempts(1)
-            .use_hosts_file(false)
-            .cache_capacity(0);
+            let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = std_udp.local_addr().unwrap();
 
-        let ex = crate::LocalExecutorBuilder::default()
-            .dns_config(cfg)
-            .make()
-            .unwrap();
+            let cfg = DnsConfig::custom([server_addr])
+                .timeout(Duration::from_secs(2))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0);
 
-        ex.run(async move {
-            let udp = Rc::new(UdpSocket::from(Socket::from(std_udp)));
-            let a_queries = Rc::new(Cell::new(0usize));
-            let aaaa_queries = Rc::new(Cell::new(0usize));
-            let cancel_all_queries = Rc::new(Cell::new(0usize));
+            let ex = crate::LocalExecutorBuilder::default()
+                .dns_config(cfg)
+                .make()
+                .unwrap();
 
-            let udp_task = crate::spawn_local({
-                let udp = Rc::clone(&udp);
-                let a_queries = Rc::clone(&a_queries);
-                let aaaa_queries = Rc::clone(&aaaa_queries);
-                let cancel_all_queries = Rc::clone(&cancel_all_queries);
-                async move {
-                    let mut buf = [0u8; 2048];
-                    loop {
-                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
-                            break;
-                        };
-                        let Ok(req) = Message::from_vec(&buf[..n]) else {
-                            continue;
-                        };
-                        let q = req.queries[0].clone();
-                        let qname = q.name.to_ascii().to_ascii_lowercase();
-                        if qname == "cancel-all.sf.test." {
-                            cancel_all_queries.set(cancel_all_queries.get() + 1);
-                            continue;
-                        }
-                        if qname == "coalesce.sf.test." {
-                            match q.query_type {
-                                RecordType::A => a_queries.set(a_queries.get() + 1),
-                                RecordType::AAAA => aaaa_queries.set(aaaa_queries.get() + 1),
-                                _ => {}
+            ex.run(async move {
+                let udp = Rc::new(UdpSocket::from(Socket::from(std_udp)));
+                let a_queries = Rc::new(Cell::new(0usize));
+                let aaaa_queries = Rc::new(Cell::new(0usize));
+                let cancel_all_queries = Rc::new(Cell::new(0usize));
+
+                let udp_task = crate::spawn_local({
+                    let udp = Rc::clone(&udp);
+                    let a_queries = Rc::clone(&a_queries);
+                    let aaaa_queries = Rc::clone(&aaaa_queries);
+                    let cancel_all_queries = Rc::clone(&cancel_all_queries);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let qname = q.name.to_ascii().to_ascii_lowercase();
+                            if qname == "cancel-all.sf.test." {
+                                cancel_all_queries.set(cancel_all_queries.get() + 1);
+                                continue;
                             }
-                        }
-                        let udp_reply = Rc::clone(&udp);
-                        crate::spawn_local(async move {
-                            Timer::new(Duration::from_millis(60)).await;
-                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
-                            resp.add_query(q.clone());
-                            match q.query_type {
-                                RecordType::A => {
-                                    resp.add_answer(Record::from_rdata(
-                                        q.name.clone(),
-                                        60,
-                                        RData::A(A(Ipv4Addr::new(127, 0, 0, 71))),
-                                    ));
+                            if qname == "coalesce.sf.test." {
+                                match q.query_type {
+                                    RecordType::A => a_queries.set(a_queries.get() + 1),
+                                    RecordType::AAAA => aaaa_queries.set(aaaa_queries.get() + 1),
+                                    _ => {}
                                 }
-                                RecordType::AAAA => {
-                                    resp.add_answer(Record::from_rdata(
-                                        q.name.clone(),
-                                        60,
-                                        RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
-                                    ));
-                                }
-                                _ => {}
                             }
-                            let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
-                        })
-                        .detach();
+                            let udp_reply = Rc::clone(&udp);
+                            crate::spawn_local(async move {
+                                Timer::new(Duration::from_millis(60)).await;
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                match q.query_type {
+                                    RecordType::A => {
+                                        resp.add_answer(Record::from_rdata(
+                                            q.name.clone(),
+                                            60,
+                                            RData::A(A(Ipv4Addr::new(127, 0, 0, 71))),
+                                        ));
+                                    }
+                                    RecordType::AAAA => {
+                                        resp.add_answer(Record::from_rdata(
+                                            q.name.clone(),
+                                            60,
+                                            RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                                let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                            })
+                            .detach();
+                        }
                     }
-                }
-            });
+                });
 
-            let mut tasks = Vec::with_capacity(200);
-            for _ in 0..200 {
-                tasks.push(crate::spawn_local(async {
-                    lookup_host("coalesce.sf.test:8080")
+                let mut tasks = Vec::with_capacity(200);
+                for _ in 0..200 {
+                    tasks.push(crate::spawn_local(async {
+                        lookup_host("coalesce.sf.test:8080")
+                            .await
+                            .unwrap()
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for task in tasks {
+                    let addrs = task.await;
+                    assert_eq!(
+                        addrs,
+                        vec![
+                            SocketAddr::from((Ipv6Addr::LOCALHOST, 8080)),
+                            SocketAddr::from(([127, 0, 0, 71], 8080)),
+                        ]
+                    );
+                }
+                assert_eq!(a_queries.get(), 1, "expected 1 coalesced A query");
+                assert_eq!(aaaa_queries.get(), 1, "expected 1 coalesced AAAA query");
+
+                let leader = crate::spawn_local(async {
+                    lookup_host("leader-drop.sf.test:80")
                         .await
                         .unwrap()
                         .collect::<Vec<_>>()
-                }));
-            }
-            for task in tasks {
-                let addrs = task.await;
+                });
+                let follower = crate::spawn_local(async {
+                    lookup_host("leader-drop.sf.test:80")
+                        .await
+                        .unwrap()
+                        .collect::<Vec<_>>()
+                });
+                Timer::new(Duration::from_millis(15)).await;
+                leader.cancel().await;
+                let follower_addrs = follower.await;
                 assert_eq!(
-                    addrs,
+                    follower_addrs,
                     vec![
-                        SocketAddr::from((Ipv6Addr::LOCALHOST, 8080)),
-                        SocketAddr::from(([127, 0, 0, 71], 8080)),
+                        SocketAddr::from((Ipv6Addr::LOCALHOST, 80)),
+                        SocketAddr::from(([127, 0, 0, 71], 80)),
                     ]
                 );
-            }
-            assert_eq!(a_queries.get(), 1, "expected 1 coalesced A query");
-            assert_eq!(aaaa_queries.get(), 1, "expected 1 coalesced AAAA query");
 
-            let leader = crate::spawn_local(async {
-                lookup_host("leader-drop.sf.test:80")
-                    .await
-                    .unwrap()
-                    .collect::<Vec<_>>()
-            });
-            let follower = crate::spawn_local(async {
-                lookup_host("leader-drop.sf.test:80")
-                    .await
-                    .unwrap()
-                    .collect::<Vec<_>>()
-            });
-            Timer::new(Duration::from_millis(15)).await;
-            leader.cancel().await;
-            let follower_addrs = follower.await;
-            assert_eq!(
-                follower_addrs,
-                vec![
-                    SocketAddr::from((Ipv6Addr::LOCALHOST, 80)),
-                    SocketAddr::from(([127, 0, 0, 71], 80)),
-                ]
-            );
+                let baseline_fds = count_open_fds();
+                let w1 = crate::spawn_local(async {
+                    let _ = lookup_host("cancel-all.sf.test:80").await;
+                });
+                let w2 = crate::spawn_local(async {
+                    let _ = lookup_host("cancel-all.sf.test:80").await;
+                });
+                let wait_dl = Instant::now() + Duration::from_secs(2);
+                while cancel_all_queries.get() < 2 {
+                    assert!(Instant::now() < wait_dl, "queries never reached mock");
+                    Timer::new(Duration::from_millis(2)).await;
+                }
+                w1.cancel().await;
+                w2.cancel().await;
+                let fd_dl = Instant::now() + Duration::from_secs(2);
+                while count_open_fds() != baseline_fds && Instant::now() < fd_dl {
+                    Timer::new(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    count_open_fds(),
+                    baseline_fds,
+                    "dropping all singleflight waiters leaked FDs"
+                );
 
-            let baseline_fds = count_open_fds();
-            let w1 = crate::spawn_local(async {
-                let _ = lookup_host("cancel-all.sf.test:80").await;
+                udp_task.cancel().await;
             });
-            let w2 = crate::spawn_local(async {
-                let _ = lookup_host("cancel-all.sf.test:80").await;
-            });
-            let wait_dl = Instant::now() + Duration::from_secs(2);
-            while cancel_all_queries.get() < 2 {
-                assert!(Instant::now() < wait_dl, "queries never reached mock");
-                Timer::new(Duration::from_millis(2)).await;
-            }
-            w1.cancel().await;
-            w2.cancel().await;
-            let fd_dl = Instant::now() + Duration::from_secs(2);
-            while count_open_fds() != baseline_fds && Instant::now() < fd_dl {
-                Timer::new(Duration::from_millis(5)).await;
-            }
-            assert_eq!(
-                count_open_fds(),
-                baseline_fds,
-                "dropping all singleflight waiters leaked FDs"
-            );
-
-            udp_task.cancel().await;
-        });
+        }
     }
-
-    #[cfg(not(miri))]
-    use rusty_fork::rusty_fork_test;
 
     #[cfg(not(miri))]
     rusty_fork_test! {

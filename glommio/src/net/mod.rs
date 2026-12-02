@@ -109,6 +109,35 @@ fn yolo_recv(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<usize>> {
     unless_would_block(socket::recv(fd, buf, MsgFlags::MSG_DONTWAIT))
 }
 
+/// Attempts a single non-blocking `recv(2)` with `MSG_TRUNC`, returning
+/// `(copied_len, truncated)` where `copied_len == real_len.min(buf.len())` and
+/// `truncated == (real_len > buf.len())`, or `None` when the socket has nothing
+/// ready (`EAGAIN` / `EWOULDBLOCK`).
+fn yolo_recv_with_trunc(fd: RawFd, buf: &mut [u8]) -> Option<io::Result<(usize, bool)>> {
+    let flags = (MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_TRUNC).bits();
+    let ret = unsafe {
+        libc::recv(
+            fd,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            flags,
+        )
+    };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) => None,
+            #[allow(unreachable_patterns)]
+            Some(libc::EWOULDBLOCK) => None,
+            _ => Some(Err(err)),
+        }
+    } else {
+        let real_len = ret as usize;
+        let copied = real_len.min(buf.len());
+        Some(Ok((copied, real_len > buf.len())))
+    }
+}
+
 /// One non-blocking `recv` into an uninitialized slice; `None` when the socket
 /// has nothing ready (`EAGAIN`/`EWOULDBLOCK`).
 ///
@@ -217,7 +246,7 @@ mod tcp_socket;
 mod udp_socket;
 mod unix;
 pub use self::{
-    dns::{lookup_host, DnsConfig, ToSocketAddrs},
+    dns::{lookup_host, DnsConfig, DnsError, ToSocketAddrs},
     stream::{Buffered, NonBuffered, OwnedRxBuf, Preallocated, RxBuf},
     tcp_socket::{
         AcceptedTcpStream, TcpConnector, TcpKeepalive, TcpListener, TcpListenerBuilder,

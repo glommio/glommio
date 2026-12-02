@@ -6144,8 +6144,8 @@ mod tests {
         let ex = LocalExecutorBuilder::default()
             .dns_config(
                 crate::net::DnsConfig::custom([mock_addr])
-                    .with_timeout(Duration::from_secs(2))
-                    .with_use_hosts_file(false),
+                    .timeout(Duration::from_secs(2))
+                    .use_hosts_file(false),
             )
             .make()
             .unwrap();
@@ -6230,9 +6230,9 @@ mod tests {
         let ex = LocalExecutorBuilder::default()
             .dns_config(
                 crate::net::DnsConfig::custom([mock_addr])
-                    .with_timeout(Duration::from_secs(5))
-                    .with_attempts(1)
-                    .with_use_hosts_file(false),
+                    .timeout(Duration::from_secs(5))
+                    .attempts(1)
+                    .use_hosts_file(false),
             )
             .make()
             .unwrap();
@@ -6323,8 +6323,8 @@ mod tests {
         let ex = LocalExecutorBuilder::default()
             .dns_config(
                 crate::net::DnsConfig::custom([mock_addr])
-                    .with_timeout(Duration::from_secs(2))
-                    .with_use_hosts_file(false),
+                    .timeout(Duration::from_secs(2))
+                    .use_hosts_file(false),
             )
             .make()
             .unwrap();
@@ -6419,8 +6419,8 @@ mod tests {
         let ex = LocalExecutorBuilder::default()
             .dns_config(
                 crate::net::DnsConfig::custom([mock_addr])
-                    .with_timeout(Duration::from_secs(2))
-                    .with_use_hosts_file(false),
+                    .timeout(Duration::from_secs(2))
+                    .use_hosts_file(false),
             )
             .make()
             .unwrap();
@@ -6552,8 +6552,8 @@ mod tests {
         let ex = LocalExecutorBuilder::default()
             .dns_config(
                 crate::net::DnsConfig::custom([mock_addr])
-                    .with_timeout(Duration::from_secs(2))
-                    .with_use_hosts_file(false),
+                    .timeout(Duration::from_secs(2))
+                    .use_hosts_file(false),
             )
             .make()
             .unwrap();

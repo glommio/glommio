@@ -17,8 +17,8 @@ use futures_lite::{
 };
 use glommio::{
     net::{
-        lookup_host, DnsConfig, TcpConnector, TcpKeepalive, TcpListener, TcpListenerBuilder,
-        TcpStream, UdpSocket, UnixListener, UnixStream,
+        lookup_host, DnsConfig, DnsError, TcpConnector, TcpKeepalive, TcpListener,
+        TcpListenerBuilder, TcpStream, UdpSocket, UnixListener, UnixStream,
     },
     timer::Timer,
     GlommioError, Latency, LocalExecutor, LocalExecutorBuilder, LocalExecutorPoolBuilder,
@@ -1231,10 +1231,10 @@ rusty_fork_test! {
     fn dns_mid_flight_cancellation_leaks_zero_fds_and_spawns_zero_os_threads() {
         let (std_udp, std_tcp, mock_addr) = bind_mock_dns_udp_and_tcp();
         let cfg = DnsConfig::custom([mock_addr])
-            .with_timeout(Duration::from_secs(5))
-            .with_attempts(1)
-            .with_use_hosts_file(false)
-            .with_cache_capacity(0);
+            .timeout(Duration::from_secs(5))
+            .attempts(1)
+            .use_hosts_file(false)
+            .cache_capacity(0);
 
         LocalExecutorBuilder::default()
             .dns_config(cfg)
@@ -1460,10 +1460,10 @@ fn native_dns_slow_and_blackholed_keeps_pinned_core_responsive() {
     let ex = LocalExecutorBuilder::new(pinned_placement())
         .dns_config(
             DnsConfig::custom([slow_addr])
-                .with_timeout(Duration::from_secs(5))
-                .with_attempts(1)
-                .with_use_hosts_file(false)
-                .with_cache_capacity(0),
+                .timeout(Duration::from_secs(5))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0),
         )
         .make()
         .unwrap();
@@ -1575,12 +1575,12 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
     let (std_udp, std_tcp, good_addr) = bind_mock_dns_udp_and_tcp();
 
     let cfg = DnsConfig::custom([servfail_addr, good_addr])
-        .with_timeout(Duration::from_millis(250))
-        .with_attempts(2)
-        .with_search_domains(["svc.internal"])
-        .with_ndots(2)
-        .with_use_hosts_file(false)
-        .with_cache_capacity(64);
+        .timeout(Duration::from_millis(250))
+        .attempts(2)
+        .search_domains(["svc.internal"])
+        .ndots(2)
+        .use_hosts_file(false)
+        .cache_capacity(64);
 
     let ex = LocalExecutorBuilder::default()
         .dns_config(cfg)
@@ -1824,7 +1824,7 @@ fn native_dns_happy_eyeballs_tcp_fallback_failover_spoof_search_and_ttl_cache() 
 }
 
 /// Verifies that a continuous flood of spoofed/mismatched-TXID UDP packets
-/// cannot bypass `DnsConfig::with_timeout` or starve sibling latency-sensitive
+/// cannot bypass `DnsConfig::timeout` or starve sibling latency-sensitive
 /// timers on a `Placement::Fixed` executor core.
 #[test]
 fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
@@ -1833,10 +1833,10 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
     let flood_udp = mock_udp.try_clone().unwrap();
 
     let cfg = DnsConfig::custom([mock_addr])
-        .with_timeout(Duration::from_millis(120))
-        .with_attempts(1)
-        .with_use_hosts_file(false)
-        .with_cache_capacity(0);
+        .timeout(Duration::from_millis(120))
+        .attempts(1)
+        .use_hosts_file(false)
+        .cache_capacity(0);
 
     let ex = LocalExecutorBuilder::new(pinned_placement())
         .dns_config(cfg)
@@ -1935,7 +1935,10 @@ fn native_dns_spoofed_udp_flood_respects_deadline_and_keeps_core_responsive() {
         ticker_task.cancel().await;
 
         let err = assert_io_err(lookup_res.map(|_| ()), ErrorKind::TimedOut);
-        assert_eq!(err.raw_os_error(), Some(libc::ETIMEDOUT));
+        assert_eq!(
+            err.get_ref().and_then(|e| e.downcast_ref::<DnsError>()),
+            Some(&DnsError::Timeout)
+        );
         assert!(
             elapsed >= Duration::from_millis(95),
             "spoofed UDP flood timed out unexpectedly early: {elapsed:?}"
@@ -1973,10 +1976,10 @@ fn rfc8305_resolution_delay_connects_ipv4_while_aaaa_blackholed() {
     let mock_addr = mock_udp.local_addr().unwrap();
 
     let cfg = DnsConfig::custom([mock_addr])
-        .with_timeout(Duration::from_secs(5))
-        .with_attempts(1)
-        .with_use_hosts_file(false)
-        .with_cache_capacity(0);
+        .timeout(Duration::from_secs(5))
+        .attempts(1)
+        .use_hosts_file(false)
+        .cache_capacity(0);
 
     let ex = LocalExecutorBuilder::default()
         .dns_config(cfg)
@@ -2201,10 +2204,10 @@ fn executor_pool_builder_dns_config_routes_all_shards_to_configured_resolver() {
     });
 
     let cfg = DnsConfig::custom([mock_addr])
-        .with_timeout(Duration::from_secs(2))
-        .with_attempts(1)
-        .with_use_hosts_file(false)
-        .with_cache_capacity(64);
+        .timeout(Duration::from_secs(2))
+        .attempts(1)
+        .use_hosts_file(false)
+        .cache_capacity(64);
 
     let handles = LocalExecutorPoolBuilder::new(PoolPlacement::Unbound(2))
         .dns_config(cfg)

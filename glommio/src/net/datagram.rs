@@ -111,6 +111,38 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         }
     }
 
+    /// Receives a datagram with `MSG_TRUNC`, returning `(copied_len, truncated)`
+    /// where `copied_len` is clamped to `buf.len()` so oversized datagrams never
+    /// panic on copy and `truncated` is `true` when the kernel reported a real
+    /// datagram length strictly larger than the receive buffer.
+    pub(crate) async fn recv_with_trunc(&self, buf: &mut [u8]) -> io::Result<(usize, bool)> {
+        match self.yolo_rx_with_trunc(buf) {
+            Some(res) => res,
+            None => {
+                let source = self.reactor.upgrade().unwrap().rushed_recv(
+                    self.socket.as_raw_fd(),
+                    buf.len(),
+                    MsgFlags::MSG_TRUNC,
+                    self.read_timeout.get(),
+                )?;
+                let real_len = source.collect_rw().await?;
+                let src = match source.extract_source_type() {
+                    SourceType::SockRecv(mut dma) => {
+                        let mut dma = dma.take().unwrap();
+                        let copied = real_len.min(buf.len()).min(dma.len());
+                        dma.trim_to_size(copied);
+                        dma
+                    }
+                    _ => unreachable!(),
+                };
+                let copied = src.len();
+                buf[..copied].copy_from_slice(&src.as_bytes()[..copied]);
+                self.rx_yolo.set(true);
+                Ok((copied, real_len > copied))
+            }
+        }
+    }
+
     async fn recv_blocking(&self, buf: &mut [u8], flags: MsgFlags) -> io::Result<usize> {
         let source = self.reactor.upgrade().unwrap().rushed_recv(
             self.socket.as_raw_fd(),
@@ -238,6 +270,18 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
     fn yolo_rx(&self, buf: &mut [u8]) -> Option<io::Result<usize>> {
         if self.rx_yolo.get() {
             super::yolo_recv(self.socket.as_raw_fd(), buf)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.rx_yolo.set(false);
+            None
+        })
+    }
+
+    fn yolo_rx_with_trunc(&self, buf: &mut [u8]) -> Option<io::Result<(usize, bool)>> {
+        if self.rx_yolo.get() {
+            super::yolo_recv_with_trunc(self.socket.as_raw_fd(), buf)
         } else {
             None
         }

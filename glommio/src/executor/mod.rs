@@ -1366,8 +1366,27 @@ impl LocalExecutorBuilder {
     /// Configures this executor's shard-local asynchronous DNS resolver.
     ///
     /// Defaults to [`DnsConfig::system`](crate::net::DnsConfig::system), which
-    /// lazily loads `/etc/resolv.conf` and `/etc/hosts` on the first non-literal
-    /// hostname lookup.
+    /// lazily loads `/etc/resolv.conf` and `/etc/hosts` off the executor thread
+    /// on the first non-literal hostname lookup while performing network DNS
+    /// resolution natively on `io_uring`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{net::DnsConfig, LocalExecutorBuilder};
+    /// use std::{net::SocketAddr, time::Duration};
+    ///
+    /// let ns: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    /// let ex = LocalExecutorBuilder::default()
+    ///     .dns_config(
+    ///         DnsConfig::custom([ns])
+    ///             .timeout(Duration::from_secs(2))
+    ///             .use_hosts_file(false),
+    ///     )
+    ///     .make()
+    ///     .unwrap();
+    /// ex.run(async {});
+    /// ```
     #[must_use = "The builder must be built to be useful"]
     pub fn dns_config(mut self, config: crate::net::DnsConfig) -> Self {
         self.dns_config = config;
@@ -1718,6 +1737,24 @@ impl LocalExecutorPoolBuilder {
 
     /// Configures each executor's shard-local asynchronous DNS resolver.
     /// See [`LocalExecutorBuilder::dns_config`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use glommio::{net::DnsConfig, LocalExecutorPoolBuilder, PoolPlacement};
+    /// use std::{net::SocketAddr, time::Duration};
+    ///
+    /// let ns: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    /// let handles = LocalExecutorPoolBuilder::new(PoolPlacement::Unbound(2))
+    ///     .dns_config(
+    ///         DnsConfig::custom([ns])
+    ///             .timeout(Duration::from_secs(2))
+    ///             .use_hosts_file(false),
+    ///     )
+    ///     .on_all_shards(|| async {})
+    ///     .unwrap();
+    /// handles.join_all();
+    /// ```
     #[must_use = "The builder must be built to be useful"]
     pub fn dns_config(mut self, config: crate::net::DnsConfig) -> Self {
         self.dns_config = config;
@@ -1912,10 +1949,11 @@ pub(super) fn with_executor_context<T>(f: impl FnOnce(Option<&ExecutorContext>) 
     }
 }
 
-/// Returns a handle to the active executor's shard-local DNS resolver, or
-/// `None` if called outside [`LocalExecutor::run`].
+/// Returns a handle to the active executor's shard-local DNS resolver, lazily
+/// initializing it on the first call, or `None` if called outside
+/// [`LocalExecutor::run`].
 pub(crate) fn try_dns_resolver() -> Option<Rc<RefCell<crate::net::dns::ShardDnsResolver>>> {
-    with_executor_context(|context| context.map(|ctx| Rc::clone(&ctx.dns)))
+    with_executor_context(|context| context.and_then(|ctx| ctx.dns.borrow_mut().get_or_init()))
 }
 
 pub struct LocalExecutorConfig {
@@ -2037,14 +2075,11 @@ impl LocalExecutor {
             blocking_thread,
             config.recv_buffers,
         )?);
-        let dns = Rc::new(RefCell::new(crate::net::dns::ShardDnsResolver::new(
-            config.dns_config,
-        )));
+        let dns = RefCell::new(crate::net::dns::LazyDnsResolver::new(config.dns_config));
         let tasks = Rc::new(TaskRegistry::new(WeakExecutorContext::new(
             id,
             &queues,
             &reactor,
-            &dns,
             config.on_unobserved_panic.clone(),
         )));
         trace!(id = id, "Creating executor");
@@ -2573,6 +2608,12 @@ impl<T> Task<T> {
     /// ```
     pub fn detach(self) -> task::JoinHandle<T> {
         self.0.detach()
+    }
+
+    /// Cancels the task and drops its future immediately if it is not currently
+    /// being polled.
+    pub(crate) fn cancel_in_place(&self) {
+        self.0.cancel_in_place();
     }
 
     /// Cancels the task and waits for it to stop running.

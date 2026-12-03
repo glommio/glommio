@@ -37,18 +37,18 @@ pub struct UdpSocket {
     /// stop asking the kernel. A failed `connect` to a non-zero port leaves
     /// the previous peer in place, so this stays set on error. Any polled
     /// `connect` attempt to port 0 conservatively clears this flag before
-    /// submitting the operation (so cancelling mid-flight never leaves stale
-    /// `connected == true` state) and unconditionally writes `port != 0` on
-    /// `Ok(_)` completion (closing the race where a sibling `recv`/`peek`
-    /// calls `getpeername` while the port-0 `connect` is in flight and
-    /// re-sets `connected = true`), since clearing the remote port makes
-    /// `getpeername` report `ENOTCONN` (even though Linux may retain the
-    /// remote IP receive filter); if a port-0 `connect` fails without
-    /// clearing the prior peer port, the next `recv` or `peek` re-checks
-    /// `getpeername` once and restores it. An unconnected answer is not
-    /// kept, since the socket may be connected later through its descriptor.
-    /// A disconnect made directly through the raw descriptor (`connect` with
-    /// `AF_UNSPEC`) is not seen: `recv` then takes datagrams from any sender.
+    /// submitting the operation, clears it again on drop if cancelled
+    /// mid-flight, and unconditionally writes `port != 0` on `Ok(_)`
+    /// completion (closing the race where a sibling `recv`/`peek` calls
+    /// `getpeername` while the port-0 `connect` is in flight and re-sets
+    /// `connected = true`), since clearing the remote port makes `getpeername`
+    /// report `ENOTCONN` (even though Linux may retain the remote IP receive
+    /// filter); if a port-0 `connect` fails or is cancelled without clearing
+    /// the prior peer port, the next `recv` or `peek` re-checks `getpeername`
+    /// once and restores it. An unconnected answer is not kept, since the
+    /// socket may be connected later through its descriptor. A disconnect made
+    /// directly through the raw descriptor (`connect` with `AF_UNSPEC`) is not
+    /// seen: `recv` then takes datagrams from any sender.
     connected: Cell<bool>,
 }
 
@@ -120,6 +120,18 @@ fn empty_send_to_addr_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "no addresses to send data to")
 }
 
+/// Guard that clears [`UdpSocket::connected`] when dropped, ensuring a
+/// cancelled or failed port-0 `connect` inside [`UdpSocket::connect_addrs`]
+/// clears `connected` even if a concurrent sibling `recv` or `peek` re-set it
+/// via `getpeername` before the kernel processed the port-0 connect.
+struct ClearConnectedOnDrop<'a>(&'a Cell<bool>);
+
+impl Drop for ClearConnectedOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 enum UdpConnectFuture<'a> {
     ImmediateErr(Option<Box<GlommioError<()>>>),
     Single {
@@ -128,16 +140,30 @@ enum UdpConnectFuture<'a> {
         port_nonzero: bool,
     },
     Boxed(Pin<Box<dyn Future<Output = Result<()>> + 'a>>),
+    Done,
+}
+
+impl Drop for UdpConnectFuture<'_> {
+    fn drop(&mut self) {
+        if let Self::Single {
+            socket,
+            port_nonzero: false,
+            ..
+        } = self
+        {
+            socket.connected.set(false);
+        }
+    }
 }
 
 impl Future for UdpConnectFuture<'_> {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match &mut *self {
-            Self::ImmediateErr(err) => Poll::Ready(Err(*err
+        let res = match &mut *self {
+            Self::ImmediateErr(err) => Err(*err
                 .take()
-                .expect("UdpConnectFuture polled after completion"))),
+                .expect("UdpConnectFuture polled after completion")),
             Self::Single {
                 socket,
                 source,
@@ -145,12 +171,15 @@ impl Future for UdpConnectFuture<'_> {
             } => match ready!(source.poll_collect_rw(cx)) {
                 Ok(_) => {
                     socket.connected.set(*port_nonzero);
-                    Poll::Ready(Ok(()))
+                    Ok(())
                 }
-                Err(err) => Poll::Ready(Err(err.into())),
+                Err(err) => Err(err.into()),
             },
-            Self::Boxed(fut) => fut.as_mut().poll(cx),
-        }
+            Self::Boxed(fut) => ready!(fut.as_mut().poll(cx)),
+            Self::Done => panic!("UdpConnectFuture polled after completion"),
+        };
+        *self = Self::Done;
+        Poll::Ready(res)
     }
 }
 
@@ -349,8 +378,14 @@ impl UdpSocket {
         let mut last_err = None;
         for addr in addrs {
             let source = self.start_connect_source(addr);
+            let _clear_on_drop = if addr.port() == 0 {
+                Some(ClearConnectedOnDrop(&self.connected))
+            } else {
+                None
+            };
             match source.collect_rw().await {
                 Ok(_) => {
+                    drop(_clear_on_drop);
                     self.connected.set(addr.port() != 0);
                     return Ok(());
                 }
@@ -2417,10 +2452,12 @@ mod tests {
     /// Regression: verifies that when a sibling caller on a shared
     /// `Rc<UdpSocket>` runs `peek`/`recv` (calling `getpeername` and setting
     /// `connected = true`) while a port-0 `connect` is already in flight,
-    /// completing the port-0 `connect` unconditionally clears `connected` on
-    /// both the single-address (`UdpConnectFuture::Single`) and multi-address
-    /// (`connect_addrs`) paths so subsequent `peek`/`recv` fail with
-    /// `ENOTCONN` instead of accepting unrelated datagrams.
+    /// both completing AND dropping the port-0 `connect` unconditionally clear
+    /// `connected` on both the single-address (`UdpConnectFuture::Single`) and
+    /// multi-address (`connect_addrs`) paths so subsequent `peek`/`recv` fail
+    /// with `ENOTCONN` instead of accepting unrelated datagrams, while
+    /// post-completion drop (`UdpConnectFuture::Done`) and multi-address
+    /// port-0 failover never clobber a subsequent non-zero `connect`.
     #[test]
     fn udp_port_zero_connect_clears_connected_even_after_inflight_sibling_peek() {
         LocalExecutorBuilder::default()
@@ -2433,6 +2470,7 @@ mod tests {
                 let peer_addr = peer.local_addr().unwrap();
                 let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
                 let port_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let port_zero_pair = [port_zero, port_zero];
                 let mut buf = [0u8; 32];
 
                 assert!(udp.connected.get());
@@ -2473,7 +2511,6 @@ mod tests {
                 udp.connect(peer_addr).await.unwrap();
                 assert!(udp.connected.get());
                 peer.send(b"pre-multi").await.unwrap();
-                let port_zero_pair = [port_zero, port_zero];
                 let mut multi_fut = Box::pin(udp.connect(&port_zero_pair[..]));
                 assert!(poll_once(&mut multi_fut).await.is_none());
                 assert!(!udp.connected.get());
@@ -2506,6 +2543,123 @@ mod tests {
                 let (n, from) = udp.recv_from(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], b"intruder-multi");
                 assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                peer.send(b"pre-drop-single").await.unwrap();
+                let mut single_drop_fut = Box::pin(udp.connect("127.0.0.1:0"));
+                assert!(poll_once(&mut single_drop_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-single");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-single");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv should re-set connected before single-address drop"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                assert!(
+                    udp.connected.get(),
+                    "connected remains true while single_drop_fut is unpolled after dispatch"
+                );
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(single_drop_fut);
+                assert!(
+                    !udp.connected.get(),
+                    "dropping in-flight single-address port-0 connect must immediately clear connected"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                stranger
+                    .send_to(b"intruder-drop-single", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-drop-single");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                peer.send(b"pre-drop-multi").await.unwrap();
+                let mut multi_drop_fut = Box::pin(udp.connect(&port_zero_pair[..]));
+                assert!(poll_once(&mut multi_drop_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-multi");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-multi");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv should re-set connected before multi-address drop"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                assert!(
+                    udp.connected.get(),
+                    "connected remains true while multi_drop_fut is unpolled after dispatch"
+                );
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(multi_drop_fut);
+                assert!(
+                    !udp.connected.get(),
+                    "dropping in-flight multi-address port-0 connect must immediately clear connected"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                stranger
+                    .send_to(b"intruder-drop-multi", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-drop-multi");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                let mut completed_zero = udp.prepare_connect(port_zero);
+                (&mut completed_zero).await.unwrap();
+                assert!(!udp.connected.get());
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                drop(completed_zero);
+                assert!(
+                    udp.connected.get(),
+                    "dropping a completed port-0 UdpConnectFuture must not clobber a later connect"
+                );
+
+                let v6_zero_then_peer = ["[::1]:0".parse().unwrap(), peer_addr];
+                udp.connect(&v6_zero_then_peer[..]).await.unwrap();
+                assert!(
+                    udp.connected.get(),
+                    "failed port-0 attempt in connect_addrs must not clear connected after succeeding non-zero fallback"
+                );
+
+                let mut enqueued_drop = Box::pin(udp.connect("127.0.0.1:0"));
+                assert!(poll_once(&mut enqueued_drop).await.is_none());
+                assert!(!udp.connected.get());
+                udp.ensure_connected().unwrap();
+                assert!(udp.connected.get());
+                drop(enqueued_drop);
+                assert!(!udp.connected.get());
+                Timer::new(Duration::from_millis(1)).await;
+                peer.send(b"self-heal").await.unwrap();
+                let n = udp.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"self-heal");
+                assert!(udp.connected.get());
             });
     }
 

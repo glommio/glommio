@@ -1,6 +1,7 @@
 //! Empirical allocation guard verifying that creating, arming, and cancelling
-//! 1000 concurrent 30 s `Timer` futures on a warmed wheel performs zero heap
-//! allocations on the executor thread.
+//! 1000 concurrent `Timer::at` futures sharing a distant deadline on a wheel
+//! warmed to 1001 live entries performs zero heap allocations on the executor
+//! thread.
 
 use glommio::{timer::Timer, LocalExecutorBuilder, Placement};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct CountingAlloc;
@@ -72,12 +73,14 @@ fn inline_timer_arm_and_cancel_performs_zero_heap_allocations() {
         let waker = Waker::noop().clone();
         let mut cx = Context::from_waker(&waker);
 
-        let mut timers: Vec<Option<Timer>> = Vec::with_capacity(1000);
-        for _ in 0..1000 {
-            let mut t = Timer::new(Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let mut timers: Vec<Option<Timer>> = Vec::with_capacity(1001);
+        for _ in 0..1001 {
+            let mut t = Timer::at(deadline);
             assert!(Pin::new(&mut t).poll(&mut cx).is_pending());
             timers.push(Some(t));
         }
+        timers.pop();
 
         let tid = current_tid();
         assert_ne!(tid, 0, "pthread_self() must return a non-zero thread id");
@@ -85,7 +88,7 @@ fn inline_timer_arm_and_cancel_performs_zero_heap_allocations() {
         COUNTING_TID.store(tid, Ordering::SeqCst);
         for _ in 0..5 {
             for slot in &mut timers {
-                let mut t = Timer::new(Duration::from_secs(30));
+                let mut t = Timer::at(deadline);
                 assert!(Pin::new(&mut t).poll(&mut cx).is_pending());
                 *slot = Some(t);
             }

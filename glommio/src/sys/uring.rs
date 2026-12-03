@@ -809,6 +809,45 @@ fn records_latency(src: &InnerSource) -> bool {
     src.stats_collection.and_then(|x| x.latency).is_some()
 }
 
+/// Counts queued submission descriptors that [`extract_one_chain`] will
+/// actually submit, skipping `Canceled` sources and any linked descriptors
+/// (such as `LinkTimeout` or a throughput timer's linked `eventfd` write)
+/// trailing them in the same chain.
+fn count_live_submissions(
+    submissions: &VecDeque<UringDescriptor>,
+    source_map: &SourceMap,
+) -> usize {
+    let mut live = 0usize;
+    let mut chain_cancelled = false;
+    for op in submissions {
+        let linked = op
+            .flags
+            .intersects(squeue::Flags::IO_LINK | squeue::Flags::IO_HARDLINK);
+        if !chain_cancelled {
+            if op.user_data > 0 && !is_link_timeout_user_data(op.user_data) {
+                let id = from_user_data(op.user_data);
+                let is_canceled = source_map.get(id).is_none_or(|src| {
+                    matches!(
+                        src.borrow().enqueued.as_ref().map(|e| e.status),
+                        Some(EnqueuedStatus::Canceled) | None
+                    )
+                });
+                if is_canceled {
+                    chain_cancelled = true;
+                } else {
+                    live += 1;
+                }
+            } else {
+                live += 1;
+            }
+        }
+        if !linked {
+            chain_cancelled = false;
+        }
+    }
+    live
+}
+
 /// Extract a chain of events from the queue.
 ///
 /// Whatever follows a cancelled operation in its chain goes with it: a link
@@ -1963,10 +2002,12 @@ impl Drop for ProvidedBuffers {
 /// exclusive with `IORING_SETUP_SQPOLL`, which Glommio never enables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SleepableRingKind {
-    /// General I/O ring: `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG`,
-    /// falling back on `EINVAL` to `COOP_TASKRUN | TASKRUN_FLAG`, then plain.
-    /// Must never use `DEFER_TASKRUN` because `socket_ring` watches this
-    /// ring's fd via `POLL_ADD` when sleeping.
+    /// General I/O ring: `SINGLE_ISSUER` only, falling back on `EINVAL` to
+    /// plain. Must never use `DEFER_TASKRUN` because `socket_ring` watches
+    /// this ring's fd via `POLL_ADD` when sleeping, and must not enable
+    /// `COOP_TASKRUN` because `throughput_preemption_timeout_src` relies on
+    /// kernel task work posting the timeout completion and linked `eventfd`
+    /// write while an executor task is still running in userspace.
     Main,
     /// Preemption, latency timer, and `eventfd` ring: `SINGLE_ISSUER` only,
     /// falling back on `EINVAL` to plain. Must never enable `DEFER_TASKRUN`
@@ -2072,42 +2113,12 @@ impl SleepableRing {
             return Err(err);
         }
         let attempts: &[fn(u32) -> io::Result<BuiltSleepableRing>] = match kind {
-            SleepableRingKind::Latency => &[
+            SleepableRingKind::Latency | SleepableRingKind::Main => &[
                 |entries| {
                     Ok(BuiltSleepableRing {
                         ring: IoUring::builder().setup_single_issuer().build(entries)?,
                         cooperative: false,
                         taskrun_flag: false,
-                    })
-                },
-                |entries| {
-                    Ok(BuiltSleepableRing {
-                        ring: IoUring::new(entries)?,
-                        cooperative: false,
-                        taskrun_flag: false,
-                    })
-                },
-            ],
-            SleepableRingKind::Main => &[
-                |entries| {
-                    Ok(BuiltSleepableRing {
-                        ring: IoUring::builder()
-                            .setup_single_issuer()
-                            .setup_coop_taskrun()
-                            .setup_taskrun_flag()
-                            .build(entries)?,
-                        cooperative: false,
-                        taskrun_flag: true,
-                    })
-                },
-                |entries| {
-                    Ok(BuiltSleepableRing {
-                        ring: IoUring::builder()
-                            .setup_coop_taskrun()
-                            .setup_taskrun_flag()
-                            .build(entries)?,
-                        cooperative: false,
-                        taskrun_flag: true,
                     })
                 },
                 |entries| {
@@ -2187,6 +2198,71 @@ impl SleepableRing {
             #[cfg(test)]
             enter_count: 0,
         })
+    }
+
+    /// Builds a `COOP_TASKRUN | TASKRUN_FLAG` ring for unit tests exercising
+    /// the `socket_ring` fallback path even on kernels where `DEFER_TASKRUN`
+    /// is available. Returns `Ok(None)` if the kernel rejects `COOP_TASKRUN |
+    /// TASKRUN_FLAG` with `EINVAL`.
+    #[cfg(test)]
+    fn new_coop_taskrun_for_test(
+        size: usize,
+        name: &'static str,
+        allocator: Rc<UringBufferAllocator>,
+        source_map: Rc<RefCell<SourceMap>>,
+    ) -> io::Result<Option<Self>> {
+        check_uring_support()?;
+        type Attempt = fn(u32) -> io::Result<Option<BuiltSleepableRing>>;
+        let attempts: &[Attempt] = &[
+            |entries| {
+                Ok(Some(BuiltSleepableRing {
+                    ring: IoUring::builder()
+                        .setup_single_issuer()
+                        .setup_coop_taskrun()
+                        .setup_taskrun_flag()
+                        .build(entries)?,
+                    cooperative: false,
+                    taskrun_flag: true,
+                }))
+            },
+            |entries| {
+                Ok(Some(BuiltSleepableRing {
+                    ring: IoUring::builder()
+                        .setup_coop_taskrun()
+                        .setup_taskrun_flag()
+                        .build(entries)?,
+                    cooperative: false,
+                    taskrun_flag: true,
+                }))
+            },
+            |_| Ok(None),
+        ];
+        let Some(built) = build_ring_with_fallbacks(size as u32, attempts)? else {
+            return Ok(None);
+        };
+        debug_assert!(
+            !built.ring.params().is_setup_sqpoll(),
+            "COOP_TASKRUN and DEFER_TASKRUN are mutually exclusive with IORING_SETUP_SQPOLL"
+        );
+        debug_assert!(!built.cooperative && built.taskrun_flag);
+        Ok(Some(SleepableRing {
+            ring: built.ring,
+            provided_buffers: None,
+            cooperative: built.cooperative,
+            taskrun_flag: built.taskrun_flag,
+            inline_enter_spent: false,
+            size,
+            submission_queue: UringQueueState::with_capacity(size * 4),
+            name,
+            allocator,
+            stats: RingIoStats::default(),
+            task_queue_stats: AHashMap::new(),
+            source_map,
+            in_kernel: 0,
+            throttle_epoch: 1,
+            deferred_throttle_checks: Vec::new(),
+            enter_count: 0,
+        }))
     }
 
     /// Whether a `COOP_TASKRUN | TASKRUN_FLAG` ring has pending task work or a
@@ -3939,15 +4015,25 @@ impl Reactor {
                 }
                 None => (0, 0),
             };
-        let main_pending = (main_ring.in_kernel() + main_ring.waiting_kernel_submission())
-            .saturating_sub(prev_throughput_in_kernel)
-            + main_ring
-                .submission_queue()
-                .borrow()
-                .submissions
-                .len()
-                .saturating_sub(prev_throughput_enqueued);
-        if main_pending >= self.ring_depth() {
+        let non_throughput_in_flight = (main_ring.in_kernel()
+            + main_ring.waiting_kernel_submission())
+        .saturating_sub(prev_throughput_in_kernel);
+        let submissions_len = main_ring.submission_queue().borrow().submissions.len();
+        let should_arm_throughput = if non_throughput_in_flight
+            + submissions_len.saturating_sub(prev_throughput_enqueued)
+            < self.ring_depth()
+        {
+            false
+        } else if non_throughput_in_flight >= self.ring_depth() {
+            true
+        } else {
+            let queue = main_ring.submission_queue();
+            let submissions = &queue.borrow().submissions;
+            let source_map = self.source_map.borrow();
+            non_throughput_in_flight + count_live_submissions(submissions, &source_map)
+                >= self.ring_depth()
+        };
+        if should_arm_throughput {
             self.throughput_preemption_timeout_src.set(Some(
                 main_ring.prepare_throughput_preemption_timer(
                     self.ring_depth() as u32,
@@ -6821,9 +6907,10 @@ mod tests {
     }
 
     /// Verifies each of the four reactor rings selects only sound flags:
-    /// `latency_ring` never enables `DEFER_TASKRUN` or `COOP_TASKRUN`,
-    /// `main_ring` never enables `DEFER_TASKRUN`, and `socket_ring` never
-    /// enables `taskrun_flag` alongside `cooperative`.
+    /// `latency_ring` and `main_ring` never enable `DEFER_TASKRUN` or
+    /// `COOP_TASKRUN` / `taskrun_flag` (preserving completion-driven
+    /// mid-slice preemption while tasks run in userspace), and `socket_ring`
+    /// never enables `taskrun_flag` alongside `cooperative`.
     #[test]
     fn reactor_ring_flags_match_soundness_matrix() {
         let notifier = sys::new_sleep_notifier().unwrap();
@@ -6841,8 +6928,8 @@ mod tests {
             "latency_ring must never enable DEFER_TASKRUN or COOP_TASKRUN"
         );
         assert!(
-            !main.cooperative,
-            "main_ring must never enable DEFER_TASKRUN"
+            !main.cooperative && !main.taskrun_flag,
+            "main_ring must never enable DEFER_TASKRUN or COOP_TASKRUN"
         );
         assert!(
             !(sock.cooperative && sock.taskrun_flag),
@@ -6855,7 +6942,7 @@ mod tests {
 
         if lat.ring.params().is_setup_single_issuer() {
             assert!(main.ring.params().is_setup_single_issuer());
-            assert!(main.taskrun_flag);
+            assert!(!main.taskrun_flag);
             assert!(poll.ring.params().is_setup_single_issuer());
             assert!(sock.ring.params().is_setup_single_issuer());
         }
@@ -6863,11 +6950,13 @@ mod tests {
 
     /// Stage 2 probe #2: with `socket_ring` (`DEFER_TASKRUN`) active as the
     /// sleeping ring, verifies that sleeping in `socket_ring` wakes promptly
-    /// for (a) a delayed `main_ring` (`COOP_TASKRUN | TASKRUN_FLAG`) pipe read,
-    /// (b) a delayed foreign `Waker` delivered via `latency_ring`'s `eventfd`,
+    /// for (a) a delayed `main_ring` (`SINGLE_ISSUER`) pipe read,
+    /// (b) a delayed foreign `Waker` delivered via `latency_ring`'s `eventfd`
+    /// (with a negative control verifying that setting `ready` without calling
+    /// `wake()` genuinely times out instead of being masked by re-polling),
     /// and (c) a delayed `user_timer` armed on `latency_ring`.
     #[test]
-    fn socket_ring_sleep_wakes_on_main_ring_coop_taskrun_and_latency_ring_events() {
+    fn socket_ring_sleep_wakes_on_main_ring_and_latency_ring_events() {
         use std::{
             future::Future,
             os::fd::AsRawFd,
@@ -6901,13 +6990,56 @@ mod tests {
                 read_src.collect_rw().await.map_err(Into::into)
             })
             .await
-            .expect("socket_ring sleep deadlocked waiting on main_ring COOP_TASKRUN pipe read");
+            .expect("socket_ring sleep deadlocked waiting on main_ring pipe read");
             assert_eq!(n, 4);
             writer_thread.join().unwrap();
             drop(pipe_r);
 
+            struct ForeignWait {
+                ready: Arc<AtomicBool>,
+                slot: Arc<Mutex<Option<Waker>>>,
+            }
+            impl Future for ForeignWait {
+                type Output = ();
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                    if self.ready.load(Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        *self.slot.lock().unwrap() = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            }
+
+            let neg_ready = Arc::new(AtomicBool::new(false));
+            let neg_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+            let neg_task = crate::spawn_local(ForeignWait {
+                ready: neg_ready.clone(),
+                slot: neg_waker.clone(),
+            });
+            futures_lite::future::yield_now().await;
+            let _held_waker = neg_waker
+                .lock()
+                .unwrap()
+                .take()
+                .expect("negative-control ForeignWait must park before flipping ready");
+            neg_ready.store(true, Ordering::Release);
+            let neg_res = crate::timer::timeout(Duration::from_millis(30), async {
+                neg_task.await;
+                Ok(())
+            })
+            .await;
+            assert!(
+                matches!(neg_res, Err(crate::GlommioError::TimedOut(_))),
+                "lost foreign notification must time out instead of being masked by watchdog re-poll"
+            );
+
             let ready = Arc::new(AtomicBool::new(false));
             let stored_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+            let wait_task = crate::spawn_local(ForeignWait {
+                ready: ready.clone(),
+                slot: stored_waker.clone(),
+            });
             let waker_thread = {
                 let ready = ready.clone();
                 let stored_waker = stored_waker.clone();
@@ -6925,27 +7057,8 @@ mod tests {
                     w.wake();
                 })
             };
-            struct ForeignWait {
-                ready: Arc<AtomicBool>,
-                slot: Arc<Mutex<Option<Waker>>>,
-            }
-            impl Future for ForeignWait {
-                type Output = ();
-                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-                    if self.ready.load(Ordering::Acquire) {
-                        Poll::Ready(())
-                    } else {
-                        *self.slot.lock().unwrap() = Some(cx.waker().clone());
-                        Poll::Pending
-                    }
-                }
-            }
             crate::timer::timeout(Duration::from_secs(5), async {
-                ForeignWait {
-                    ready,
-                    slot: stored_waker,
-                }
-                .await;
+                wait_task.await;
                 Ok(())
             })
             .await
@@ -6963,12 +7076,155 @@ mod tests {
         });
     }
 
-    /// Stage 2 probe #3: verifies `spin_poll_io` performs zero `main_ring`
-    /// syscalls while idle under `COOP_TASKRUN | TASKRUN_FLAG`, and reaps a
-    /// delayed `main_ring` pipe completion via `IORING_SQ_TASKRUN` with zero
-    /// other syscalls or reactor sleeps.
+    /// Stage 2 probe #3: explicitly constructs a `COOP_TASKRUN | TASKRUN_FLAG`
+    /// `SleepableRing` (exercising the `socket_ring` fallback path even when
+    /// `DEFER_TASKRUN` is supported) and verifies zero idle syscalls plus
+    /// `has_pending_taskrun`, `needs_kernel_enter`, `can_sleep`,
+    /// `flush_pending_taskrun`, and `poll` reaping delayed pipe completions.
     #[test]
-    fn spin_poll_io_reaps_main_ring_coop_taskrun_without_other_syscalls() {
+    fn coop_taskrun_sleepable_ring_reaps_via_taskrun_flag_without_idle_syscalls() {
+        use std::os::fd::AsRawFd;
+
+        let allocator = Rc::new(UringBufferAllocator::new(65536));
+        let source_map = Rc::new(RefCell::new(SourceMap::default()));
+        let Some(mut ring) =
+            SleepableRing::new_coop_taskrun_for_test(8, "coop-test", allocator, source_map.clone())
+                .unwrap()
+        else {
+            return;
+        };
+        assert!(ring.taskrun_flag && !ring.cooperative);
+
+        let (pipe_r, pipe_w) = nix::unistd::pipe().unwrap();
+        let read_src = Source::new(
+            IoRequirements::default(),
+            pipe_r.as_raw_fd(),
+            SourceType::Read(PollableStatus::NonPollable(DirectIo::Disabled), None),
+            None,
+            None,
+        );
+        read_src.add_waiter_single(std::task::Waker::noop());
+        queue_request_into_ring(
+            &mut ring,
+            &read_src,
+            UringOpDescriptor::Read(u64::MAX, 4),
+            &mut source_map.borrow_mut(),
+        );
+        let mut woke = 0;
+        ring.poll(&mut woke).unwrap();
+        assert!(read_src.result().is_none());
+
+        let enters_idle = ring.enter_count;
+        for _ in 0..8 {
+            assert!(!ring.has_pending_taskrun());
+            assert!(!ring.needs_kernel_enter());
+            assert!(ring.can_sleep());
+            ring.flush_pending_taskrun().unwrap();
+            ring.poll(&mut woke).unwrap();
+        }
+        assert_eq!(
+            ring.enter_count, enters_idle,
+            "idle COOP_TASKRUN ring must make zero io_uring_enter syscalls"
+        );
+
+        let writer1 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut f = std::fs::File::from(pipe_w);
+            std::io::Write::write_all(&mut f, b"flsh").unwrap();
+            f
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_taskrun = false;
+        while Instant::now() < deadline {
+            if ring.has_pending_taskrun() {
+                saw_taskrun = true;
+                assert!(
+                    ring.needs_kernel_enter(),
+                    "has_pending_taskrun must imply needs_kernel_enter"
+                );
+                assert!(
+                    !ring.can_sleep(),
+                    "has_pending_taskrun must prevent sleeping"
+                );
+                ring.flush_pending_taskrun().unwrap();
+                ring.consume_completion_queue(&mut woke);
+                break;
+            }
+            if ring.waiting_kernel_collection() > 0 {
+                ring.consume_completion_queue(&mut woke);
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let pipe_w = writer1.join().unwrap();
+        assert_eq!(
+            read_src
+                .result()
+                .expect("flush_pending_taskrun failed to reap COOP_TASKRUN completion")
+                .unwrap(),
+            4
+        );
+        if saw_taskrun {
+            assert!(
+                ring.enter_count > enters_idle,
+                "flush_pending_taskrun must enter the kernel when IORING_SQ_TASKRUN is set"
+            );
+        }
+
+        let read_src2 = Source::new(
+            IoRequirements::default(),
+            pipe_r.as_raw_fd(),
+            SourceType::Read(PollableStatus::NonPollable(DirectIo::Disabled), None),
+            None,
+            None,
+        );
+        read_src2.add_waiter_single(std::task::Waker::noop());
+        queue_request_into_ring(
+            &mut ring,
+            &read_src2,
+            UringOpDescriptor::Read(u64::MAX, 4),
+            &mut source_map.borrow_mut(),
+        );
+        ring.poll(&mut woke).unwrap();
+        assert!(read_src2.result().is_none());
+
+        let enters_before_poll = ring.enter_count;
+        for _ in 0..8 {
+            ring.poll(&mut woke).unwrap();
+        }
+        assert_eq!(ring.enter_count, enters_before_poll);
+
+        let writer2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut f = pipe_w;
+            std::io::Write::write_all(&mut f, b"poll").unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            ring.poll(&mut woke).unwrap();
+            if read_src2.result().is_some() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        writer2.join().unwrap();
+        drop(pipe_r);
+
+        assert_eq!(
+            read_src2
+                .result()
+                .expect("poll failed to reap COOP_TASKRUN completion via needs_kernel_enter")
+                .unwrap(),
+            4
+        );
+    }
+
+    /// Verifies `spin_poll_io` performs zero `main_ring` syscalls while idle
+    /// and reaps a delayed `main_ring` pipe completion without reactor sleeps.
+    #[test]
+    fn spin_poll_io_reaps_main_ring_without_idle_syscalls() {
         use std::os::fd::AsRawFd;
 
         let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
@@ -7016,15 +7272,9 @@ mod tests {
 
             assert!(
                 woke_by_spin,
-                "spin_poll_io failed to reap main_ring completion via IORING_SQ_TASKRUN"
+                "spin_poll_io failed to reap main_ring completion"
             );
             assert_eq!(read_src.result().unwrap().unwrap(), 4);
-            if reactor.sys.main_ring.borrow().taskrun_flag {
-                assert!(
-                    reactor.sys.main_ring_enter_count() > enters_idle,
-                    "expected IORING_SQ_TASKRUN to trigger a main_ring enter"
-                );
-            }
         });
     }
 
@@ -7102,6 +7352,50 @@ mod tests {
             enters_before,
             "idle passes must make zero main_ring io_uring_enter syscalls"
         );
+
+        let canceled_tombstones: Vec<Source> = (0..depth)
+            .map(|i| {
+                let s = Source::new(IoRequirements::default(), -1, SourceType::Noop, None, None);
+                if i == 0 {
+                    s.set_timeout(Duration::from_secs(60));
+                }
+                reactor.nop(&s);
+                s
+            })
+            .collect();
+        drop(canceled_tombstones);
+        reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+        let held = reactor.throughput_preemption_timeout_src.take();
+        assert!(
+            held.is_none(),
+            "canceled submission tombstones must not arm throughput_preemption_timeout_src"
+        );
+
+        let mixed_live: Vec<Source> = (0..depth - 1)
+            .map(|_| {
+                let s = Source::new(IoRequirements::default(), -1, SourceType::Noop, None, None);
+                reactor.nop(&s);
+                s
+            })
+            .collect();
+        let mixed_canceled: Vec<Source> = (0..2)
+            .map(|_| {
+                let s = Source::new(IoRequirements::default(), -1, SourceType::Noop, None, None);
+                reactor.nop(&s);
+                s
+            })
+            .collect();
+        drop(mixed_canceled);
+        reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+        let held = reactor.throughput_preemption_timeout_src.take();
+        assert!(
+            held.is_none(),
+            "fewer than ring_depth live submissions plus canceled tombstones must not arm throughput_preemption_timeout_src"
+        );
+        for _ in 0..2 {
+            reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+        }
+        drop(mixed_live);
 
         let nops: Vec<Source> = (0..depth)
             .map(|_| {

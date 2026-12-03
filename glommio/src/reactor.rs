@@ -1091,25 +1091,21 @@ impl Reactor {
     /// Wakes what is due, and says when the next latency timer is due (with
     /// how long remains until then) and how many tasks were woken.
     ///
-    /// Reads the clock at most once on a pass: not at all when no timer is
-    /// armed, and reuses the expiry timestamp when computing the latency
-    /// timer's remaining duration. The plain timer wheel is queried lazily
-    /// through [`Self::next_user_timer`] only when the reactor commits to
-    /// sleeping.
+    /// Reads no clock when no timer is armed. When a latency timer remains
+    /// armed after running due timer and shared-channel wakers, reads a fresh
+    /// timestamp so callback duration does not delay the armed latency
+    /// timeout. The plain timer wheel is queried lazily through
+    /// [`Self::next_user_timer`] only when the reactor commits to sleeping.
     fn process_external_events(&self) -> (Option<(Instant, Duration)>, usize) {
-        let now = if self.timers.borrow().is_empty() {
-            None
+        let mut woke = if self.timers.borrow().is_empty() {
+            0
         } else {
-            Some(Instant::now())
-        };
-        let mut woke = match now {
-            Some(now) => self.process_timers_at(now),
-            None => 0,
+            self.process_timers_at(Instant::now())
         };
         woke += self.process_shared_channels();
         let latency = self.timers.borrow_mut().next_latency_expiry();
         let latency_timer = latency.map(|at| {
-            let now = now.unwrap_or_else(Instant::now);
+            let now = Instant::now();
             (at, at.saturating_duration_since(now))
         });
         (latency_timer, woke)

@@ -10,14 +10,15 @@
 
 use futures_lite::io::AsyncWriteExt;
 use glommio::{
-    net::{TcpListener, TcpListenerBuilder},
+    net::{TcpKeepalive, TcpListener, TcpListenerBuilder, UdpSocket},
     timer::sleep,
     GlommioError, LocalExecutor,
 };
 use socket2::SockRef;
 use std::{
+    cell::Cell,
     io::{ErrorKind, Read},
-    net::SocketAddr,
+    net::{SocketAddr, ToSocketAddrs as StdToSocketAddrs},
     process::Command,
     time::{Duration, Instant},
 };
@@ -157,5 +158,82 @@ fn the_backlog_reaches_listen() {
             .unwrap();
         let port = huge.local_addr().unwrap().port();
         assert_eq!(listen_backlog(port), somaxconn());
+    });
+}
+
+/// Regression: verifies multi-address `bind` failover from outside the crate
+/// across `TcpListener::bind`, `TcpListenerBuilder::bind` (confirming
+/// `reuse_port(false)`, `keepalive`, and `backlog(37)` reach the kernel on the
+/// fallback address), and `UdpSocket::bind` (confirming port-0 post-bind
+/// `SO_REUSEPORT`), plus empty-slice `InvalidInput` and keepalive
+/// pre-validation ordering.
+#[test]
+fn multi_address_bind_failover_preserves_builder_options_and_backlog() {
+    LocalExecutor::default().run(async {
+        let tcp_holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_tcp = tcp_holder.local_addr().unwrap();
+        let udp_holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_udp = udp_holder.local_addr().unwrap();
+        let free: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let ka = TcpKeepalive::new()
+            .with_time(Duration::from_secs(45))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(5);
+        let built = TcpListenerBuilder::new()
+            .reuse_port(false)
+            .keepalive(Some(ka))
+            .backlog(37)
+            .bind(&[occupied_tcp, free][..])
+            .unwrap();
+        let built_addr = built.local_addr().unwrap();
+        assert_ne!(built_addr, occupied_tcp);
+        assert!(!SockRef::from(&built).reuse_port().unwrap());
+        assert_eq!(built.keepalive().unwrap(), Some(ka));
+        assert_eq!(listen_backlog(built_addr.port()), 37.min(somaxconn()));
+
+        let default_tcp = TcpListener::bind(&[occupied_tcp, free][..]).unwrap();
+        assert_ne!(default_tcp.local_addr().unwrap(), occupied_tcp);
+        assert!(SockRef::from(&default_tcp).reuse_port().unwrap());
+
+        let udp = UdpSocket::bind(&[occupied_udp, free][..]).unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        assert_ne!(udp_addr, occupied_udp);
+        assert!(SockRef::from(&udp).reuse_port().unwrap());
+        let udp_peer = UdpSocket::bind(udp_addr).unwrap();
+        assert_eq!(udp_peer.local_addr().unwrap(), udp_addr);
+
+        let empty: &[SocketAddr] = &[];
+        assert_eq!(kind(TcpListener::bind(empty)), ErrorKind::InvalidInput);
+        assert_eq!(
+            kind(TcpListenerBuilder::new().bind(empty)),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(kind(UdpSocket::bind(empty)), ErrorKind::InvalidInput);
+
+        struct SpyAddrs<'a>(&'a Cell<bool>);
+
+        impl StdToSocketAddrs for SpyAddrs<'_> {
+            type Iter = std::option::IntoIter<SocketAddr>;
+
+            fn to_socket_addrs(&self) -> std::io::Result<Self::Iter> {
+                self.0.set(true);
+                Ok(Some("127.0.0.1:0".parse().unwrap()).into_iter())
+            }
+        }
+
+        let resolved = Cell::new(false);
+        assert_eq!(
+            kind(
+                TcpListenerBuilder::new()
+                    .keepalive(Some(TcpKeepalive::new().with_retries(0)))
+                    .bind(SpyAddrs(&resolved))
+            ),
+            ErrorKind::InvalidInput
+        );
+        assert!(
+            !resolved.get(),
+            "TcpListenerBuilder::bind must reject invalid TcpKeepalive before calling to_socket_addrs"
+        );
     });
 }

@@ -3,36 +3,61 @@
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
-use super::datagram::GlommioDatagram;
+use super::{
+    datagram::{GlommioDatagram, SendToStart},
+    dns::{self, ConnectTarget, SingleOrMany},
+    empty_addr_error, ToSocketAddrs as AsyncToSocketAddrs,
+};
+use crate::{sys::Source, GlommioError, Result};
+use futures_lite::ready;
 use nix::sys::socket::{SockaddrLike, SockaddrStorage};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     cell::Cell,
+    future::Future,
     io,
-    net::{self, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
+    net::{
+        self, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
+        ToSocketAddrs as StdToSocketAddrs,
+    },
     os::{
         fd::{AsFd, BorrowedFd},
         unix::io::{AsRawFd, FromRawFd, RawFd},
     },
+    pin::Pin,
+    task::{Context, Poll},
     time::Duration,
 };
-
-use crate::Result;
 
 #[derive(Debug)]
 /// An Udp Socket.
 pub struct UdpSocket {
     socket: GlommioDatagram<net::UdpSocket>,
     /// Set once the socket is known to be connected, so `recv` and `peek`
-    /// stop asking the kernel. Never set back: glommio cannot disconnect a
-    /// socket, `connect` only takes an IP address, and a failed `connect`
-    /// leaves the previous peer in place. A `connect` to port 0 is not taken
-    /// as connected, since the kernel still reports no peer for it. An
-    /// unconnected answer is not kept,
-    /// since the socket may be connected later through its descriptor. A
-    /// disconnect made through the descriptor (`connect` with `AF_UNSPEC`)
-    /// is not seen: `recv` then takes datagrams from any sender.
+    /// stop asking the kernel. A failed `connect` to a non-zero port leaves
+    /// the previous peer in place, so this stays set on error. Any polled
+    /// `connect` attempt to port 0 conservatively clears this flag before
+    /// submitting the operation, clears it again on drop if cancelled
+    /// mid-flight, and unconditionally writes `false` on `Ok(_)` completion
+    /// (closing the race where a sibling `recv`/`peek` calls `getpeername`
+    /// while the port-0 `connect` is in flight and re-sets `connected = true`),
+    /// while a non-zero `Ok(_)` completion sets `true` only if `connect_gen`
+    /// still matches its submission generation (so an earlier stale `connect`
+    /// collected out of order cannot restore `connected = true` after a later
+    /// port-0 `connect`), since clearing the remote port makes `getpeername`
+    /// report `ENOTCONN` (even though Linux may retain the remote IP receive
+    /// filter); if a port-0 `connect` fails or is cancelled without clearing
+    /// the prior peer port, the next `recv` or `peek` re-checks `getpeername`
+    /// once and restores it. An unconnected answer is not kept, since the
+    /// socket may be connected later through its descriptor. A disconnect made
+    /// directly through the raw descriptor (`connect` with `AF_UNSPEC`) is not
+    /// seen: `recv` then takes datagrams from any sender.
     connected: Cell<bool>,
+    /// Monotonic generation counter incremented whenever a `connect` attempt
+    /// is submitted to the reactor, preventing a stale non-zero `connect`
+    /// completion from restoring `connected = true` after a newer `connect`
+    /// attempt has started.
+    connect_gen: Cell<u64>,
 }
 
 impl From<socket2::Socket> for UdpSocket {
@@ -40,6 +65,7 @@ impl From<socket2::Socket> for UdpSocket {
         Self {
             socket: GlommioDatagram::<net::UdpSocket>::from(socket),
             connected: Cell::new(false),
+            connect_gen: Cell::new(0),
         }
     }
 }
@@ -99,14 +125,128 @@ fn bind_shared(sk: &Socket, addr: &socket2::SockAddr) -> io::Result<()> {
     }
 }
 
+fn empty_send_to_addr_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "no addresses to send data to")
+}
+
+/// Guard that clears [`UdpSocket::connected`] when dropped, ensuring a
+/// cancelled or failed port-0 `connect` inside [`UdpSocket::connect_addrs`]
+/// clears `connected` even if a concurrent sibling `recv` or `peek` re-set it
+/// via `getpeername` before the kernel processed the port-0 connect.
+struct ClearConnectedOnDrop<'a>(&'a Cell<bool>);
+
+impl Drop for ClearConnectedOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+enum UdpConnectFuture<'a> {
+    ImmediateErr(Option<Box<GlommioError<()>>>),
+    Single {
+        socket: &'a UdpSocket,
+        source: Source,
+        attempt_gen: u64,
+        port_nonzero: bool,
+    },
+    Boxed(Pin<Box<dyn Future<Output = Result<()>> + 'a>>),
+    Done,
+}
+
+impl Drop for UdpConnectFuture<'_> {
+    fn drop(&mut self) {
+        if let Self::Single {
+            socket,
+            port_nonzero: false,
+            ..
+        } = self
+        {
+            socket.connected.set(false);
+        }
+    }
+}
+
+impl Future for UdpConnectFuture<'_> {
+    type Output = Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = match &mut *self {
+            Self::ImmediateErr(err) => Err(*err
+                .take()
+                .expect("UdpConnectFuture polled after completion")),
+            Self::Single {
+                socket,
+                source,
+                attempt_gen,
+                port_nonzero,
+            } => match ready!(source.poll_collect_rw(cx)) {
+                Ok(_) => {
+                    socket.finish_connect_ok(*port_nonzero, *attempt_gen);
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            },
+            Self::Boxed(fut) => ready!(fut.as_mut().poll(cx)),
+            Self::Done => panic!("UdpConnectFuture polled after completion"),
+        };
+        *self = Self::Done;
+        Poll::Ready(res)
+    }
+}
+
+enum UdpSendToFuture<'a> {
+    ImmediateOk(Option<usize>),
+    ImmediateErr(Option<Box<GlommioError<()>>>),
+    Ring {
+        socket: &'a UdpSocket,
+        source: Source,
+    },
+    Boxed(Pin<Box<dyn Future<Output = Result<usize>> + 'a>>),
+}
+
+impl UdpSendToFuture<'_> {
+    fn immediate_err(err: GlommioError<()>) -> Self {
+        Self::ImmediateErr(Some(Box::new(err)))
+    }
+}
+
+impl Future for UdpSendToFuture<'_> {
+    type Output = Result<usize>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut *self {
+            Self::ImmediateOk(n) => Poll::Ready(Ok(n
+                .take()
+                .expect("UdpSendToFuture polled after completion"))),
+            Self::ImmediateErr(err) => Poll::Ready(Err(*err
+                .take()
+                .expect("UdpSendToFuture polled after completion"))),
+            Self::Ring { socket, source } => match ready!(source.poll_collect_rw(cx)) {
+                Ok(ret) => {
+                    socket.socket.tx_yolo.set(true);
+                    Poll::Ready(Ok(ret))
+                }
+                Err(err) => Poll::Ready(Err(err.into())),
+            },
+            Self::Boxed(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
 impl UdpSocket {
     /// Creates a UDP socket bound to the specified address.
     ///
     /// Binding with port number 0 will request an available port from the OS.
     ///
-    /// This sets the ReusePort option on the socket, so if the OS-provided load
-    /// balancing is enough, it is possible to just bind to the same address
-    /// from multiple executors.
+    /// If `addr` yields multiple addresses, `bind` will be attempted with each
+    /// of the addresses until one succeeds and returns the bound socket. If
+    /// none of the addresses succeed in creating a socket, the error returned
+    /// from the last attempt (the last address) is returned. If `addr` yields
+    /// no addresses, an [`io::ErrorKind::InvalidInput`] error is returned.
+    ///
+    /// This sets the `SO_REUSEPORT` option on the socket, so if the
+    /// OS-provided load balancing is enough, it is possible to just bind to
+    /// the same address from multiple executors.
     ///
     /// Note that `bind` takes [`std::net::ToSocketAddrs`] (not
     /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
@@ -124,12 +264,19 @@ impl UdpSocket {
     ///     println!("Listening on {}", listener.local_addr().unwrap());
     /// });
     /// ```
-    pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<UdpSocket> {
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("empty address"))?;
+    pub fn bind<A: StdToSocketAddrs>(addr: A) -> Result<UdpSocket> {
+        let addrs = addr.to_socket_addrs()?;
+        let mut last_err = None;
+        for addr in addrs {
+            match Self::bind_one(addr) {
+                Ok(socket) => return Ok(socket),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(empty_addr_error).into())
+    }
 
+    fn bind_one(addr: SocketAddr) -> io::Result<UdpSocket> {
         let domain = if addr.is_ipv6() {
             Domain::IPV6
         } else {
@@ -144,19 +291,29 @@ impl UdpSocket {
     /// [`recv`] methods to be used to send data and also applies filters to
     /// only receive data from the specified address.
     ///
-    /// If `addr` yields multiple addresses, connect will be attempted with each
-    /// of the addresses until the underlying OS function returns no error.
-    /// Note that usually, a successful connect call does not specify that
-    /// there is a remote server listening on the port, rather, such an
-    /// error would only be detected after the first send. If the OS returns an
-    /// error for each of the specified addresses, the error returned from
-    /// the last connection attempt (the last address) is returned.
+    /// Address resolution uses [`crate::net::ToSocketAddrs`]: IP literals,
+    /// typed addresses, address slices, and RFC 6761 `localhost` /
+    /// `*.localhost` names resolve synchronously without I/O, while other
+    /// hostnames are resolved natively on the executor's `io_uring` reactor
+    /// (using its configured [`DnsConfig`](crate::net::DnsConfig)).
     ///
-    /// Note that `connect` takes [`std::net::ToSocketAddrs`] (not
-    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
-    /// synchronously through glibc on the executor thread; pass a
-    /// [`SocketAddr`] or resolve asynchronously with [`crate::net::lookup_host`]
-    /// first to avoid blocking.
+    /// If `addr` yields multiple addresses, connect will be attempted
+    /// sequentially with each of the addresses until the underlying OS
+    /// function returns no error. Note that usually, a successful connect
+    /// call does not specify that there is a remote server listening on the
+    /// port; rather, such an error would only be detected after the first
+    /// send. If the OS returns an error for each of the specified addresses,
+    /// the error returned from the last connection attempt (the last address)
+    /// is returned. If `addr` yields no addresses, an
+    /// [`io::ErrorKind::InvalidInput`] error is returned.
+    ///
+    /// Connecting to port `0` clears the remote port on Linux so
+    /// [`peer_addr`](UdpSocket::peer_addr), [`recv`], and
+    /// [`peek`](UdpSocket::peek) fail with `ENOTCONN` until the socket is
+    /// connected to a non-zero port again; however, on Linux the kernel may
+    /// retain the remote IP address as a receive filter on the socket (only a
+    /// raw `connect` with `AF_UNSPEC` dissolves the remote IP association
+    /// completely).
     ///
     /// # Examples
     ///
@@ -180,23 +337,92 @@ impl UdpSocket {
     ///
     /// [`send`]: UdpSocket::send
     /// [`recv`]: UdpSocket::recv
-    pub async fn connect<A: ToSocketAddrs>(&self, addr: A) -> Result<()> {
-        let iter = addr.to_socket_addrs()?;
-        let mut err = io::Error::other("No Valid addresses");
-        for addr in iter {
-            let reactor = self.socket.reactor.upgrade().unwrap();
-            let source = reactor.connect(self.socket.as_raw_fd(), SockaddrStorage::from(addr));
+    pub async fn connect<A: AsyncToSocketAddrs>(&self, addr: A) -> Result<()> {
+        let fut = self.prepare_connect(addr);
+        fut.await
+    }
+
+    fn prepare_connect<A: AsyncToSocketAddrs>(&self, addr: A) -> UdpConnectFuture<'_> {
+        let target = dns::resolve_addrs(&addr).into_connect_target();
+        drop(addr);
+
+        match target {
+            ConnectTarget::Ready(res) => {
+                let resolved = match res {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        return UdpConnectFuture::ImmediateErr(Some(Box::new(err.into())));
+                    }
+                };
+                match resolved.into_single_or_many() {
+                    SingleOrMany::Empty => {
+                        UdpConnectFuture::ImmediateErr(Some(Box::new(empty_addr_error().into())))
+                    }
+                    SingleOrMany::One(addr) => {
+                        let (source, attempt_gen) = self.start_connect_source(addr);
+                        UdpConnectFuture::Single {
+                            socket: self,
+                            source,
+                            attempt_gen,
+                            port_nonzero: addr.port() != 0,
+                        }
+                    }
+                    SingleOrMany::Many(addrs) => {
+                        UdpConnectFuture::Boxed(Box::pin(self.connect_addrs(addrs)))
+                    }
+                }
+            }
+            ConnectTarget::Hostname { host, port } => {
+                UdpConnectFuture::Boxed(Box::pin(self.connect_hostname(host, port)))
+            }
+        }
+    }
+
+    fn start_connect_source(&self, addr: SocketAddr) -> (Source, u64) {
+        let attempt_gen = self.connect_gen.get().wrapping_add(1);
+        self.connect_gen.set(attempt_gen);
+        if addr.port() == 0 {
+            self.connected.set(false);
+        }
+        let reactor = self.socket.reactor.upgrade().unwrap();
+        let source = reactor.connect(self.socket.as_raw_fd(), SockaddrStorage::from(addr));
+        (source, attempt_gen)
+    }
+
+    fn finish_connect_ok(&self, port_nonzero: bool, attempt_gen: u64) {
+        if !port_nonzero {
+            self.connected.set(false);
+        } else if self.connect_gen.get() == attempt_gen {
+            self.connected.set(true);
+        }
+    }
+
+    async fn connect_addrs(&self, addrs: impl IntoIterator<Item = SocketAddr>) -> Result<()> {
+        let mut last_err = None;
+        for addr in addrs {
+            let (source, attempt_gen) = self.start_connect_source(addr);
+            let _clear_on_drop = if addr.port() == 0 {
+                Some(ClearConnectedOnDrop(&self.connected))
+            } else {
+                None
+            };
             match source.collect_rw().await {
                 Ok(_) => {
-                    self.connected.set(addr.port() != 0);
+                    drop(_clear_on_drop);
+                    self.finish_connect_ok(addr.port() != 0, attempt_gen);
                     return Ok(());
                 }
-                Err(x) => {
-                    err = x;
+                Err(err) => {
+                    last_err = Some(err);
                 }
-            };
+            }
         }
-        Err(err.into())
+        Err(last_err.unwrap_or_else(empty_addr_error).into())
+    }
+
+    async fn connect_hostname(&self, host: String, port: u16) -> Result<()> {
+        let resolved = dns::resolve_hostname_async(host, port).await?;
+        self.connect_addrs(resolved).await
     }
 
     /// Stores a receive buffer size that nothing reads.
@@ -616,6 +842,7 @@ impl UdpSocket {
         Self {
             socket: GlommioDatagram::<net::UdpSocket>::from(socket),
             connected: Cell::new(true),
+            connect_gen: Cell::new(0),
         }
     }
 
@@ -705,16 +932,29 @@ impl UdpSocket {
     }
 
     /// Sends data on the socket to the given address. On success, returns the
-    /// number of bytes written. Address type can be any implementor of
+    /// number of bytes written. Address type can be any implementor of the
     /// [`ToSocketAddrs`] trait. See its documentation for concrete examples.
-    /// It is possible for `addr` to yield multiple addresses, but send_to will
-    /// only send data to the first address yielded by `addr`.
     ///
-    /// Note that `send_to` takes [`std::net::ToSocketAddrs`] (not
-    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
-    /// synchronously through glibc on the executor thread; pass a
-    /// [`SocketAddr`] or resolve asynchronously with [`crate::net::lookup_host`]
-    /// first to avoid blocking.
+    /// Address resolution uses [`ToSocketAddrs`]: IP literals, typed
+    /// addresses, address slices, and RFC 6761 `localhost` / `*.localhost`
+    /// names resolve synchronously without I/O, while other hostnames are
+    /// resolved natively on the executor's `io_uring` reactor (using its
+    /// configured [`DnsConfig`](crate::net::DnsConfig)).
+    ///
+    /// It is possible for `addr` to yield multiple addresses, but `send_to`
+    /// will only send data to the first address yielded by `addr`. If `addr`
+    /// yields no addresses, an [`io::ErrorKind::InvalidInput`] error is
+    /// returned. Because only the first yielded address is used, sending to a
+    /// hostname or slice whose first address has an incompatible address
+    /// family for this socket (for example, an IPv6 address on an IPv4
+    /// socket, or an IPv4 address on a `[::1]`-bound IPv6 socket) returns an
+    /// OS error without trying subsequent addresses; use [`connect`] with
+    /// [`send`] or resolve explicitly with [`lookup_host`] when dual-stack
+    /// address selection is needed.
+    ///
+    /// Passing a hostname performs a lookup on each call (hitting the
+    /// shard-local TTL cache when enabled); pre-resolve to a [`SocketAddr`]
+    /// with [`lookup_host`] when sending repeatedly in a hot loop.
     ///
     /// # Examples
     ///
@@ -736,15 +976,61 @@ impl UdpSocket {
     /// })
     /// ```
     ///
-    /// [`ToSocketAddrs`]: https://doc.rust-lang.org/stable/std/net/trait.ToSocketAddrs.html
-    pub async fn send_to<A: ToSocketAddrs>(&self, buf: &[u8], addr: A) -> Result<usize> {
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("empty address"))?;
+    /// [`ToSocketAddrs`]: crate::net::ToSocketAddrs
+    /// [`connect`]: UdpSocket::connect
+    /// [`send`]: UdpSocket::send
+    /// [`lookup_host`]: crate::net::lookup_host
+    pub async fn send_to<A: AsyncToSocketAddrs>(&self, buf: &[u8], addr: A) -> Result<usize> {
+        let fut = self.prepare_send_to(buf, addr);
+        fut.await
+    }
 
-        let sockaddr = SockaddrStorage::from(addr);
-        self.socket.send_to(buf, sockaddr).await.map_err(Into::into)
+    fn prepare_send_to<'a, A: AsyncToSocketAddrs>(
+        &'a self,
+        buf: &'a [u8],
+        addr: A,
+    ) -> UdpSendToFuture<'a> {
+        let target = dns::resolve_first_addr(&addr).into_connect_target();
+        drop(addr);
+
+        match target {
+            ConnectTarget::Ready(res) => match res {
+                Ok(mut resolved) => match resolved.next() {
+                    Some(addr) => {
+                        drop(resolved);
+                        match self.socket.start_send_to(buf, SockaddrStorage::from(addr)) {
+                            SendToStart::Ready(Ok(n)) => UdpSendToFuture::ImmediateOk(Some(n)),
+                            SendToStart::Ready(Err(err)) => {
+                                UdpSendToFuture::immediate_err(err.into())
+                            }
+                            SendToStart::Pending(source) => UdpSendToFuture::Ring {
+                                socket: self,
+                                source,
+                            },
+                        }
+                    }
+                    None => UdpSendToFuture::immediate_err(empty_send_to_addr_error().into()),
+                },
+                Err(err) => UdpSendToFuture::immediate_err(err.into()),
+            },
+            ConnectTarget::Hostname { host, port } => {
+                UdpSendToFuture::Boxed(Box::pin(self.send_to_hostname(buf, host, port)))
+            }
+        }
+    }
+
+    async fn send_to_hostname(&self, buf: &[u8], host: String, port: u16) -> Result<usize> {
+        let mut resolved = dns::resolve_hostname_async(host, port).await?;
+        let addr = resolved.next().ok_or_else(empty_send_to_addr_error)?;
+        drop(resolved);
+        match self.socket.start_send_to(buf, SockaddrStorage::from(addr)) {
+            SendToStart::Ready(res) => res.map_err(Into::into),
+            SendToStart::Pending(source) => {
+                let ret = source.collect_rw().await?;
+                self.socket.tx_yolo.set(true);
+                Ok(ret)
+            }
+        }
     }
 
     /// Sends data on the socket to the remote address to which it is connected.
@@ -778,9 +1064,26 @@ impl UdpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{timer::Timer, LocalExecutorBuilder};
+    use crate::{
+        net::{DnsConfig, DnsError, TcpKeepalive, TcpListener, TcpListenerBuilder},
+        timer::Timer,
+        LocalExecutorBuilder,
+    };
+    use futures_lite::future::{poll_once, yield_now};
+    use hickory_proto::{
+        op::{Message, OpCode, ResponseCode},
+        rr::{
+            rdata::{A, AAAA, SOA},
+            Name, RData, Record, RecordType,
+        },
+    };
     use nix::sys::socket::{MsgFlags, SockaddrIn};
+    use rusty_fork::rusty_fork_test;
+    use socket2::SockRef;
     use std::{
+        net::IpAddr,
+        os::fd::OwnedFd,
+        rc::Rc,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -1482,5 +1785,1844 @@ mod tests {
                 start.elapsed()
             );
         });
+    }
+
+    fn assert_io_err_kind<T>(res: Result<T>, expected: io::ErrorKind) -> io::Error {
+        match res {
+            Ok(_) => panic!("expected Err({expected:?}), got Ok"),
+            Err(GlommioError::IoError(err)) => {
+                assert_eq!(
+                    err.kind(),
+                    expected,
+                    "expected ErrorKind::{expected:?}, got {err:?}"
+                );
+                err
+            }
+            Err(other) => panic!("expected GlommioError::IoError({expected:?}), got {other:?}"),
+        }
+    }
+
+    fn assert_raw_os_err<T>(res: Result<T>, expected: libc::c_int) -> io::Error {
+        match res {
+            Ok(_) => panic!("expected OS error {expected}, got Ok"),
+            Err(GlommioError::IoError(err)) => {
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(expected),
+                    "expected raw OS error {expected}, got {err:?}"
+                );
+                err
+            }
+            Err(other) => panic!("expected GlommioError::IoError({expected}), got {other:?}"),
+        }
+    }
+
+    fn is_ipv6_unavailable(err: &GlommioError<()>) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+        )
+    }
+
+    fn make_test_soa(zone: &str) -> Record {
+        Record::from_rdata(
+            Name::from_ascii(zone).unwrap(),
+            60,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns.test.").unwrap(),
+                Name::from_ascii("admin.test.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            )),
+        )
+    }
+
+    #[cfg(not(miri))]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("failed to read /proc/self/fd")
+            .count()
+    }
+
+    /// Lowers the process's soft `RLIMIT_NOFILE` so that exactly `spare`
+    /// lowest-numbered file descriptor slots remain available above the
+    /// currently open descriptors.
+    ///
+    /// SAFETY:
+    /// - `libc::getrlimit` and `libc::setrlimit`: passed valid, properly
+    ///   aligned stack-allocated `libc::rlimit` pointers with
+    ///   `new_cur <= limit.rlim_max`, invoked only inside a single-threaded
+    ///   `rusty_fork_test!` child process so lowering the process-wide soft
+    ///   limit cannot interfere with sibling tests.
+    /// - `libc::dup(0)`: duplicates inherited stdin (`fd 0`) without aliasing
+    ///   or closing any existing descriptor; the returned descriptor is
+    ///   asserted non-negative before use.
+    /// - `libc::close(probe)`: closes only the freshly `dup`'d descriptor
+    ///   created on the line immediately above, which has no other owner.
+    /// - `OwnedFd::from_raw_fd(fd)`: takes unique ownership of each freshly
+    ///   `dup`'d descriptor (`fd >= 0`) so all probe descriptors are closed
+    ///   when `probes` is dropped.
+    #[cfg(not(miri))]
+    fn set_exact_spare_fds(spare: usize) {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        let new_cur = if spare == 0 {
+            let probe = unsafe { libc::dup(0) };
+            assert!(probe >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+            assert_eq!(unsafe { libc::close(probe) }, 0);
+            probe as libc::rlim_t
+        } else {
+            let mut probes: Vec<OwnedFd> = Vec::with_capacity(spare);
+            for _ in 0..spare {
+                let fd = unsafe { libc::dup(0) };
+                assert!(fd >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+                probes.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let max_fd = probes.iter().map(AsRawFd::as_raw_fd).max().unwrap();
+            drop(probes);
+            (max_fd + 1) as libc::rlim_t
+        };
+        assert!(
+            new_cur <= limit.rlim_max,
+            "requested RLIMIT_NOFILE {new_cur} exceeds hard limit {}",
+            limit.rlim_max
+        );
+        assert_eq!(
+            unsafe {
+                libc::setrlimit(
+                    libc::RLIMIT_NOFILE,
+                    &libc::rlimit {
+                        rlim_cur: new_cur,
+                        rlim_max: limit.rlim_max,
+                    },
+                )
+            },
+            0
+        );
+    }
+
+    /// Regression: verifies that `UdpSocket::send_to` and `UdpSocket::connect`
+    /// resolve hostnames asynchronously on the executor's `io_uring` reactor
+    /// against a loopback mock UDP DNS server (gating each reply until the
+    /// sibling 5 ms `Timer` ticker advances by at least 5 ticks) without
+    /// blocking the executor thread, and that subsequent calls hit the
+    /// shard-local DNS TTL cache with zero extra network queries.
+    #[test]
+    fn udp_async_dns_non_blocking_and_shard_cache_hit() {
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        LocalExecutorBuilder::default()
+            .dns_config(
+                DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(5))
+                    .attempts(1)
+                    .use_hosts_file(false)
+                    .cache_capacity(64),
+            )
+            .make()
+            .unwrap()
+            .run(async move {
+                let ticks = Rc::new(Cell::new(0usize));
+                let stop = Rc::new(Cell::new(false));
+                let ticker = crate::spawn_local({
+                    let ticks = Rc::clone(&ticks);
+                    let stop = Rc::clone(&stop);
+                    async move {
+                        while !stop.get() {
+                            Timer::new(Duration::from_millis(5)).await;
+                            ticks.set(ticks.get() + 1);
+                        }
+                    }
+                });
+
+                let dns_sock = Rc::new(UdpSocket::from(Socket::from(mock_udp)));
+                let dns_queries = Rc::new(Cell::new(0usize));
+                let dns_task = crate::spawn_local({
+                    let dns_sock = Rc::clone(&dns_sock);
+                    let dns_queries = Rc::clone(&dns_queries);
+                    let ticks = Rc::clone(&ticks);
+                    let stop = Rc::clone(&stop);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            dns_queries.set(dns_queries.get() + 1);
+                            let reply_sock = Rc::clone(&dns_sock);
+                            let ticks = Rc::clone(&ticks);
+                            let stop = Rc::clone(&stop);
+                            crate::spawn_local(async move {
+                                let goal = ticks.get() + 5;
+                                while !stop.get() && ticks.get() < goal {
+                                    Timer::new(Duration::from_millis(2)).await;
+                                }
+                                let q = req.queries[0].clone();
+                                let qname = q.name.to_ascii().to_ascii_lowercase();
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                match (qname.as_str(), q.query_type) {
+                                    ("delayed.test.", RecordType::A)
+                                    | ("delayed-connect.test.", RecordType::A) => {
+                                        resp.add_answer(Record::from_rdata(
+                                            q.name,
+                                            60,
+                                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                                        ));
+                                    }
+                                    ("delayed.test.", RecordType::AAAA)
+                                    | ("delayed-connect.test.", RecordType::AAAA) => {
+                                        resp.add_authority(make_test_soa("test."));
+                                    }
+                                    _ => {
+                                        resp.metadata.response_code = ResponseCode::NXDomain;
+                                    }
+                                }
+                                let _ = reply_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                            })
+                            .detach();
+                        }
+                    }
+                });
+
+                let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let recv_addr = receiver.local_addr().unwrap();
+                let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+                ticks.set(0);
+                let sent = sender
+                    .send_to(b"hello-dns", ("delayed.test", recv_addr.port()))
+                    .await
+                    .unwrap();
+                assert_eq!(sent, 9);
+                let send_to_ticks = ticks.get();
+                assert!(
+                    send_to_ticks >= 5,
+                    "UdpSocket::send_to blocked sibling timer: ticks={send_to_ticks}"
+                );
+                assert_eq!(
+                    dns_queries.get(),
+                    2,
+                    "expected 1 A + 1 AAAA query for delayed.test"
+                );
+
+                let mut buf = [0u8; 32];
+                let (n, from) = receiver.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"hello-dns");
+                assert_eq!(from, sender.local_addr().unwrap());
+
+                let sent_cached = sender
+                    .send_to(b"cached-dns", ("delayed.test", recv_addr.port()))
+                    .await
+                    .unwrap();
+                assert_eq!(sent_cached, 10);
+                assert_eq!(
+                    dns_queries.get(),
+                    2,
+                    "second send_to must hit shard TTL cache without extra network queries"
+                );
+                let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"cached-dns");
+
+                ticks.set(0);
+                let connector = UdpSocket::bind("127.0.0.1:0").unwrap();
+                connector
+                    .connect(("delayed-connect.test", recv_addr.port()))
+                    .await
+                    .unwrap();
+                let connect_ticks = ticks.get();
+                assert!(
+                    connect_ticks >= 5,
+                    "UdpSocket::connect blocked sibling timer: ticks={connect_ticks}"
+                );
+                assert_eq!(connector.peer_addr().unwrap(), recv_addr);
+                assert_eq!(
+                    dns_queries.get(),
+                    4,
+                    "expected 2 additional queries for delayed-connect.test"
+                );
+                connector.send(b"connected-dns").await.unwrap();
+                let (n, from) = receiver.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"connected-dns");
+                assert_eq!(from, connector.local_addr().unwrap());
+
+                let connector2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+                connector2
+                    .connect(("delayed-connect.test", recv_addr.port()))
+                    .await
+                    .unwrap();
+                assert_eq!(connector2.peer_addr().unwrap(), recv_addr);
+                assert_eq!(
+                    dns_queries.get(),
+                    4,
+                    "second connect must hit shard TTL cache without extra network queries"
+                );
+
+                stop.set(true);
+                ticker.await;
+                dns_task.cancel().await;
+            });
+    }
+
+    /// Regression + Design Guard: verifies `UdpSocket::send_to` sends strictly
+    /// to the first yielded address across both `tx_yolo = true` and
+    /// `tx_yolo = false`, surfacing `EAFNOSUPPORT` on IPv4 + `[::1, 127.0.0.1]`
+    /// with 0 packets sent, `ENETUNREACH` on `[::1]`-bound IPv6 + `"localhost"`,
+    /// succeeding on dual-stack `[::]` (`IPV6_V6ONLY = 0`) + `"localhost"`,
+    /// and returning `ErrorKind::InvalidInput` on empty address slices.
+    #[test]
+    fn udp_send_to_dual_stack_and_family_mismatch_matrix() {
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        LocalExecutorBuilder::default()
+            .dns_config(
+                DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false)
+                    .cache_capacity(0),
+            )
+            .make()
+            .unwrap()
+            .run(async move {
+                let dns_sock = UdpSocket::from(Socket::from(mock_udp));
+                let dns_task = crate::spawn_local(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        match (qname.as_str(), q.query_type) {
+                            ("dual.test.", RecordType::AAAA) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                                ));
+                            }
+                            ("dual.test.", RecordType::A) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            _ => {
+                                resp.metadata.response_code = ResponseCode::NXDomain;
+                            }
+                        }
+                        let _ = dns_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                });
+
+                let v4_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let v4_recv_addr = v4_recv.local_addr().unwrap();
+                let v6_same_port = SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::LOCALHOST,
+                    v4_recv_addr.port(),
+                    0,
+                    0,
+                ));
+
+                for yolo in [true, false] {
+                    let v4_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    v4_sender.socket.tx_yolo.set(yolo);
+                    assert_raw_os_err(
+                        v4_sender
+                            .send_to(b"no-failover-slice", &[v6_same_port, v4_recv_addr][..])
+                            .await,
+                        libc::EAFNOSUPPORT,
+                    );
+
+                    v4_sender.socket.tx_yolo.set(yolo);
+                    assert_raw_os_err(
+                        v4_sender
+                            .send_to(b"no-failover-dns", ("dual.test", v4_recv_addr.port()))
+                            .await,
+                        libc::EAFNOSUPPORT,
+                    );
+
+                    v4_sender.socket.tx_yolo.set(yolo);
+                    let empty: &[SocketAddr] = &[];
+                    let err =
+                        assert_io_err_kind(v4_sender.send_to(b"empty", empty).await, io::ErrorKind::InvalidInput);
+                    assert_eq!(err.to_string(), "no addresses to send data to");
+
+                    v4_recv
+                        .set_read_timeout(Some(Duration::from_millis(50)))
+                        .unwrap();
+                    let mut probe = [0u8; 64];
+                    let probe_err = v4_recv.recv_from(&mut probe).await.expect_err(&format!(
+                        "IPv4 receiver unexpectedly received packet after EAFNOSUPPORT (tx_yolo={yolo})"
+                    ));
+                    assert_eq!(io::Error::from(probe_err).kind(), io::ErrorKind::TimedOut);
+                    v4_recv.set_read_timeout(None).unwrap();
+
+                    match UdpSocket::bind("[::1]:0") {
+                        Ok(v6_lo_sender) => {
+                            v6_lo_sender.socket.tx_yolo.set(yolo);
+                            assert_raw_os_err(
+                                v6_lo_sender
+                                    .send_to(b"v6-lo-to-v4", ("localhost", v4_recv_addr.port()))
+                                    .await,
+                                libc::ENETUNREACH,
+                            );
+                        }
+                        Err(err) if is_ipv6_unavailable(&err) => {}
+                        Err(err) => panic!("unexpected [::1]:0 bind error: {err:?}"),
+                    }
+
+                    match UdpSocket::bind("[::]:0") {
+                        Ok(dual_sender) => {
+                            let is_v6_only = SockRef::from(&dual_sender).only_v6().unwrap_or(true);
+                            if !is_v6_only {
+                                dual_sender.socket.tx_yolo.set(yolo);
+                                let sent = dual_sender
+                                    .send_to(b"dual-ok", ("localhost", v4_recv_addr.port()))
+                                    .await
+                                    .unwrap();
+                                assert_eq!(sent, 7);
+                                assert!(
+                                    dual_sender.socket.tx_yolo.get(),
+                                    "successful send_to should leave tx_yolo enabled"
+                                );
+                                let mut buf = [0u8; 32];
+                                let (n, _) = v4_recv.recv_from(&mut buf).await.unwrap();
+                                assert_eq!(&buf[..n], b"dual-ok");
+                            }
+                        }
+                        Err(err) if is_ipv6_unavailable(&err) => {}
+                        Err(err) => panic!("unexpected [::]:0 bind error: {err:?}"),
+                    }
+                }
+
+                dns_task.cancel().await;
+            });
+    }
+
+    /// Regression + Design Guard: verifies `UdpSocket::connect` sequential
+    /// mixed-family failover (preserving `peer_lookups() == 0` on subsequent
+    /// `peek`/`recv`), last-error ordering while keeping an existing peer intact
+    /// on all-fail, empty-address `InvalidInput`, and port-0 disconnect (both
+    /// awaited and cancelled after `poll_once`) resetting `connected` so
+    /// `recv`/`peek` fail with `ENOTCONN` instead of accepting unrelated peers.
+    #[test]
+    fn udp_connect_mixed_family_failover_last_error_and_port_zero_disconnect() {
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        LocalExecutorBuilder::default()
+            .dns_config(
+                DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false)
+                    .cache_capacity(0),
+            )
+            .make()
+            .unwrap()
+            .run(async move {
+                let dns_sock = UdpSocket::from(Socket::from(mock_udp));
+                let dns_task = crate::spawn_local(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let qname = q.name.to_ascii().to_ascii_lowercase();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        match (qname.as_str(), q.query_type) {
+                            ("dual.test.", RecordType::AAAA) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                                ));
+                            }
+                            ("dual.test.", RecordType::A) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            _ => {
+                                resp.metadata.response_code = ResponseCode::NXDomain;
+                            }
+                        }
+                        let _ = dns_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                });
+
+                let v4_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let v4_peer_addr = v4_peer.local_addr().unwrap();
+                let v4_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+                v4_sock
+                    .connect(("dual.test", v4_peer_addr.port()))
+                    .await
+                    .unwrap();
+                assert_eq!(v4_sock.peer_addr().unwrap(), v4_peer_addr);
+                let lookups_before = crate::sys::test_support::peer_lookups();
+                v4_peer
+                    .send_to(b"v4-ok", v4_sock.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let mut buf = [0u8; 32];
+                assert_eq!(v4_sock.peek(&mut buf).await.unwrap(), 5);
+                assert_eq!(v4_sock.recv(&mut buf).await.unwrap(), 5);
+                assert_eq!(&buf[..5], b"v4-ok");
+                assert_eq!(crate::sys::test_support::peer_lookups() - lookups_before, 0);
+
+                assert!(!v4_sock.broadcast().unwrap());
+                let v6_dummy: SocketAddr = "[::1]:53".parse().unwrap();
+                let bcast_addr: SocketAddr = "127.255.255.255:53".parse().unwrap();
+                assert_raw_os_err(
+                    v4_sock.connect(&[v6_dummy, bcast_addr][..]).await,
+                    libc::EACCES,
+                );
+                assert_raw_os_err(
+                    v4_sock.connect(&[bcast_addr, v6_dummy][..]).await,
+                    libc::EAFNOSUPPORT,
+                );
+                let empty: &[SocketAddr] = &[];
+                let empty_err =
+                    assert_io_err_kind(v4_sock.connect(empty).await, io::ErrorKind::InvalidInput);
+                assert_eq!(empty_err.to_string(), "could not resolve to any addresses");
+                assert_eq!(v4_sock.peer_addr().unwrap(), v4_peer_addr);
+                let lookups_after_fail = crate::sys::test_support::peer_lookups();
+                v4_peer
+                    .send_to(b"still-connected", v4_sock.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(v4_sock.recv(&mut buf).await.unwrap(), 15);
+                assert_eq!(&buf[..15], b"still-connected");
+                assert_eq!(
+                    crate::sys::test_support::peer_lookups() - lookups_after_fail,
+                    0
+                );
+
+                let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+                v4_sock.connect("127.0.0.1:0").await.unwrap();
+                assert!(!v4_sock.connected.get());
+                stranger
+                    .send_to(b"intruder-1", v4_sock.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(v4_sock.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(v4_sock.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = v4_sock.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-1");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                v4_sock.connect(v4_peer_addr).await.unwrap();
+                assert!(v4_sock.connected.get());
+                v4_sock
+                    .connect(&[v6_dummy, "127.0.0.1:0".parse().unwrap()][..])
+                    .await
+                    .unwrap();
+                assert!(!v4_sock.connected.get());
+                assert_raw_os_err(v4_sock.recv(&mut buf).await, libc::ENOTCONN);
+
+                v4_sock.connect(v4_peer_addr).await.unwrap();
+                assert!(v4_sock.connected.get());
+                let mut port_zero_fut = Box::pin(v4_sock.connect("127.0.0.1:0"));
+                let _ = poll_once(&mut port_zero_fut).await;
+                assert!(
+                    !v4_sock.connected.get(),
+                    "port-0 connect must clear cached connected flag before awaiting CQE"
+                );
+                drop(port_zero_fut);
+                Timer::new(Duration::from_millis(10)).await;
+
+                stranger
+                    .send_to(b"intruder-2", v4_sock.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                match v4_sock.peer_addr() {
+                    Err(err) => {
+                        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
+                        assert_raw_os_err(v4_sock.peek(&mut buf).await, libc::ENOTCONN);
+                        assert_raw_os_err(v4_sock.recv(&mut buf).await, libc::ENOTCONN);
+                        let (n, _) = v4_sock.recv_from(&mut buf).await.unwrap();
+                        assert_eq!(&buf[..n], b"intruder-2");
+                    }
+                    Ok(peer) => {
+                        assert_eq!(peer, v4_peer_addr);
+                        v4_peer
+                            .send_to(b"legit-peer", v4_sock.local_addr().unwrap())
+                            .await
+                            .unwrap();
+                        let n = v4_sock.recv(&mut buf).await.unwrap();
+                        assert_eq!(&buf[..n], b"legit-peer");
+                    }
+                }
+
+                match UdpSocket::bind("[::1]:0") {
+                    Ok(v6_peer) => {
+                        let v6_peer_addr = v6_peer.local_addr().unwrap();
+                        let v6_sock = UdpSocket::bind("[::1]:0").unwrap();
+                        v6_sock
+                            .connect(("localhost", v6_peer_addr.port()))
+                            .await
+                            .unwrap();
+                        assert_eq!(v6_sock.peer_addr().unwrap(), v6_peer_addr);
+                        let v6_lookups_before = crate::sys::test_support::peer_lookups();
+                        v6_peer
+                            .send_to(b"v6-ok", v6_sock.local_addr().unwrap())
+                            .await
+                            .unwrap();
+                        assert_eq!(v6_sock.peek(&mut buf).await.unwrap(), 5);
+                        assert_eq!(v6_sock.recv(&mut buf).await.unwrap(), 5);
+                        assert_eq!(&buf[..5], b"v6-ok");
+                        assert_eq!(
+                            crate::sys::test_support::peer_lookups() - v6_lookups_before,
+                            0
+                        );
+                    }
+                    Err(err) if is_ipv6_unavailable(&err) => {}
+                    Err(err) => panic!("unexpected [::1]:0 bind error: {err:?}"),
+                }
+
+                dns_task.cancel().await;
+            });
+    }
+
+    /// Design Guard: verifies that dropping `UdpSocket::connect` or
+    /// `UdpSocket::send_to` futures before their first poll has zero side
+    /// effects (leaves `connected` and `tx_yolo` untouched, sends 0 datagrams,
+    /// and incurs 0 `peer_lookups()` on subsequent `recv`/`peek`), and that a
+    /// failed port-0 `connect` conservatively clears `connected` before
+    /// `ensure_connected` self-heals on the next `recv`.
+    #[test]
+    fn udp_connect_and_send_to_are_lazy_when_dropped_unpolled() {
+        test_executor!(async move {
+            let (receiver, sender) = connected_pair!();
+            assert!(receiver.connected.get());
+
+            let unpolled_connect = receiver.connect("127.0.0.1:0");
+            drop(unpolled_connect);
+            assert!(
+                receiver.connected.get(),
+                "unpolled port-0 connect must not clear cached connected flag"
+            );
+
+            let lookups_before = crate::sys::test_support::peer_lookups();
+            sender.send(b"lazy-ok").await.unwrap();
+            let mut buf = [0u8; 32];
+            assert_eq!(receiver.peek(&mut buf).await.unwrap(), 7);
+            assert_eq!(receiver.recv(&mut buf).await.unwrap(), 7);
+            assert_eq!(&buf[..7], b"lazy-ok");
+            assert_eq!(crate::sys::test_support::peer_lookups() - lookups_before, 0);
+
+            assert_raw_os_err(receiver.connect("[::1]:0").await, libc::EAFNOSUPPORT);
+            assert!(!receiver.connected.get());
+            let heal_before = crate::sys::test_support::peer_lookups();
+            sender.send(b"healed").await.unwrap();
+            assert_eq!(receiver.recv(&mut buf).await.unwrap(), 6);
+            assert_eq!(&buf[..6], b"healed");
+            assert!(receiver.connected.get());
+            assert_eq!(crate::sys::test_support::peer_lookups() - heal_before, 1);
+
+            let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let target_addr = target.local_addr().unwrap();
+            let lazy_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for yolo in [true, false] {
+                lazy_sender.socket.tx_yolo.set(yolo);
+                let unpolled_send = lazy_sender.send_to(b"never-sent", target_addr);
+                drop(unpolled_send);
+                assert_eq!(
+                    lazy_sender.socket.tx_yolo.get(),
+                    yolo,
+                    "unpolled send_to must not mutate tx_yolo"
+                );
+            }
+            yield_now().await;
+            assert!(
+                poll_once(Box::pin(target.recv_from(&mut buf)))
+                    .await
+                    .is_none(),
+                "unpolled send_to must transmit zero datagrams"
+            );
+        });
+    }
+
+    /// Regression: verifies that when a sibling caller on a shared
+    /// `Rc<UdpSocket>` runs `peek`/`recv` (calling `getpeername` and setting
+    /// `connected = true`) while a port-0 `connect` is already in flight,
+    /// both completing AND dropping the port-0 `connect` unconditionally clear
+    /// `connected` on both the single-address (`UdpConnectFuture::Single`) and
+    /// multi-address (`connect_addrs`) paths so subsequent `peek`/`recv` fail
+    /// with `ENOTCONN` instead of accepting unrelated datagrams, while
+    /// post-completion drop (`UdpConnectFuture::Done`) and multi-address
+    /// port-0 failover never clobber a subsequent non-zero `connect`.
+    #[test]
+    fn udp_port_zero_connect_clears_connected_even_after_inflight_sibling_peek() {
+        LocalExecutorBuilder::default()
+            .preempt_timer(Duration::from_secs(60))
+            .make()
+            .unwrap()
+            .run(async move {
+                let (udp_raw, peer) = connected_pair!();
+                let udp = Rc::new(udp_raw);
+                let peer_addr = peer.local_addr().unwrap();
+                let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let port_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let port_zero_pair = [port_zero, port_zero];
+                let mut buf = [0u8; 32];
+
+                assert!(udp.connected.get());
+                peer.send(b"pre-single").await.unwrap();
+                let mut single_fut = Box::pin(udp.connect(port_zero));
+                assert!(poll_once(&mut single_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-single");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-single");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv before port-0 connect completion should re-set connected"
+                );
+
+                single_fut.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "port-0 single-address connect completion must clear connected unconditionally"
+                );
+                stranger
+                    .send_to(b"intruder-single", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-single");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                peer.send(b"pre-multi").await.unwrap();
+                let mut multi_fut = Box::pin(udp.connect(&port_zero_pair[..]));
+                assert!(poll_once(&mut multi_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-multi");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-multi");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv before multi-address port-0 connect completion should re-set connected"
+                );
+
+                multi_fut.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "port-0 multi-address connect completion must clear connected unconditionally"
+                );
+                stranger
+                    .send_to(b"intruder-multi", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-multi");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                peer.send(b"pre-drop-single").await.unwrap();
+                let mut single_drop_fut = Box::pin(udp.connect("127.0.0.1:0"));
+                assert!(poll_once(&mut single_drop_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-single");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-single");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv should re-set connected before single-address drop"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                assert!(
+                    udp.connected.get(),
+                    "connected remains true while single_drop_fut is unpolled after dispatch"
+                );
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(single_drop_fut);
+                assert!(
+                    !udp.connected.get(),
+                    "dropping in-flight single-address port-0 connect must immediately clear connected"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                stranger
+                    .send_to(b"intruder-drop-single", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-drop-single");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                peer.send(b"pre-drop-multi").await.unwrap();
+                let mut multi_drop_fut = Box::pin(udp.connect(&port_zero_pair[..]));
+                assert!(poll_once(&mut multi_drop_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-multi");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-drop-multi");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv should re-set connected before multi-address drop"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                assert!(
+                    udp.connected.get(),
+                    "connected remains true while multi_drop_fut is unpolled after dispatch"
+                );
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(multi_drop_fut);
+                assert!(
+                    !udp.connected.get(),
+                    "dropping in-flight multi-address port-0 connect must immediately clear connected"
+                );
+                Timer::new(Duration::from_millis(1)).await;
+                stranger
+                    .send_to(b"intruder-drop-multi", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-drop-multi");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                let mut completed_zero = udp.prepare_connect(port_zero);
+                (&mut completed_zero).await.unwrap();
+                assert!(!udp.connected.get());
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                drop(completed_zero);
+                assert!(
+                    udp.connected.get(),
+                    "dropping a completed port-0 UdpConnectFuture must not clobber a later connect"
+                );
+
+                let v6_zero_then_peer = ["[::1]:0".parse().unwrap(), peer_addr];
+                udp.connect(&v6_zero_then_peer[..]).await.unwrap();
+                assert!(
+                    udp.connected.get(),
+                    "failed port-0 attempt in connect_addrs must not clear connected after succeeding non-zero fallback"
+                );
+
+                let mut enqueued_drop = Box::pin(udp.connect("127.0.0.1:0"));
+                assert!(poll_once(&mut enqueued_drop).await.is_none());
+                assert!(!udp.connected.get());
+                udp.ensure_connected().unwrap();
+                assert!(udp.connected.get());
+                drop(enqueued_drop);
+                assert!(!udp.connected.get());
+                Timer::new(Duration::from_millis(1)).await;
+                peer.send(b"self-heal").await.unwrap();
+                let n = udp.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"self-heal");
+                assert!(udp.connected.get());
+            });
+    }
+
+    /// Regression: verifies that an earlier non-zero `connect` future whose
+    /// kernel completion is already buffered in its `Source` cannot restore
+    /// `connected = true` when polled after a subsequent port-0 `connect`
+    /// (whether awaited or dropped after dispatch) across both single-address
+    /// and multi-address paths.
+    #[test]
+    fn udp_stale_nonzero_connect_cannot_restore_connected_after_port_zero() {
+        LocalExecutorBuilder::default()
+            .preempt_timer(Duration::from_secs(60))
+            .make()
+            .unwrap()
+            .run(async move {
+                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let peer_addr = peer.local_addr().unwrap();
+                let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let port_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let port_zero_pair = [port_zero, port_zero];
+                let peer_pair = [peer_addr, peer_addr];
+                let mut buf = [0u8; 32];
+
+                let mut stale_single_1 = Box::pin(udp.connect(peer_addr));
+                assert!(poll_once(&mut stale_single_1).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                udp.connect(port_zero).await.unwrap();
+                assert!(!udp.connected.get());
+                stale_single_1.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale single-address connect must not restore connected after awaited port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-s1", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-s1");
+
+                let mut stale_single_2 = Box::pin(udp.connect(peer_addr));
+                assert!(poll_once(&mut stale_single_2).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                let mut drop_zero_single = Box::pin(udp.connect("127.0.0.1:0"));
+                assert!(poll_once(&mut drop_zero_single).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(drop_zero_single);
+                assert!(!udp.connected.get());
+
+                stale_single_2.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale single-address connect must not restore connected after dropped port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-s2", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-s2");
+
+                let mut stale_multi_1 = Box::pin(udp.connect(&peer_pair[..]));
+                assert!(poll_once(&mut stale_multi_1).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                udp.connect(&port_zero_pair[..]).await.unwrap();
+                assert!(!udp.connected.get());
+                stale_multi_1.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale multi-address connect must not restore connected after awaited port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-m1", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-m1");
+
+                let mut stale_multi_2 = Box::pin(udp.connect(&peer_pair[..]));
+                assert!(poll_once(&mut stale_multi_2).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                let mut drop_zero_multi = Box::pin(udp.connect(&port_zero_pair[..]));
+                assert!(poll_once(&mut drop_zero_multi).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(drop_zero_multi);
+                assert!(!udp.connected.get());
+
+                stale_multi_2.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale multi-address connect must not restore connected after dropped port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-m2", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-m2");
+            });
+    }
+
+    /// Regression: verifies `UdpSocket::send_to` with a 10-element
+    /// `&[SocketAddr]` slice (and `&&[SocketAddr]`) delivers to `addrs[0]`
+    /// via the zero-allocation `resolve_first` path without sending to
+    /// subsequent entries, and that an empty `&[][..]` slice returns
+    /// `InvalidInput`.
+    #[test]
+    fn udp_send_to_large_slice_uses_first_addr_and_empty_slice_errors() {
+        test_executor!(async move {
+            let first_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let second_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut addrs = Vec::with_capacity(10);
+            addrs.push(first_recv.local_addr().unwrap());
+            addrs.push(second_recv.local_addr().unwrap());
+            for i in 0..8u16 {
+                addrs.push(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::LOCALHOST,
+                    9100 + i,
+                )));
+            }
+            assert_eq!(addrs.len(), 10);
+
+            let slice: &[SocketAddr] = &addrs;
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut buf = [0u8; 32];
+
+            for yolo in [true, false] {
+                sender.socket.tx_yolo.set(yolo);
+                assert_eq!(sender.send_to(b"slice-10", slice).await.unwrap(), 8);
+                let (n, from) = first_recv.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"slice-10");
+                assert_eq!(from, sender.local_addr().unwrap());
+
+                sender.socket.tx_yolo.set(yolo);
+                let slice_ref: &&[SocketAddr] = &slice;
+                assert_eq!(sender.send_to(b"slice-ref", slice_ref).await.unwrap(), 9);
+                let (n, from) = first_recv.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"slice-ref");
+                assert_eq!(from, sender.local_addr().unwrap());
+            }
+
+            second_recv
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let err = second_recv
+                .recv_from(&mut buf)
+                .await
+                .expect_err("send_to must only send to addrs[0]");
+            assert_eq!(io::Error::from(err).kind(), io::ErrorKind::TimedOut);
+
+            let empty: &[SocketAddr] = &[];
+            let err = assert_io_err_kind(
+                sender.send_to(b"empty", empty).await,
+                io::ErrorKind::InvalidInput,
+            );
+            assert_eq!(err.to_string(), "no addresses to send data to");
+        });
+    }
+
+    /// Design Guard: verifies concurrent `&self` callers sharing
+    /// `Rc<UdpSocket>` coalesce onto a single in-flight DNS lookup and that
+    /// dropping one caller mid-DNS still lets the sibling caller succeed.
+    #[test]
+    fn udp_concurrent_shared_socket_singleflight_and_partial_cancel() {
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        LocalExecutorBuilder::default()
+            .dns_config(
+                DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(5))
+                    .attempts(1)
+                    .use_hosts_file(false)
+                    .cache_capacity(0),
+            )
+            .make()
+            .unwrap()
+            .run(async move {
+                let dns_sock = Rc::new(UdpSocket::from(Socket::from(mock_udp)));
+                let dns_queries = Rc::new(Cell::new(0usize));
+                let sf_release = Rc::new(Cell::new(false));
+                let both_release = Rc::new(Cell::new(false));
+                let dns_task = crate::spawn_local({
+                    let dns_sock = Rc::clone(&dns_sock);
+                    let dns_queries = Rc::clone(&dns_queries);
+                    let sf_release = Rc::clone(&sf_release);
+                    let both_release = Rc::clone(&both_release);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            dns_queries.set(dns_queries.get() + 1);
+                            let reply_sock = Rc::clone(&dns_sock);
+                            let sf_release = Rc::clone(&sf_release);
+                            let both_release = Rc::clone(&both_release);
+                            crate::spawn_local(async move {
+                                let q = req.queries[0].clone();
+                                let qname = q.name.to_ascii().to_ascii_lowercase();
+                                if qname == "shared-sf.test." {
+                                    while !sf_release.get() {
+                                        Timer::new(Duration::from_millis(2)).await;
+                                    }
+                                } else if qname == "shared-both.test." {
+                                    while !both_release.get() {
+                                        Timer::new(Duration::from_millis(2)).await;
+                                    }
+                                }
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                match (qname.as_str(), q.query_type) {
+                                    ("shared-sf.test.", RecordType::A)
+                                    | ("shared-both.test.", RecordType::A) => {
+                                        resp.add_answer(Record::from_rdata(
+                                            q.name,
+                                            60,
+                                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                                        ));
+                                    }
+                                    ("shared-sf.test.", RecordType::AAAA)
+                                    | ("shared-both.test.", RecordType::AAAA) => {
+                                        resp.add_authority(make_test_soa("test."));
+                                    }
+                                    _ => {
+                                        resp.metadata.response_code = ResponseCode::NXDomain;
+                                    }
+                                }
+                                let _ = reply_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                            })
+                            .detach();
+                        }
+                    }
+                });
+
+                let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let recv_port = receiver.local_addr().unwrap().port();
+                let sender = Rc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+
+                let t1 = crate::spawn_local({
+                    let sender = Rc::clone(&sender);
+                    async move { sender.send_to(b"one", ("shared-sf.test", recv_port)).await }
+                });
+                let t2 = crate::spawn_local({
+                    let sender = Rc::clone(&sender);
+                    async move { sender.send_to(b"two", ("shared-sf.test", recv_port)).await }
+                });
+
+                let wait_dl = Instant::now() + Duration::from_secs(3);
+                while dns_queries.get() < 2 {
+                    assert!(Instant::now() < wait_dl, "DNS queries never arrived");
+                    Timer::new(Duration::from_millis(2)).await;
+                }
+                yield_now().await;
+                assert!(
+                    t1.cancel().await.is_none(),
+                    "t1 must be cancelled mid-DNS before release gate opens"
+                );
+                sf_release.set(true);
+
+                assert_eq!(t2.await.unwrap(), 3);
+                assert_eq!(
+                    dns_queries.get(),
+                    2,
+                    "concurrent callers must coalesce onto 1 A + 1 AAAA singleflight lookup"
+                );
+                let mut buf = [0u8; 32];
+                let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"two");
+
+                let before = dns_queries.get();
+                let a = crate::spawn_local({
+                    let sender = Rc::clone(&sender);
+                    async move {
+                        sender
+                            .send_to(b"aaa", ("shared-both.test", recv_port))
+                            .await
+                    }
+                });
+                let b = crate::spawn_local({
+                    let sender = Rc::clone(&sender);
+                    async move {
+                        sender
+                            .send_to(b"bbb", ("shared-both.test", recv_port))
+                            .await
+                    }
+                });
+                let wait_dl2 = Instant::now() + Duration::from_secs(3);
+                while dns_queries.get() < before + 2 {
+                    assert!(Instant::now() < wait_dl2, "DNS queries never arrived");
+                    Timer::new(Duration::from_millis(2)).await;
+                }
+                yield_now().await;
+                both_release.set(true);
+                assert_eq!(a.await.unwrap(), 3);
+                assert_eq!(b.await.unwrap(), 3);
+                assert_eq!(
+                    dns_queries.get() - before,
+                    2,
+                    "both concurrent callers must share one A + one AAAA lookup"
+                );
+                let mut received = Vec::new();
+                for _ in 0..2 {
+                    let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+                    received.push(buf[..n].to_vec());
+                }
+                received.sort();
+                assert_eq!(received, vec![b"aaa".to_vec(), b"bbb".to_vec()]);
+
+                dns_task.cancel().await;
+            });
+    }
+
+    /// Regression: verifies sync multi-address `bind` failover across
+    /// `TcpListener::bind`, `TcpListenerBuilder::bind` (preserving
+    /// `reuse_port(false)`, `keepalive`, and `backlog`), and `UdpSocket::bind`
+    /// (preserving port-0 post-bind `SO_REUSEPORT`), plus last-error ordering,
+    /// empty-slice `InvalidInput`, and pre-validation of invalid `keepalive`.
+    #[test]
+    fn sync_multi_address_bind_failover_options_and_last_error() {
+        test_executor!(async move {
+            let tcp_holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let occupied_tcp = tcp_holder.local_addr().unwrap();
+            let udp_holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let occupied_udp = udp_holder.local_addr().unwrap();
+            let free_v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+            let tcp_default = TcpListener::bind(&[occupied_tcp, free_v4][..]).unwrap();
+            assert_ne!(tcp_default.local_addr().unwrap(), occupied_tcp);
+            assert!(SockRef::from(&tcp_default).reuse_port().unwrap());
+            assert!(SockRef::from(&tcp_default).reuse_address().unwrap());
+
+            let ka = TcpKeepalive::new()
+                .with_time(Duration::from_secs(30))
+                .with_interval(Duration::from_secs(5))
+                .with_retries(3);
+            let tcp_built = TcpListenerBuilder::new()
+                .reuse_port(false)
+                .keepalive(Some(ka))
+                .backlog(37)
+                .bind(&[occupied_tcp, free_v4][..])
+                .unwrap();
+            assert_ne!(tcp_built.local_addr().unwrap(), occupied_tcp);
+            assert!(!SockRef::from(&tcp_built).reuse_port().unwrap());
+            assert_eq!(tcp_built.keepalive().unwrap(), Some(ka));
+
+            let udp_bound = UdpSocket::bind(&[occupied_udp, free_v4][..]).unwrap();
+            let udp_bound_addr = udp_bound.local_addr().unwrap();
+            assert_ne!(udp_bound_addr, occupied_udp);
+            assert_ne!(udp_bound_addr.port(), 0);
+            assert!(SockRef::from(&udp_bound).reuse_port().unwrap());
+            let udp_second = UdpSocket::bind(udp_bound_addr).unwrap();
+            assert_eq!(udp_second.local_addr().unwrap(), udp_bound_addr);
+
+            let empty: &[SocketAddr] = &[];
+            let e_tcp = assert_io_err_kind(TcpListener::bind(empty), io::ErrorKind::InvalidInput);
+            assert_eq!(e_tcp.to_string(), "could not resolve to any addresses");
+            let e_builder = assert_io_err_kind(
+                TcpListenerBuilder::new().bind(empty),
+                io::ErrorKind::InvalidInput,
+            );
+            assert_eq!(e_builder.to_string(), "could not resolve to any addresses");
+            let e_udp = assert_io_err_kind(UdpSocket::bind(empty), io::ErrorKind::InvalidInput);
+            assert_eq!(e_udp.to_string(), "could not resolve to any addresses");
+
+            let bad_ka = TcpKeepalive::new().with_retries(0);
+            let bad_ka_err = assert_io_err_kind(
+                TcpListenerBuilder::new()
+                    .keepalive(Some(bad_ka))
+                    .bind(empty),
+                io::ErrorKind::InvalidInput,
+            );
+            assert!(
+                bad_ka_err.to_string().contains("keepalive"),
+                "expected keepalive validation error before empty-address error, got: {bad_ka_err}"
+            );
+
+            let unavail: SocketAddr = "[::2]:0".parse().unwrap();
+            if std::net::TcpListener::bind(unavail)
+                .err()
+                .and_then(|e| e.raw_os_error())
+                == Some(libc::EADDRNOTAVAIL)
+            {
+                assert_raw_os_err(
+                    TcpListener::bind(&[unavail, occupied_tcp][..]),
+                    libc::EADDRINUSE,
+                );
+                assert_raw_os_err(
+                    TcpListener::bind(&[occupied_tcp, unavail][..]),
+                    libc::EADDRNOTAVAIL,
+                );
+                assert_raw_os_err(
+                    TcpListenerBuilder::new()
+                        .reuse_port(false)
+                        .bind(&[unavail, occupied_tcp][..]),
+                    libc::EADDRINUSE,
+                );
+                assert_raw_os_err(
+                    TcpListenerBuilder::new()
+                        .reuse_port(false)
+                        .bind(&[occupied_tcp, unavail][..]),
+                    libc::EADDRNOTAVAIL,
+                );
+                assert_raw_os_err(
+                    UdpSocket::bind(&[unavail, occupied_udp][..]),
+                    libc::EADDRINUSE,
+                );
+                assert_raw_os_err(
+                    UdpSocket::bind(&[occupied_udp, unavail][..]),
+                    libc::EADDRNOTAVAIL,
+                );
+            }
+        });
+    }
+
+    /// Design Guard: verifies all 13 `glommio::net::ToSocketAddrs`
+    /// implementations (including `(&String, u16)` and scoped IPv6 literals)
+    /// and hostile input rejections (`InvalidInput` for UTF-8/NUL/unbracketed
+    /// IPv6/WHATWG numeric IPv4) on both `UdpSocket::connect` and
+    /// `UdpSocket::send_to`.
+    #[test]
+    fn udp_to_socket_addrs_type_parity_and_hostile_inputs() {
+        let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+
+        LocalExecutorBuilder::default()
+            .dns_config(
+                DnsConfig::custom([mock_addr])
+                    .timeout(Duration::from_secs(2))
+                    .attempts(1)
+                    .use_hosts_file(false)
+                    .cache_capacity(0),
+            )
+            .make()
+            .unwrap()
+            .run(async move {
+                let dns_sock = UdpSocket::from(Socket::from(mock_udp));
+                let dns_queries = Rc::new(Cell::new(0usize));
+                let dns_task = crate::spawn_local({
+                    let dns_queries = Rc::clone(&dns_queries);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            dns_queries.set(dns_queries.get() + 1);
+                            let q = req.queries[0].clone();
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q);
+                            resp.metadata.response_code = ResponseCode::NXDomain;
+                            let _ = dns_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                        }
+                    }
+                });
+
+                let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = receiver.local_addr().unwrap();
+                let port = addr.port();
+                let v4_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+                let addr_string = format!("127.0.0.1:{port}");
+                let host_string = String::from("127.0.0.1");
+                let addr_slice: &[SocketAddr] = &[addr];
+
+                let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let receiver_ref = &receiver;
+                let check_v4 = |payload: &'static [u8]| async move {
+                    let mut buf = [0u8; 32];
+                    let (n, _) = receiver_ref.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], payload);
+                };
+
+                sender.send_to(b"01", addr).await.unwrap();
+                check_v4(b"01").await;
+                sender.connect(addr).await.unwrap();
+
+                sender.send_to(b"02", v4_addr).await.unwrap();
+                check_v4(b"02").await;
+                sender.connect(v4_addr).await.unwrap();
+
+                sender
+                    .send_to(b"03", (IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                    .await
+                    .unwrap();
+                check_v4(b"03").await;
+                sender
+                    .connect((IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                    .await
+                    .unwrap();
+
+                sender
+                    .send_to(b"04", (Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap();
+                check_v4(b"04").await;
+                sender.connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+
+                sender.send_to(b"05", addr_slice).await.unwrap();
+                check_v4(b"05").await;
+                sender.connect(addr_slice).await.unwrap();
+
+                sender.send_to(b"06", addr_string.as_str()).await.unwrap();
+                check_v4(b"06").await;
+                sender.connect(addr_string.as_str()).await.unwrap();
+
+                sender.send_to(b"07", addr_string.clone()).await.unwrap();
+                check_v4(b"07").await;
+                sender.connect(addr_string.clone()).await.unwrap();
+
+                sender.send_to(b"08", ("127.0.0.1", port)).await.unwrap();
+                check_v4(b"08").await;
+                sender.connect(("127.0.0.1", port)).await.unwrap();
+
+                sender
+                    .send_to(b"09", (host_string.clone(), port))
+                    .await
+                    .unwrap();
+                check_v4(b"09").await;
+                sender.connect((host_string.clone(), port)).await.unwrap();
+
+                sender.send_to(b"10", (&host_string, port)).await.unwrap();
+                check_v4(b"10").await;
+                sender.connect((&host_string, port)).await.unwrap();
+
+                sender.send_to(b"11", &addr).await.unwrap();
+                check_v4(b"11").await;
+                sender.connect(&addr).await.unwrap();
+
+                match UdpSocket::bind("[::1]:0") {
+                    Ok(v6_recv) => {
+                        let v6_addr = v6_recv.local_addr().unwrap();
+                        let v6_port = v6_addr.port();
+                        let v6_sa = SocketAddrV6::new(Ipv6Addr::LOCALHOST, v6_port, 0, 0);
+                        let v6_sender = UdpSocket::bind("[::1]:0").unwrap();
+                        let mut buf = [0u8; 32];
+
+                        v6_sender.send_to(b"12", v6_sa).await.unwrap();
+                        let (n, _) = v6_recv.recv_from(&mut buf).await.unwrap();
+                        assert_eq!(&buf[..n], b"12");
+                        v6_sender.connect(v6_sa).await.unwrap();
+
+                        v6_sender
+                            .send_to(b"13", (Ipv6Addr::LOCALHOST, v6_port))
+                            .await
+                            .unwrap();
+                        let (n, _) = v6_recv.recv_from(&mut buf).await.unwrap();
+                        assert_eq!(&buf[..n], b"13");
+                        v6_sender
+                            .connect((Ipv6Addr::LOCALHOST, v6_port))
+                            .await
+                            .unwrap();
+
+                        let scoped = format!("[fe80::1%lo]:{v6_port}");
+                        if let Err(GlommioError::IoError(err)) =
+                            v6_sender.connect(scoped.as_str()).await
+                        {
+                            assert_ne!(
+                                err.kind(),
+                                io::ErrorKind::InvalidInput,
+                                "valid scoped IPv6 literal must parse without InvalidInput: {err:?}"
+                            );
+                        }
+                        if let Err(GlommioError::IoError(err)) =
+                            v6_sender.send_to(b"sc", scoped.as_str()).await
+                        {
+                            assert_ne!(
+                                err.kind(),
+                                io::ErrorKind::InvalidInput,
+                                "valid scoped IPv6 literal must parse without InvalidInput: {err:?}"
+                            );
+                        }
+                    }
+                    Err(err) if is_ipv6_unavailable(&err) => {}
+                    Err(err) => panic!("unexpected [::1]:0 bind error: {err:?}"),
+                }
+
+                sender
+                    .send_to(b"idn-lo", ("日本語.localhost", port))
+                    .await
+                    .unwrap();
+                check_v4(b"idn-lo").await;
+                sender.connect(("日本語.localhost", port)).await.unwrap();
+                assert_eq!(
+                    dns_queries.get(),
+                    0,
+                    "typed literals and RFC 6761 *.localhost must issue 0 DNS queries"
+                );
+
+                for bad_str in [
+                    "",
+                    "no-port-here",
+                    "127.0.0.1:abc",
+                    "bad\0host:80",
+                    "::1",
+                    "::1:80",
+                    "127.1:80",
+                    "0x7f.0.0.1:80",
+                    "[fe80::1%nonexistent_iface_xyz]:80",
+                ] {
+                    assert_io_err_kind(sender.connect(bad_str).await, io::ErrorKind::InvalidInput);
+                    assert_io_err_kind(
+                        sender.send_to(b"x", bad_str).await,
+                        io::ErrorKind::InvalidInput,
+                    );
+                }
+                for bad_host in ["", "bad\0host", "[::1]", ":::1", "127.1", "0x7f.0.0.1"] {
+                    assert_io_err_kind(
+                        sender.connect((bad_host, 80)).await,
+                        io::ErrorKind::InvalidInput,
+                    );
+                    assert_io_err_kind(
+                        sender.send_to(b"x", (bad_host, 80)).await,
+                        io::ErrorKind::InvalidInput,
+                    );
+                }
+                assert_eq!(
+                    dns_queries.get(),
+                    0,
+                    "hostile inputs must fail locally with 0 DNS queries"
+                );
+
+                let utf8_connect =
+                    assert_io_err_kind(sender.connect("日本語.jp:80").await, io::ErrorKind::Other);
+                assert_eq!(
+                    utf8_connect
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<DnsError>()),
+                    Some(&DnsError::NoRecords)
+                );
+                let utf8_send = assert_io_err_kind(
+                    sender.send_to(b"x", ("münchen.de", 80)).await,
+                    io::ErrorKind::Other,
+                );
+                assert_eq!(
+                    utf8_send
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<DnsError>()),
+                    Some(&DnsError::NoRecords)
+                );
+                assert!(dns_queries.get() >= 2);
+
+                dns_task.cancel().await;
+            });
+    }
+
+    /// Design Guard: verifies that boxing the cold multi-address and hostname
+    /// paths keeps `UdpSocket::connect` and `UdpSocket::send_to` futures
+    /// compact on the stack.
+    #[test]
+    fn udp_connect_and_send_to_future_sizes_stay_compact() {
+        test_executor!(async move {
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+            let buf = [0u8; 8];
+
+            let f_connect_addr = udp.connect(addr);
+            let f_connect_str = udp.connect("127.0.0.1:80");
+            let f_send_to_addr = udp.send_to(&buf, addr);
+            let f_send_to_str = udp.send_to(&buf, "127.0.0.1:80");
+
+            let sz_connect_addr = std::mem::size_of_val(&f_connect_addr);
+            let sz_connect_str = std::mem::size_of_val(&f_connect_str);
+            let sz_send_to_addr = std::mem::size_of_val(&f_send_to_addr);
+            let sz_send_to_str = std::mem::size_of_val(&f_send_to_str);
+
+            println!(
+                "UDP future sizes: connect(SocketAddr)={sz_connect_addr}, connect(&str)={sz_connect_str}, send_to(SocketAddr)={sz_send_to_addr}, send_to(&str)={sz_send_to_str}"
+            );
+
+            assert!(
+                sz_connect_addr <= 128,
+                "UdpSocket::connect(SocketAddr) future grew to {sz_connect_addr} bytes"
+            );
+            assert!(
+                sz_connect_str <= 128,
+                "UdpSocket::connect(&str) future grew to {sz_connect_str} bytes"
+            );
+            assert!(
+                sz_send_to_addr <= 256,
+                "UdpSocket::send_to(SocketAddr) future grew to {sz_send_to_addr} bytes"
+            );
+            assert!(
+                sz_send_to_str <= 256,
+                "UdpSocket::send_to(&str) future grew to {sz_send_to_str} bytes"
+            );
+        });
+    }
+
+    #[cfg(not(miri))]
+    rusty_fork_test! {
+        /// Design Guard: verifies that dropping 64 `UdpSocket::connect` and
+        /// `UdpSocket::send_to` (`tx_yolo = false`) futures mid-DNS and
+        /// mid-ring leaves the socket FD valid and returns open FDs to
+        /// baseline without leaking descriptors.
+        #[test]
+        fn udp_mid_dns_and_mid_ring_cancellation_keeps_fd_valid_and_leak_free() {
+            let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mock_addr = mock_udp.local_addr().unwrap();
+
+            LocalExecutorBuilder::default()
+                .dns_config(
+                    DnsConfig::custom([mock_addr])
+                        .timeout(Duration::from_secs(5))
+                        .attempts(1)
+                        .use_hosts_file(false)
+                        .cache_capacity(0),
+                )
+                .make()
+                .unwrap()
+                .run(async move {
+                    let dns_sock = UdpSocket::from(Socket::from(mock_udp));
+                    let dns_task = crate::spawn_local(async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let qname = q.name.to_ascii().to_ascii_lowercase();
+                            if qname == "warmup.test." {
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                if q.query_type == RecordType::A {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name,
+                                        60,
+                                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                                    ));
+                                }
+                                let _ = dns_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                            }
+                        }
+                    });
+
+                    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    let recv_addr = receiver.local_addr().unwrap();
+                    let udp = Rc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                    let orig_fd = udp.as_raw_fd();
+
+                    udp.send_to(b"warm", ("warmup.test", recv_addr.port()))
+                        .await
+                        .unwrap();
+                    let mut buf = [0u8; 32];
+                    let _ = receiver.recv_from(&mut buf).await.unwrap();
+
+                    Timer::new(Duration::from_millis(20)).await;
+                    let baseline_fds = count_open_fds();
+
+                    for i in 0..64usize {
+                        let host = format!("cancel-dns-{i}.test");
+                        let mut c_fut = Box::pin(udp.connect((host.as_str(), recv_addr.port())));
+                        assert!(poll_once(&mut c_fut).await.is_none());
+                        drop(c_fut);
+
+                        let mut s_fut = Box::pin(udp.send_to(b"drop", (host.as_str(), recv_addr.port())));
+                        assert!(poll_once(&mut s_fut).await.is_none());
+                        drop(s_fut);
+                    }
+
+                    for i in 0..8usize {
+                        let host = format!("cancel-inflight-{i}.test");
+                        let u1 = Rc::clone(&udp);
+                        let h1 = host.clone();
+                        let t1 = crate::spawn_local(async move {
+                            let _ = u1.connect((h1.as_str(), recv_addr.port())).await;
+                        });
+                        let u2 = Rc::clone(&udp);
+                        let t2 = crate::spawn_local(async move {
+                            let _ = u2.send_to(b"drop", (host.as_str(), recv_addr.port())).await;
+                        });
+                        Timer::new(Duration::from_millis(5)).await;
+                        t1.cancel().await;
+                        t2.cancel().await;
+                    }
+
+                    for _ in 0..32 {
+                        let mut c_fut = Box::pin(udp.connect(recv_addr));
+                        assert!(poll_once(&mut c_fut).await.is_none());
+                        drop(c_fut);
+
+                        udp.socket.tx_yolo.set(false);
+                        let mut s_fut = Box::pin(udp.send_to(b"ring-drop", recv_addr));
+                        let _ = poll_once(&mut s_fut).await;
+                        drop(s_fut);
+                    }
+
+                    let mut submitted_connect = udp.prepare_connect(recv_addr);
+                    assert!(poll_once(&mut submitted_connect).await.is_none());
+                    assert!(matches!(
+                        &submitted_connect,
+                        UdpConnectFuture::Single { source, .. }
+                            if matches!(
+                                source.inner.borrow().enqueued.as_ref().map(|e| e.status),
+                                Some(crate::sys::source::EnqueuedStatus::Enqueued)
+                            )
+                    ));
+                    Timer::new(Duration::from_millis(1)).await;
+                    assert!(
+                        matches!(
+                            &submitted_connect,
+                            UdpConnectFuture::Single { source, .. }
+                                if !matches!(
+                                    source.inner.borrow().enqueued.as_ref().map(|e| e.status),
+                                    Some(crate::sys::source::EnqueuedStatus::Enqueued)
+                                )
+                        ),
+                        "connect SQE must have been submitted to io_uring before drop"
+                    );
+                    drop(submitted_connect);
+
+                    for _ in 0..16 {
+                        let mut c_fut = Box::pin(udp.connect(recv_addr));
+                        assert!(poll_once(&mut c_fut).await.is_none());
+                        Timer::new(Duration::from_millis(1)).await;
+                        drop(c_fut);
+                    }
+
+                    for _ in 0..32 {
+                        let mut c_fut = Box::pin(udp.connect(recv_addr));
+                        assert!(poll_once(&mut c_fut).await.is_none());
+                        udp.socket.tx_yolo.set(false);
+                        let mut s_fut = Box::pin(udp.send_to(b"ring-drop-interleaved", recv_addr));
+                        let _ = poll_once(&mut s_fut).await;
+                        drop(c_fut);
+                        drop(s_fut);
+                    }
+
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while count_open_fds() != baseline_fds && Instant::now() < deadline {
+                        Timer::new(Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(
+                        count_open_fds(),
+                        baseline_fds,
+                        "FD leak after 64 connect/send_to cancellations"
+                    );
+                    assert_eq!(udp.as_raw_fd(), orig_fd);
+                    assert!(udp.local_addr().is_ok());
+
+                    udp.socket.tx_yolo.set(false);
+                    assert_eq!(udp.send_to(b"still-alive", recv_addr).await.unwrap(), 11);
+                    receiver
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut saw_alive = false;
+                    let drain_dl = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < drain_dl {
+                        let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+                        if &buf[..n] == b"still-alive" {
+                            saw_alive = true;
+                            break;
+                        }
+                    }
+                    assert!(saw_alive, "socket stopped sending after cancellation storm");
+
+                    dns_task.cancel().await;
+                });
+        }
+
+        /// Regression: with `RLIMIT_NOFILE` tightened to leave exactly 1 spare
+        /// FD above baseline, sync multi-address `TcpListenerBuilder::bind`
+        /// and `UdpSocket::bind` over 8 occupied loopback addresses + 1 free
+        /// address both succeed (proving per-iteration FD close), and with 0
+        /// spare FDs both return raw `EMFILE`.
+        #[test]
+        fn sync_multi_address_bind_one_spare_fd_and_emfile() {
+            test_executor!(async move {
+                let tcp_holders: Vec<std::net::TcpListener> = (0..8)
+                    .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                    .collect();
+                let mut tcp_addrs: Vec<SocketAddr> = tcp_holders
+                    .iter()
+                    .map(|l| l.local_addr().unwrap())
+                    .collect();
+                tcp_addrs.push("127.0.0.1:0".parse().unwrap());
+
+                let udp_holders: Vec<std::net::UdpSocket> = (0..8)
+                    .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                    .collect();
+                let mut udp_addrs: Vec<SocketAddr> = udp_holders
+                    .iter()
+                    .map(|u| u.local_addr().unwrap())
+                    .collect();
+                udp_addrs.push("127.0.0.1:0".parse().unwrap());
+
+                set_exact_spare_fds(1);
+
+                let bound_tcp = TcpListenerBuilder::new()
+                    .reuse_port(false)
+                    .bind(tcp_addrs.as_slice())
+                    .expect("TcpListenerBuilder::bind should succeed with 1 spare FD");
+                assert!(!tcp_holders
+                    .iter()
+                    .any(|h| h.local_addr().unwrap() == bound_tcp.local_addr().unwrap()));
+                drop(bound_tcp);
+
+                let bound_udp = UdpSocket::bind(udp_addrs.as_slice())
+                    .expect("UdpSocket::bind should succeed with 1 spare FD");
+                assert!(!udp_holders
+                    .iter()
+                    .any(|h| h.local_addr().unwrap() == bound_udp.local_addr().unwrap()));
+                drop(bound_udp);
+
+                set_exact_spare_fds(0);
+
+                assert_raw_os_err(
+                    TcpListenerBuilder::new().bind(tcp_addrs.as_slice()),
+                    libc::EMFILE,
+                );
+                assert_raw_os_err(UdpSocket::bind(udp_addrs.as_slice()), libc::EMFILE);
+            });
+        }
     }
 }

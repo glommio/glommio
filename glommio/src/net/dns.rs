@@ -3390,7 +3390,7 @@ pub(crate) async fn resolve_candidate_family(
     }
 }
 
-async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedAddrs> {
+pub(crate) async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedAddrs> {
     let plan = prepare_hostname_connect(host, port).await?;
     let HostnameConnectPlan::Network {
         resolver,
@@ -3782,6 +3782,10 @@ pub(crate) mod sealed {
     #[doc(hidden)]
     pub trait Sealed {
         fn resolve(&self) -> ResolveFuture;
+
+        fn resolve_first(&self) -> ResolveFuture {
+            self.resolve()
+        }
     }
 }
 
@@ -3803,9 +3807,7 @@ pub(crate) mod sealed {
 ///
 /// Note that [`TcpListener::bind`](crate::net::TcpListener::bind),
 /// [`TcpListenerBuilder::bind`](crate::net::TcpListenerBuilder::bind), and
-/// [`UdpSocket::bind`](crate::net::UdpSocket::bind),
-/// [`UdpSocket::connect`](crate::net::UdpSocket::connect), and
-/// [`UdpSocket::send_to`](crate::net::UdpSocket::send_to) still take
+/// [`UdpSocket::bind`](crate::net::UdpSocket::bind) still take
 /// [`std::net::ToSocketAddrs`] and resolve hostnames synchronously through
 /// glibc on the executor thread.
 ///
@@ -3837,6 +3839,10 @@ impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}
 impl<T: sealed::Sealed + ?Sized> sealed::Sealed for &T {
     fn resolve(&self) -> ResolveFuture {
         (**self).resolve()
+    }
+
+    fn resolve_first(&self) -> ResolveFuture {
+        (**self).resolve_first()
     }
 }
 
@@ -3893,6 +3899,13 @@ impl ToSocketAddrs for &[SocketAddr] {}
 impl sealed::Sealed for &[SocketAddr] {
     fn resolve(&self) -> ResolveFuture {
         ResolveFuture::ready_ok(ResolvedAddrs::from_slice(self))
+    }
+
+    fn resolve_first(&self) -> ResolveFuture {
+        match self.first().copied() {
+            Some(addr) => ResolveFuture::ready_one(addr),
+            None => ResolveFuture::ready_ok(ResolvedAddrs::Empty),
+        }
     }
 }
 
@@ -3963,6 +3976,10 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> Result<impl Iterator<Item
 
 pub(crate) fn resolve_addrs<A: ToSocketAddrs>(addr: &A) -> ResolveFuture {
     addr.resolve()
+}
+
+pub(crate) fn resolve_first_addr<A: ToSocketAddrs>(addr: &A) -> ResolveFuture {
+    addr.resolve_first()
 }
 
 #[cfg(test)]
@@ -4071,6 +4088,32 @@ mod tests {
                 "expected InvalidInput for {invalid:?}, got {err:?}"
             );
         }
+    }
+
+    /// Regression: verifies `resolve_first_addr` returns inline
+    /// `ResolvedAddrs::One` (zero `Vec` allocation) for `&[SocketAddr]` slices
+    /// with more than 4 entries, forwards through `&T` references, and yields
+    /// `ResolvedAddrs::Empty` for empty slices. Runs cleanly under Miri.
+    #[test]
+    fn resolve_first_addr_avoids_vec_alloc_for_large_slices() {
+        let addrs: Vec<SocketAddr> = (0..10u16)
+            .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9000 + i)))
+            .collect();
+        let slice: &[SocketAddr] = &addrs;
+        assert!(matches!(
+            resolve_first_addr(&slice).into_connect_target(),
+            ConnectTarget::Ready(Ok(ResolvedAddrs::One(Some(first)))) if first == addrs[0]
+        ));
+        let slice_ref: &&[SocketAddr] = &slice;
+        assert!(matches!(
+            resolve_first_addr(&slice_ref).into_connect_target(),
+            ConnectTarget::Ready(Ok(ResolvedAddrs::One(Some(first)))) if first == addrs[0]
+        ));
+        let empty: &[SocketAddr] = &[];
+        assert!(matches!(
+            resolve_first_addr(&empty).into_connect_target(),
+            ConnectTarget::Ready(Ok(ResolvedAddrs::Empty))
+        ));
     }
 
     /// Pure unit tests for wire query encoding, RFC 5452 response validation

@@ -20,6 +20,13 @@ const DEFAULT_BUFFER_SIZE: usize = 8192;
 
 use crate::Result;
 
+/// Immediate outcome of initiating a datagram `send_to` without keeping a
+/// [`nix::sys::socket::SockaddrStorage`] live across an `.await` boundary.
+pub(crate) enum SendToStart {
+    Ready(io::Result<usize>),
+    Pending(Source),
+}
+
 #[derive(Debug)]
 pub struct GlommioDatagram<S: AsRawFd + FromRawFd + From<socket2::Socket>> {
     pub(crate) reactor: Weak<Reactor>,
@@ -216,19 +223,41 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         }
     }
 
+    pub(crate) fn start_send_to_blocking(
+        &self,
+        buf: &[u8],
+        sockaddr: impl nix::sys::socket::SockaddrLike,
+    ) -> io::Result<Source> {
+        let mut dma = self.allocate_buffer(buf.len());
+        assert_eq!(dma.write_at(0, buf), buf.len());
+        self.reactor.upgrade().unwrap().rushed_sendmsg(
+            self.socket.as_raw_fd(),
+            dma,
+            sockaddr,
+            self.write_timeout.get(),
+        )
+    }
+
+    pub(crate) fn start_send_to(
+        &self,
+        buf: &[u8],
+        addr: impl nix::sys::socket::SockaddrLike,
+    ) -> SendToStart {
+        if let Some(res) = self.yolo_sendmsg(buf, &addr) {
+            return SendToStart::Ready(res);
+        }
+        match self.start_send_to_blocking(buf, addr) {
+            Ok(source) => SendToStart::Pending(source),
+            Err(err) => SendToStart::Ready(Err(err)),
+        }
+    }
+
     pub(crate) async fn send_to_blocking(
         &self,
         buf: &[u8],
         sockaddr: impl nix::sys::socket::SockaddrLike,
     ) -> io::Result<usize> {
-        let mut dma = self.allocate_buffer(buf.len());
-        assert_eq!(dma.write_at(0, buf), buf.len());
-        let source = self.reactor.upgrade().unwrap().rushed_sendmsg(
-            self.socket.as_raw_fd(),
-            dma,
-            sockaddr,
-            self.write_timeout.get(),
-        )?;
+        let source = self.start_send_to_blocking(buf, sockaddr)?;
         let ret = source.collect_rw().await?;
         self.tx_yolo.set(true);
         Ok(ret)

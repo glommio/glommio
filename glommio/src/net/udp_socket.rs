@@ -38,10 +38,13 @@ pub struct UdpSocket {
     /// the previous peer in place, so this stays set on error. Any polled
     /// `connect` attempt to port 0 conservatively clears this flag before
     /// submitting the operation, clears it again on drop if cancelled
-    /// mid-flight, and unconditionally writes `port != 0` on `Ok(_)`
-    /// completion (closing the race where a sibling `recv`/`peek` calls
-    /// `getpeername` while the port-0 `connect` is in flight and re-sets
-    /// `connected = true`), since clearing the remote port makes `getpeername`
+    /// mid-flight, and unconditionally writes `false` on `Ok(_)` completion
+    /// (closing the race where a sibling `recv`/`peek` calls `getpeername`
+    /// while the port-0 `connect` is in flight and re-sets `connected = true`),
+    /// while a non-zero `Ok(_)` completion sets `true` only if `connect_gen`
+    /// still matches its submission generation (so an earlier stale `connect`
+    /// collected out of order cannot restore `connected = true` after a later
+    /// port-0 `connect`), since clearing the remote port makes `getpeername`
     /// report `ENOTCONN` (even though Linux may retain the remote IP receive
     /// filter); if a port-0 `connect` fails or is cancelled without clearing
     /// the prior peer port, the next `recv` or `peek` re-checks `getpeername`
@@ -50,6 +53,11 @@ pub struct UdpSocket {
     /// directly through the raw descriptor (`connect` with `AF_UNSPEC`) is not
     /// seen: `recv` then takes datagrams from any sender.
     connected: Cell<bool>,
+    /// Monotonic generation counter incremented whenever a `connect` attempt
+    /// is submitted to the reactor, preventing a stale non-zero `connect`
+    /// completion from restoring `connected = true` after a newer `connect`
+    /// attempt has started.
+    connect_gen: Cell<u64>,
 }
 
 impl From<socket2::Socket> for UdpSocket {
@@ -57,6 +65,7 @@ impl From<socket2::Socket> for UdpSocket {
         Self {
             socket: GlommioDatagram::<net::UdpSocket>::from(socket),
             connected: Cell::new(false),
+            connect_gen: Cell::new(0),
         }
     }
 }
@@ -137,6 +146,7 @@ enum UdpConnectFuture<'a> {
     Single {
         socket: &'a UdpSocket,
         source: Source,
+        attempt_gen: u64,
         port_nonzero: bool,
     },
     Boxed(Pin<Box<dyn Future<Output = Result<()>> + 'a>>),
@@ -167,10 +177,11 @@ impl Future for UdpConnectFuture<'_> {
             Self::Single {
                 socket,
                 source,
+                attempt_gen,
                 port_nonzero,
             } => match ready!(source.poll_collect_rw(cx)) {
                 Ok(_) => {
-                    socket.connected.set(*port_nonzero);
+                    socket.finish_connect_ok(*port_nonzero, *attempt_gen);
                     Ok(())
                 }
                 Err(err) => Err(err.into()),
@@ -348,10 +359,11 @@ impl UdpSocket {
                         UdpConnectFuture::ImmediateErr(Some(Box::new(empty_addr_error().into())))
                     }
                     SingleOrMany::One(addr) => {
-                        let source = self.start_connect_source(addr);
+                        let (source, attempt_gen) = self.start_connect_source(addr);
                         UdpConnectFuture::Single {
                             socket: self,
                             source,
+                            attempt_gen,
                             port_nonzero: addr.port() != 0,
                         }
                     }
@@ -366,18 +378,29 @@ impl UdpSocket {
         }
     }
 
-    fn start_connect_source(&self, addr: SocketAddr) -> Source {
+    fn start_connect_source(&self, addr: SocketAddr) -> (Source, u64) {
+        let attempt_gen = self.connect_gen.get().wrapping_add(1);
+        self.connect_gen.set(attempt_gen);
         if addr.port() == 0 {
             self.connected.set(false);
         }
         let reactor = self.socket.reactor.upgrade().unwrap();
-        reactor.connect(self.socket.as_raw_fd(), SockaddrStorage::from(addr))
+        let source = reactor.connect(self.socket.as_raw_fd(), SockaddrStorage::from(addr));
+        (source, attempt_gen)
+    }
+
+    fn finish_connect_ok(&self, port_nonzero: bool, attempt_gen: u64) {
+        if !port_nonzero {
+            self.connected.set(false);
+        } else if self.connect_gen.get() == attempt_gen {
+            self.connected.set(true);
+        }
     }
 
     async fn connect_addrs(&self, addrs: impl IntoIterator<Item = SocketAddr>) -> Result<()> {
         let mut last_err = None;
         for addr in addrs {
-            let source = self.start_connect_source(addr);
+            let (source, attempt_gen) = self.start_connect_source(addr);
             let _clear_on_drop = if addr.port() == 0 {
                 Some(ClearConnectedOnDrop(&self.connected))
             } else {
@@ -386,7 +409,7 @@ impl UdpSocket {
             match source.collect_rw().await {
                 Ok(_) => {
                     drop(_clear_on_drop);
-                    self.connected.set(addr.port() != 0);
+                    self.finish_connect_ok(addr.port() != 0, attempt_gen);
                     return Ok(());
                 }
                 Err(err) => {
@@ -819,6 +842,7 @@ impl UdpSocket {
         Self {
             socket: GlommioDatagram::<net::UdpSocket>::from(socket),
             connected: Cell::new(true),
+            connect_gen: Cell::new(0),
         }
     }
 
@@ -2660,6 +2684,123 @@ mod tests {
                 let n = udp.recv(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], b"self-heal");
                 assert!(udp.connected.get());
+            });
+    }
+
+    /// Regression: verifies that an earlier non-zero `connect` future whose
+    /// kernel completion is already buffered in its `Source` cannot restore
+    /// `connected = true` when polled after a subsequent port-0 `connect`
+    /// (whether awaited or dropped after dispatch) across both single-address
+    /// and multi-address paths.
+    #[test]
+    fn udp_stale_nonzero_connect_cannot_restore_connected_after_port_zero() {
+        LocalExecutorBuilder::default()
+            .preempt_timer(Duration::from_secs(60))
+            .make()
+            .unwrap()
+            .run(async move {
+                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let peer_addr = peer.local_addr().unwrap();
+                let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let port_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let port_zero_pair = [port_zero, port_zero];
+                let peer_pair = [peer_addr, peer_addr];
+                let mut buf = [0u8; 32];
+
+                let mut stale_single_1 = Box::pin(udp.connect(peer_addr));
+                assert!(poll_once(&mut stale_single_1).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                udp.connect(port_zero).await.unwrap();
+                assert!(!udp.connected.get());
+                stale_single_1.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale single-address connect must not restore connected after awaited port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-s1", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-s1");
+
+                let mut stale_single_2 = Box::pin(udp.connect(peer_addr));
+                assert!(poll_once(&mut stale_single_2).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                let mut drop_zero_single = Box::pin(udp.connect("127.0.0.1:0"));
+                assert!(poll_once(&mut drop_zero_single).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(drop_zero_single);
+                assert!(!udp.connected.get());
+
+                stale_single_2.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale single-address connect must not restore connected after dropped port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-s2", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-s2");
+
+                let mut stale_multi_1 = Box::pin(udp.connect(&peer_pair[..]));
+                assert!(poll_once(&mut stale_multi_1).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                udp.connect(&port_zero_pair[..]).await.unwrap();
+                assert!(!udp.connected.get());
+                stale_multi_1.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale multi-address connect must not restore connected after awaited port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-m1", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-m1");
+
+                let mut stale_multi_2 = Box::pin(udp.connect(&peer_pair[..]));
+                assert!(poll_once(&mut stale_multi_2).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_eq!(udp.peer_addr().unwrap(), peer_addr);
+
+                let mut drop_zero_multi = Box::pin(udp.connect(&port_zero_pair[..]));
+                assert!(poll_once(&mut drop_zero_multi).await.is_none());
+                Timer::new(Duration::from_millis(1)).await;
+                assert_raw_os_err(udp.peer_addr(), libc::ENOTCONN);
+                drop(drop_zero_multi);
+                assert!(!udp.connected.get());
+
+                stale_multi_2.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "stale multi-address connect must not restore connected after dropped port-0 connect"
+                );
+                stranger
+                    .send_to(b"stale-m2", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"stale-m2");
             });
     }
 

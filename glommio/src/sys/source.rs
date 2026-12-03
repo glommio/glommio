@@ -147,30 +147,25 @@ impl Drop for ConnectAddr {
     }
 }
 
-/// A heap-allocated C-ABI `__kernel_timespec` whose raw pointer remains valid
-/// across `RefCell<InnerSource>` borrows for the entire lifetime of an
-/// in-flight `IORING_OP_LINK_TIMEOUT` or `IORING_OP_TIMEOUT` submission.
+/// A heap-allocated C-ABI `__kernel_timespec` stored inline inside a single
+/// [`Rc`] allocation whose raw pointer remains valid across
+/// `RefCell<InnerSource>` borrows for the entire lifetime of an in-flight
+/// `IORING_OP_LINK_TIMEOUT` or `IORING_OP_TIMEOUT` submission.
 ///
-/// Storing the allocation behind [`NonNull`] instead of inline in
-/// `InnerSource` or behind [`Box`] prevents Stacked Borrows / Tree Borrows
-/// retagging when `InnerSource` is borrowed mutably during submission, waiter
-/// registration, cancellation, or completion while the kernel still holds the
-/// timespec pointer, and preserves niche optimization for
-/// `Option<PinnedTimespec>` and `Option<Rc<PinnedTimespec>>`.
-pub(crate) struct PinnedTimespec {
-    ptr: NonNull<KernelTimespec>,
-}
+/// Storing the timespec inline in `Rc<KernelTimespec>` requires only one heap
+/// allocation, derives its raw pointer via [`Rc::as_ptr`] (preventing Stacked
+/// Borrows / Tree Borrows retagging when `InnerSource` is borrowed mutably
+/// while the kernel still holds the timespec pointer), allows cheap cloning
+/// into `SourceMap::link_timeouts`, and preserves niche optimization for
+/// `Option<PinnedTimespec>` and `TimeoutSpec`.
+#[derive(Clone)]
+pub(crate) struct PinnedTimespec(Rc<KernelTimespec>);
 
 impl PinnedTimespec {
-    /// Allocates a heap-pinned [`KernelTimespec`] initialized from `ts`.
-    ///
-    /// # Safety
-    ///
-    /// `Box::into_raw` never returns a null pointer, so
-    /// `NonNull::new_unchecked` is sound.
+    /// Allocates a heap-pinned [`KernelTimespec`] initialized from `ts` inside
+    /// a single reference-counted allocation.
     pub(crate) fn new(ts: TimeSpec64) -> Self {
-        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(ts.raw()))) };
-        Self { ptr }
+        Self(Rc::new(ts.raw()))
     }
 
     /// Allocates a heap-pinned [`KernelTimespec`] from `dur`, saturating to
@@ -183,23 +178,26 @@ impl PinnedTimespec {
     /// Returns the raw pointer to the heap-pinned [`KernelTimespec`] for
     /// submission to `io_uring`.
     ///
-    /// Because the pointer is derived directly from the owned [`NonNull`]
-    /// allocation rather than from a `&RefCell<InnerSource>` borrow, later
-    /// `&mut InnerSource` borrows do not invalidate its provenance.
+    /// Because the pointer is derived directly from [`Rc::as_ptr`] rather than
+    /// from a `&RefCell<InnerSource>` borrow, later `&mut InnerSource` borrows
+    /// do not invalidate its provenance. While an SQE references this pointer,
+    /// ownership is retained until the kernel can no longer read it:
+    /// - For standalone `IORING_OP_TIMEOUT` (`TimeoutSpec::Pinned`),
+    ///   `SourceMap` retains the owning [`Source`](super::Source) until its
+    ///   completion CQE is reaped (or cancelled before submission / ring
+    ///   teardown).
+    /// - For `IORING_OP_LINK_TIMEOUT`, `SourceMap` retains its own cloned
+    ///   [`PinnedTimespec`] keyed by the timeout SQE's tagged `user_data` until
+    ///   the `LinkTimeout`'s own CQE is reaped (or a cancelled chain is drained
+    ///   before submission, or ring teardown drops all `IoUring` instances
+    ///   strictly before `SourceMap`).
     pub(crate) fn as_raw_ptr(&self) -> *const KernelTimespec {
-        self.ptr.as_ptr().cast_const()
+        Rc::as_ptr(&self.0)
     }
 
     /// Reads the stored timespec value as a [`Duration`].
-    ///
-    /// # Safety
-    ///
-    /// `self.ptr` points to a valid, initialized [`KernelTimespec`] allocated
-    /// in [`PinnedTimespec::new`] that remains live until `Drop`. Reading via
-    /// `std::ptr::read` avoids creating a shared reference over the allocation
-    /// while an in-flight SQE may hold the same raw pointer.
     pub(crate) fn as_duration(&self) -> Duration {
-        let raw = unsafe { std::ptr::read(self.ptr.as_ptr()) };
+        let raw = *self.0;
         Duration::new(raw.tv_sec as u64, raw.tv_nsec as u32)
     }
 }
@@ -219,34 +217,6 @@ impl From<&PinnedTimespec> for Duration {
 impl From<PinnedTimespec> for Duration {
     fn from(ts: PinnedTimespec) -> Self {
         ts.as_duration()
-    }
-}
-
-impl Drop for PinnedTimespec {
-    /// Frees the heap-pinned [`KernelTimespec`] owned by this
-    /// [`PinnedTimespec`].
-    ///
-    /// # Safety
-    ///
-    /// `self.ptr` was produced by `Box::into_raw` in [`PinnedTimespec::new`]
-    /// and is never freed elsewhere. While an SQE references `self.ptr`,
-    /// ownership is retained until the kernel can no longer read it:
-    /// - For standalone `IORING_OP_TIMEOUT` (`TimeoutSpec::Pinned`),
-    ///   `SourceMap` retains the owning [`Source`](super::Source) until its
-    ///   completion CQE is reaped (or cancelled before submission / ring
-    ///   teardown).
-    /// - For `IORING_OP_LINK_TIMEOUT`, `SourceMap` retains its own cloned
-    ///   `Rc<PinnedTimespec>` keyed by the timeout SQE's tagged `user_data`
-    ///   until the `LinkTimeout`'s own CQE is reaped (or a cancelled chain is
-    ///   drained before submission, or ring teardown drops all `IoUring`
-    ///   instances strictly before `SourceMap`). Dropping or reconfiguring the
-    ///   main `Source` early (including after a partial kernel submit under
-    ///   OOM) therefore cannot run this destructor while `self.ptr` is still
-    ///   referenced by an SQE.
-    fn drop(&mut self) {
-        unsafe {
-            drop(Box::from_raw(self.ptr.as_ptr()));
-        }
     }
 }
 
@@ -740,7 +710,7 @@ pub(crate) struct InnerSource {
     /// Whether blocking I/O completion should wake a latency-sensitive executor.
     pub(crate) latency_sensitive: bool,
 
-    pub(crate) timeout: Option<Rc<PinnedTimespec>>,
+    pub(crate) timeout: Option<PinnedTimespec>,
 
     pub(crate) enqueued: Option<EnqueuedSource>,
 
@@ -801,7 +771,7 @@ impl Source {
     /// stays synchronized with whether a linked timeout was queued (and
     /// whether `ECANCELED` should be transmuted to `ETIMEDOUT`). Any
     /// previously queued `IORING_OP_LINK_TIMEOUT` keeps its own cloned
-    /// `Rc<PinnedTimespec>` in `SourceMap` until its own CQE retires, so
+    /// [`PinnedTimespec`] in `SourceMap` until its own CQE retires, so
     /// re-calling `set_timeout` after the main operation completes cannot free
     /// an in-flight timespec.
     pub(crate) fn set_timeout(&self, d: Duration) -> Option<Duration> {
@@ -810,15 +780,13 @@ impl Source {
             inner.enqueued.is_none(),
             "cannot modify timeout while source is enqueued"
         );
-        let old = inner
-            .timeout
-            .replace(Rc::new(PinnedTimespec::from_duration(d)));
+        let old = inner.timeout.replace(PinnedTimespec::from_duration(d));
         old.map(|ts| ts.as_duration())
     }
 
-    /// Returns a shared handle to this source's heap-pinned linked timeout
+    /// Returns a cloned handle to this source's heap-pinned linked timeout
     /// timespec, if one is configured.
-    pub(super) fn timeout_rc(&self) -> Option<Rc<PinnedTimespec>> {
+    pub(super) fn timeout_pinned(&self) -> Option<PinnedTimespec> {
         self.inner.borrow().timeout.clone()
     }
 
@@ -1202,17 +1170,13 @@ mod tests {
 
     /// `PinnedTimespec`'s raw pointer stays valid under Stacked Borrows and
     /// Tree Borrows across later `RefCell<InnerSource>` mutable borrows,
-    /// `set_timeout` replacement, and `Source::drop` while a cloned
-    /// `Rc<PinnedTimespec>` is held, and preserves niche optimization for
-    /// `Option<PinnedTimespec>` and `Option<Rc<PinnedTimespec>>`.
+    /// `as_duration()` reads, `set_timeout` replacement, and `Source::drop`
+    /// while a cloned `PinnedTimespec` is held, and preserves niche
+    /// optimization for `Option<PinnedTimespec>` and `TimeoutSpec`.
     #[test]
     fn pinned_timespec_pointer_survives_inner_source_mutable_borrows() {
         assert_eq!(
             std::mem::size_of::<Option<PinnedTimespec>>(),
-            std::mem::size_of::<usize>()
-        );
-        assert_eq!(
-            std::mem::size_of::<Option<std::rc::Rc<PinnedTimespec>>>(),
             std::mem::size_of::<usize>()
         );
         assert_eq!(
@@ -1227,15 +1191,16 @@ mod tests {
             None,
             None,
         );
-        assert!(source.timeout_rc().is_none());
+        assert!(source.timeout_pinned().is_none());
         assert_eq!(source.set_timeout(Duration::from_millis(250)), None);
         assert_eq!(
             source.set_timeout(Duration::new(60, 123_456_789)),
             Some(Duration::from_millis(250))
         );
 
-        let held = source.timeout_rc().expect("timeout must be set");
+        let held = source.timeout_pinned().expect("timeout must be set");
         let ptr = held.as_raw_ptr();
+        assert_eq!(held.as_duration(), Duration::new(60, 123_456_789));
         {
             let mut inner = source.inner.borrow_mut();
             inner.wakers.result = Some(Ok(0));
@@ -1249,6 +1214,7 @@ mod tests {
         );
         drop(source);
 
+        assert_eq!(held.as_duration(), Duration::new(60, 123_456_789));
         let ts = unsafe { std::ptr::read(ptr) };
         assert_eq!(ts.tv_sec, 60);
         assert_eq!(ts.tv_nsec, 123_456_789);

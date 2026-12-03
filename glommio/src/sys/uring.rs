@@ -478,10 +478,10 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
 /// no longer read it:
 /// - Regular request pointers belong to a `Source` that `SourceMap` keeps alive
 ///   until its completion CQE is reaped (or ring teardown).
-/// - `LinkTimeout` timespec pointers belong to an `Rc<PinnedTimespec>` that
-///   `SourceMap` keeps alive under its tagged `LINK_TIMEOUT_USER_DATA_BIT`
-///   `user_data` until the `LinkTimeout`'s own CQE is reaped (or ring
-///   teardown), independent of the linked `Source`.
+/// - `LinkTimeout` timespec pointers belong to a `PinnedTimespec`
+///   (`Rc<KernelTimespec>`) that `SourceMap` keeps alive under its tagged
+///   `LINK_TIMEOUT_USER_DATA_BIT` `user_data` until the `LinkTimeout`'s own
+///   CQE is reaped (or ring teardown), independent of the linked `Source`.
 ///
 /// # Notes
 ///
@@ -813,7 +813,7 @@ fn records_latency(src: &InnerSource) -> bool {
 ///
 /// Whatever follows a cancelled operation in its chain goes with it: a link
 /// timeout has no operation left to bound (and its `SourceMap`-owned
-/// `Rc<PinnedTimespec>` is released immediately here), and the eventfd write
+/// `PinnedTimespec` is released immediately here), and the eventfd write
 /// behind a throughput timer would fire with no timer to wait for.
 fn extract_one_chain(
     source_map: &mut SourceMap,
@@ -874,11 +874,12 @@ fn extract_one_chain(
 /// - Regular request buffers belong to sources `SourceMap` keeps alive until
 ///   their completion CQE is reaped (or ring teardown drops all `IoUring`
 ///   instances strictly before `SourceMap`).
-/// - `LinkTimeout` timespec pointers belong to `Rc<PinnedTimespec>` handles
-///   retained directly in `SourceMap::link_timeouts` until the `LinkTimeout`'s
-///   own CQE is reaped (or ring teardown), so even a partial `io_uring_enter`
-///   under kernel OOM that splits the linked pair cannot free the timespec
-///   before the kernel prepares the stranded `LinkTimeout` SQE.
+/// - `LinkTimeout` timespec pointers belong to `PinnedTimespec`
+///   (`Rc<KernelTimespec>`) handles retained directly in
+///   `SourceMap::link_timeouts` until the `LinkTimeout`'s own CQE is reaped
+///   (or ring teardown), so even a partial `io_uring_enter` under kernel OOM
+///   that splits the linked pair cannot free the timespec before the kernel
+///   prepares the stranded `LinkTimeout` SQE.
 /// - The capacity check above ensures `sq.push` cannot fail.
 fn submit_event_chain(
     source_map: &mut SourceMap,
@@ -1008,7 +1009,7 @@ fn queue_multishot_arrival(
 /// Entries with `user_data == 0` are internal untracked operations (such as
 /// `POLL_REMOVE`, `CANCEL`, or RAII `CLOSE`) and retire without waking.
 /// Entries tagged with [`LINK_TIMEOUT_USER_DATA_BIT`] release their
-/// `SourceMap`-owned `Rc<PinnedTimespec>` and retire without waking.
+/// `SourceMap`-owned `PinnedTimespec` and retire without waking.
 fn process_one_event<F, R>(
     cqe: Option<cqueue::Entry>,
     try_process: F,
@@ -1099,19 +1100,20 @@ where
 }
 
 /// High bit of `io_uring` `user_data` reserved for `IORING_OP_LINK_TIMEOUT`
-/// SQEs whose `Rc<PinnedTimespec>` is retained in `SourceMap::link_timeouts`
+/// SQEs whose `PinnedTimespec` is retained in `SourceMap::link_timeouts`
 /// until the timeout's own CQE retires (or `extract_one_chain` drains a
 /// cancelled chain).
 const LINK_TIMEOUT_USER_DATA_BIT: u64 = 1 << 63;
 
 /// Tracks in-flight `io_uring` sources and independently owns the
-/// `Rc<PinnedTimespec>` handles for queued/in-flight `IORING_OP_LINK_TIMEOUT`
-/// SQEs so partial kernel submits or early `Source` drops/reconfigurations
-/// cannot free a timespec before the timeout SQE retires.
+/// `PinnedTimespec` (`Rc<KernelTimespec>`) handles for queued/in-flight
+/// `IORING_OP_LINK_TIMEOUT` SQEs so partial kernel submits or early `Source`
+/// drops/reconfigurations cannot free a timespec before the timeout SQE
+/// retires.
 #[derive(Debug, Default)]
 struct SourceMap {
     sources: FreeList<Pin<Rc<RefCell<InnerSource>>>>,
-    link_timeouts: Vec<Option<Rc<PinnedTimespec>>>,
+    link_timeouts: Vec<Option<PinnedTimespec>>,
     free_link_timeouts: Vec<usize>,
 }
 
@@ -1192,7 +1194,7 @@ impl SourceMap {
 
     /// Registers `ts` for a queued `IORING_OP_LINK_TIMEOUT` SQE and returns
     /// its tagged `user_data` value.
-    fn add_link_timeout(&mut self, ts: Rc<PinnedTimespec>) -> u64 {
+    fn add_link_timeout(&mut self, ts: PinnedTimespec) -> u64 {
         let slot = if let Some(slot) = self.free_link_timeouts.pop() {
             debug_assert!(self.link_timeouts[slot].is_none());
             self.link_timeouts[slot] = Some(ts);
@@ -1205,7 +1207,7 @@ impl SourceMap {
         to_link_timeout_user_data(slot)
     }
 
-    /// Releases the `Rc<PinnedTimespec>` retained for a `LinkTimeout` SQE
+    /// Releases the `PinnedTimespec` retained for a `LinkTimeout` SQE
     /// identified by its tagged `user_data` and recycles the slot.
     fn remove_link_timeout(&mut self, user_data: u64) {
         let slot = from_link_timeout_user_data(user_data);
@@ -4278,8 +4280,8 @@ impl Reactor {
 ///
 /// # Safety
 ///
-/// When `source` has a linked timeout configured, a cloned
-/// `Rc<PinnedTimespec>` is stored in `source_map` under a tagged
+/// When `source` has a linked timeout configured, a cloned `PinnedTimespec`
+/// (`Rc<KernelTimespec>`) is stored in `source_map` under a tagged
 /// `LINK_TIMEOUT_USER_DATA_BIT` `user_data` and passed to the trailing
 /// `IORING_OP_LINK_TIMEOUT` descriptor. `source_map` retains that handle until
 /// the `LinkTimeout`'s own CQE retires (or `extract_one_chain` drains a
@@ -4300,7 +4302,7 @@ fn queue_request_into_ring(
     let q = ring.submission_queue();
     let id = source_map.add_source(source, Rc::clone(&q));
 
-    let timeout = source.timeout_rc();
+    let timeout = source.timeout_pinned();
     let flags = if timeout.is_some() {
         squeue::Flags::IO_LINK
     } else {
@@ -6776,7 +6778,7 @@ mod tests {
         /// where the kernel consumes only `Connect` and leaves the trailing
         /// `LinkTimeout` SQE stranded in the submission ring. Even after
         /// `Connect`'s CQE retires and the `Source` drops, `SourceMap` keeps
-        /// the `Rc<PinnedTimespec>` alive so the next `io_uring_enter` reading
+        /// the `PinnedTimespec` alive so the next `io_uring_enter` reading
         /// `sqe->addr` inside `__io_timeout_prep` stays sound under strict
         /// provenance, Stacked Borrows, and Tree Borrows until the
         /// `LinkTimeout`'s own `-EINVAL` CQE retires.
@@ -6841,8 +6843,8 @@ mod tests {
 
         /// Reconfiguring a source's timeout with `set_timeout` after its main
         /// operation retires but before the trailing `LinkTimeout` CQE is
-        /// reaped replaces only `InnerSource::timeout`'s `Rc` handle;
-        /// `SourceMap` keeps the original `Rc<PinnedTimespec>` alive until
+        /// reaped replaces only `InnerSource::timeout`'s `PinnedTimespec`
+        /// handle; `SourceMap` keeps the original `PinnedTimespec` alive until
         /// that `LinkTimeout` CQE retires.
         #[test]
         fn set_timeout_after_completion_preserves_inflight_link_timeout() {

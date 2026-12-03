@@ -6,8 +6,8 @@
 use crate::{
     sys::SockAddrStorage,
     sys::{
-        DmaBuffer, IoBuffer, OsResult, PollableStatus, ReactorQueue, SourceId, Statx, TimeSpec64,
-        Wakers,
+        DmaBuffer, IoBuffer, KernelTimespec, OsResult, PollableStatus, ReactorQueue, SourceId,
+        Statx, TimeSpec64, Wakers,
     },
     GlommioError, IoRequirements, ReactorErrorKind, RingIoStats, TaskQueueHandle,
 };
@@ -24,6 +24,7 @@ use std::{
     },
     path::Path,
     pin::Pin,
+    ptr::NonNull,
     rc::Rc,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -68,6 +69,215 @@ impl TryFrom<&Path> for NativePath {
     }
 }
 
+/// A heap-allocated C-ABI `sockaddr_storage` whose raw pointer remains valid
+/// across `RefCell<InnerSource>` borrows for the entire lifetime of an
+/// in-flight `IORING_OP_CONNECT` submission.
+///
+/// Storing the allocation as `NonNull<libc::sockaddr_storage>` guarantees
+/// C-ABI `#[repr(C)]` layout at offset 0 (avoiding assumptions about external
+/// wrapper layouts) and prevents Stacked Borrows / Tree Borrows retagging when
+/// `InnerSource` is borrowed mutably during cancellation or completion while
+/// the kernel still holds the address pointer.
+pub(crate) struct ConnectAddr {
+    ptr: NonNull<libc::sockaddr_storage>,
+    len: libc::socklen_t,
+}
+
+impl ConnectAddr {
+    /// Allocates a heap-pinned `libc::sockaddr_storage` copying `addr.len()`
+    /// bytes from `addr.as_ptr()`.
+    ///
+    /// # Safety
+    ///
+    /// - `libc::sockaddr_storage` is a plain C-ABI struct for which all-zero
+    ///   bytes are a valid bit pattern, so `std::mem::zeroed()` is sound.
+    /// - `addr.as_ptr()` is valid for reads of `addr.len()` bytes by the
+    ///   [`SockaddrLike`](nix::sys::socket::SockaddrLike) contract, `storage`
+    ///   is a freshly allocated distinct `Box<libc::sockaddr_storage>` whose
+    ///   size is checked to be `>= len`, and copying as `MaybeUninit<u8>`
+    ///   tolerates any padding bytes in `addr`, so `copy_nonoverlapping` is
+    ///   sound.
+    /// - `Box::into_raw` never returns a null pointer, so
+    ///   `NonNull::new_unchecked` is sound.
+    pub(crate) fn new(addr: impl nix::sys::socket::SockaddrLike) -> Self {
+        let len = addr.len();
+        assert!(
+            len as usize <= std::mem::size_of::<libc::sockaddr_storage>(),
+            "socket address length {len} exceeds sockaddr_storage"
+        );
+        let mut storage = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                addr.as_ptr().cast::<MaybeUninit<u8>>(),
+                (&mut *storage as *mut libc::sockaddr_storage).cast::<MaybeUninit<u8>>(),
+                len as usize,
+            );
+        }
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(storage)) };
+        Self { ptr, len }
+    }
+
+    pub(crate) fn as_raw_parts(&self) -> (*const libc::sockaddr, libc::socklen_t) {
+        (self.ptr.as_ptr().cast::<libc::sockaddr>(), self.len)
+    }
+}
+
+impl fmt::Debug for ConnectAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectAddr")
+            .field("ptr", &self.ptr)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl Drop for ConnectAddr {
+    /// Frees the heap-pinned `libc::sockaddr_storage` owned by this
+    /// [`ConnectAddr`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`ConnectAddr::new`] and
+    /// is never aliased or freed elsewhere; [`ConnectAddr`] is only dropped
+    /// after its owning [`Source`](super::Source) has retired from the kernel.
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// A heap-allocated C-ABI `__kernel_timespec` stored inline inside a single
+/// [`Rc`] allocation whose raw pointer remains valid across
+/// `RefCell<InnerSource>` borrows for the entire lifetime of an in-flight
+/// `IORING_OP_LINK_TIMEOUT` or `IORING_OP_TIMEOUT` submission.
+///
+/// Storing the timespec inline in `Rc<KernelTimespec>` requires only one heap
+/// allocation, derives its raw pointer via [`Rc::as_ptr`] (preventing Stacked
+/// Borrows / Tree Borrows retagging when `InnerSource` is borrowed mutably
+/// while the kernel still holds the timespec pointer), allows cheap cloning
+/// into `SourceMap::link_timeouts`, and preserves niche optimization for
+/// `Option<PinnedTimespec>` and `TimeoutSpec`.
+#[derive(Clone)]
+pub(crate) struct PinnedTimespec(Rc<KernelTimespec>);
+
+impl PinnedTimespec {
+    /// Allocates a heap-pinned [`KernelTimespec`] initialized from `ts` inside
+    /// a single reference-counted allocation.
+    pub(crate) fn new(ts: TimeSpec64) -> Self {
+        Self(Rc::new(ts.raw()))
+    }
+
+    /// Allocates a heap-pinned [`KernelTimespec`] from `dur`, saturating to
+    /// [`TimeSpec64::MAX`] if `dur` exceeds what `__kernel_timespec` can
+    /// represent.
+    pub(crate) fn from_duration(dur: Duration) -> Self {
+        Self::new(TimeSpec64::from_duration_saturating(dur))
+    }
+
+    /// Returns the raw pointer to the heap-pinned [`KernelTimespec`] for
+    /// submission to `io_uring`.
+    ///
+    /// Because the pointer is derived directly from [`Rc::as_ptr`] rather than
+    /// from a `&RefCell<InnerSource>` borrow, later `&mut InnerSource` borrows
+    /// do not invalidate its provenance. While an SQE references this pointer,
+    /// ownership is retained until the kernel can no longer read it:
+    /// - For standalone `IORING_OP_TIMEOUT` (`TimeoutSpec::Pinned`),
+    ///   `SourceMap` retains the owning [`Source`](super::Source) until its
+    ///   completion CQE is reaped (or cancelled before submission / ring
+    ///   teardown).
+    /// - For `IORING_OP_LINK_TIMEOUT`, `SourceMap` retains its own cloned
+    ///   [`PinnedTimespec`] keyed by the timeout SQE's tagged `user_data` until
+    ///   the `LinkTimeout`'s own CQE is reaped (or a cancelled chain is drained
+    ///   before submission, or ring teardown drops all `IoUring` instances
+    ///   strictly before `SourceMap`).
+    pub(crate) fn as_raw_ptr(&self) -> *const KernelTimespec {
+        Rc::as_ptr(&self.0)
+    }
+
+    /// Reads the stored timespec value as a [`Duration`].
+    pub(crate) fn as_duration(&self) -> Duration {
+        let raw = *self.0;
+        Duration::new(raw.tv_sec as u64, raw.tv_nsec as u32)
+    }
+}
+
+impl fmt::Debug for PinnedTimespec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.as_duration(), f)
+    }
+}
+
+impl From<&PinnedTimespec> for Duration {
+    fn from(ts: &PinnedTimespec) -> Self {
+        ts.as_duration()
+    }
+}
+
+impl From<PinnedTimespec> for Duration {
+    fn from(ts: PinnedTimespec) -> Self {
+        ts.as_duration()
+    }
+}
+
+/// Static `TimeSpec64::MAX` backing [`TimeoutSpec::Max`] so unbounded
+/// throughput preemption timers incur zero heap allocation and carry stable
+/// `'static` provenance across `RefCell<InnerSource>` borrows.
+static MAX_KERNEL_TIMESPEC: KernelTimespec = TimeSpec64::MAX.raw();
+
+/// Timespec storage for `IORING_OP_TIMEOUT` sources.
+///
+/// Finite durations are heap-pinned via [`PinnedTimespec`] so `&mut
+/// InnerSource` borrows during submission, polling, cancellation, or
+/// completion never invalidate the pointer handed to the kernel. Unbounded
+/// (`TimeSpec64::MAX`) timers point to [`MAX_KERNEL_TIMESPEC`] with zero heap
+/// allocation.
+pub(crate) enum TimeoutSpec {
+    Pinned(PinnedTimespec),
+    Max,
+}
+
+impl TimeoutSpec {
+    /// Creates a [`TimeoutSpec`] from `dur`, using the zero-allocation
+    /// [`TimeoutSpec::Max`] variant when `dur` saturates to
+    /// [`TimeSpec64::MAX`].
+    pub(crate) fn from_duration(dur: Duration) -> Self {
+        match TimeSpec64::try_from(dur) {
+            Ok(ts) => Self::Pinned(PinnedTimespec::new(ts)),
+            Err(_) => Self::Max,
+        }
+    }
+
+    /// Returns the raw pointer to the underlying [`KernelTimespec`] for
+    /// submission to `io_uring`.
+    pub(crate) fn as_raw_ptr(&self) -> *const KernelTimespec {
+        match self {
+            Self::Pinned(ts) => ts.as_raw_ptr(),
+            Self::Max => std::ptr::addr_of!(MAX_KERNEL_TIMESPEC),
+        }
+    }
+
+    /// Returns the stored timeout duration.
+    pub(crate) fn as_duration(&self) -> Duration {
+        match self {
+            Self::Pinned(ts) => ts.as_duration(),
+            Self::Max => Duration::from(TimeSpec64::MAX),
+        }
+    }
+}
+
+impl fmt::Debug for TimeoutSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.as_duration(), f)
+    }
+}
+
+impl From<&TimeoutSpec> for Duration {
+    fn from(ts: &TimeoutSpec) -> Self {
+        ts.as_duration()
+    }
+}
+
 #[derive(Debug)]
 /// Clippy is unhappy with some of the fields on these enums never being read,
 /// but they are certainly used, and read by debug
@@ -102,8 +312,11 @@ pub(crate) enum SourceType {
     LinkRings,
     ForeignNotifier(u64, bool),
     Statx(Box<RefCell<Statx>>),
-    Timeout(TimeSpec64, u32),
-    Connect(nix::sys::socket::SockaddrStorage),
+    Timeout(TimeoutSpec, u32),
+    /// A connect operation that optionally owns the connecting socket
+    /// descriptor until the kernel retires the SQE, preventing synchronous
+    /// `close(fd)` from racing with an in-flight `IORING_OP_CONNECT`.
+    Connect(Option<OwnedFd>, ConnectAddr),
     Accept(SockAddrStorage),
     Rename(NativePath, NativePath),
     CreateDir(NativePath),
@@ -497,7 +710,7 @@ pub(crate) struct InnerSource {
     /// Whether blocking I/O completion should wake a latency-sensitive executor.
     pub(crate) latency_sensitive: bool,
 
-    pub(crate) timeout: Option<TimeSpec64>,
+    pub(crate) timeout: Option<PinnedTimespec>,
 
     pub(crate) enqueued: Option<EnqueuedSource>,
 
@@ -551,18 +764,30 @@ impl Source {
         }
     }
 
+    /// Configures a linked timeout duration for this source, returning any
+    /// previously configured duration.
+    ///
+    /// Panics if the source is currently enqueued so `InnerSource::timeout`
+    /// stays synchronized with whether a linked timeout was queued (and
+    /// whether `ECANCELED` should be transmuted to `ETIMEDOUT`). Any
+    /// previously queued `IORING_OP_LINK_TIMEOUT` keeps its own cloned
+    /// [`PinnedTimespec`] in `SourceMap` until its own CQE retires, so
+    /// re-calling `set_timeout` after the main operation completes cannot free
+    /// an in-flight timespec.
     pub(crate) fn set_timeout(&self, d: Duration) -> Option<Duration> {
         let mut inner = self.inner.borrow_mut();
-        let t = &mut inner.timeout;
-        let old = *t;
-        match TimeSpec64::try_from(d) {
-            Ok(dur) | Err(dur) => *t = Some(dur),
-        }
-        old.map(Duration::from)
+        assert!(
+            inner.enqueued.is_none(),
+            "cannot modify timeout while source is enqueued"
+        );
+        let old = inner.timeout.replace(PinnedTimespec::from_duration(d));
+        old.map(|ts| ts.as_duration())
     }
 
-    pub(super) fn timeout_ref(&self) -> Ref<'_, Option<TimeSpec64>> {
-        Ref::map(self.inner.borrow(), |x| &x.timeout)
+    /// Returns a cloned handle to this source's heap-pinned linked timeout
+    /// timespec, if one is configured.
+    pub(super) fn timeout_pinned(&self) -> Option<PinnedTimespec> {
+        self.inner.borrow().timeout.clone()
     }
 
     pub(crate) fn source_type(&self) -> Ref<'_, SourceType> {
@@ -585,6 +810,32 @@ impl Source {
             SourceType::Read(_, Some(buffer)) => buffer,
             SourceType::Write(_, buffer) => buffer,
             x => panic!("Could not extract buffer. Source: {:?}", x),
+        }
+    }
+
+    /// Takes ownership of the connected socket descriptor after an owned
+    /// `IORING_OP_CONNECT` has retired successfully.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source is still enqueued in a ring, has not completed
+    /// with `Ok(_)`, is not a `Connect` source, or has no owned descriptor
+    /// attached.
+    pub(crate) fn take_connect_fd(&self) -> OwnedFd {
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            inner.enqueued.is_none(),
+            "cannot take connect fd while operation is still in flight"
+        );
+        assert!(
+            matches!(inner.wakers.result, Some(Ok(_))),
+            "cannot take connect fd from an incomplete or failed connect source"
+        );
+        match &mut inner.source_type {
+            SourceType::Connect(fd, _) => fd
+                .take()
+                .expect("connect source has no owned file descriptor"),
+            other => panic!("expected Connect source type, found {other:?}"),
         }
     }
 
@@ -775,6 +1026,9 @@ impl Drop for Source {
             Some(EnqueuedSource { id, queue, status }) => match status {
                 EnqueuedStatus::Enqueued => {
                     *status = EnqueuedStatus::Canceled;
+                    if let SourceType::Connect(fd, _) = source_type {
+                        drop(fd.take());
+                    }
                 }
                 EnqueuedStatus::Dispatched => {
                     queue.borrow_mut().cancel_request(*id);
@@ -794,8 +1048,12 @@ impl Drop for Source {
 
 #[cfg(test)]
 mod tests {
-    use super::Arrival;
-    use crate::sys::ProvidedBuffers;
+    use super::{Arrival, ConnectAddr, PinnedTimespec, Source, SourceType, TimeoutSpec};
+    use crate::{sys::ProvidedBuffers, IoRequirements};
+    use std::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        time::Duration,
+    };
 
     /// `Arrival::contiguous_run_end` caches the current contiguous run boundary
     /// across repeated short consumes within the run, validates lentness once
@@ -868,5 +1126,136 @@ mod tests {
             contig_run_end: 0,
         };
         let _ = arrival.contiguous_run_end(&buffers, 0, 2);
+    }
+
+    /// `ConnectAddr`'s raw pointer stays valid under Stacked Borrows across
+    /// later `RefCell<InnerSource>` mutable borrows (as happen during
+    /// cancellation and completion while the kernel still reads the address).
+    #[test]
+    fn connect_addr_pointer_survives_inner_source_mutable_borrows() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+        let storage = nix::sys::socket::SockaddrStorage::from(addr);
+        let expected_len = nix::sys::socket::SockaddrLike::len(&storage);
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Connect(None, ConnectAddr::new(storage)),
+            None,
+            None,
+        );
+
+        let (ptr, len) = match &*source.source_type() {
+            SourceType::Connect(_, connect_addr) => connect_addr.as_raw_parts(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+        assert_eq!(len, expected_len);
+
+        {
+            let mut inner = source.inner.borrow_mut();
+            inner.wakers.result = Some(Ok(0));
+            if let SourceType::Connect(fd, _) = &mut inner.source_type {
+                assert!(fd.is_none());
+            }
+        }
+
+        let family = unsafe { (*ptr).sa_family };
+        assert_eq!(i32::from(family), libc::AF_INET);
+        let sin = unsafe { &*ptr.cast::<libc::sockaddr_in>() };
+        assert_eq!(u16::from_be(sin.sin_port), 8080);
+        assert_eq!(
+            u32::from_be(sin.sin_addr.s_addr),
+            u32::from(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    /// `PinnedTimespec`'s raw pointer stays valid under Stacked Borrows and
+    /// Tree Borrows across later `RefCell<InnerSource>` mutable borrows,
+    /// `as_duration()` reads, `set_timeout` replacement, and `Source::drop`
+    /// while a cloned `PinnedTimespec` is held, and preserves niche
+    /// optimization for `Option<PinnedTimespec>` and `TimeoutSpec`.
+    #[test]
+    fn pinned_timespec_pointer_survives_inner_source_mutable_borrows() {
+        assert_eq!(
+            std::mem::size_of::<Option<PinnedTimespec>>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<TimeoutSpec>(),
+            std::mem::size_of::<usize>()
+        );
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Invalid,
+            None,
+            None,
+        );
+        assert!(source.timeout_pinned().is_none());
+        assert_eq!(source.set_timeout(Duration::from_millis(250)), None);
+        assert_eq!(
+            source.set_timeout(Duration::new(60, 123_456_789)),
+            Some(Duration::from_millis(250))
+        );
+
+        let held = source.timeout_pinned().expect("timeout must be set");
+        let ptr = held.as_raw_ptr();
+        assert_eq!(held.as_duration(), Duration::new(60, 123_456_789));
+        {
+            let mut inner = source.inner.borrow_mut();
+            inner.wakers.result = Some(Ok(0));
+            inner.latency_sensitive = true;
+        }
+        source.add_waiter_single(std::task::Waker::noop());
+
+        assert_eq!(
+            source.set_timeout(Duration::from_secs(5)),
+            Some(Duration::new(60, 123_456_789))
+        );
+        drop(source);
+
+        assert_eq!(held.as_duration(), Duration::new(60, 123_456_789));
+        let ts = unsafe { std::ptr::read(ptr) };
+        assert_eq!(ts.tv_sec, 60);
+        assert_eq!(ts.tv_nsec, 123_456_789);
+        drop(held);
+    }
+
+    /// Both finite (`TimeoutSpec::Pinned`) and unbounded (`TimeoutSpec::Max`)
+    /// timespec pointers survive later `RefCell<InnerSource>` mutable borrows.
+    #[test]
+    fn timeout_spec_pointers_survive_inner_source_mutable_borrows() {
+        for (spec, expected_sec, expected_nsec) in [
+            (TimeoutSpec::from_duration(Duration::new(12, 345)), 12, 345),
+            (TimeoutSpec::Max, i64::MAX, 999_999_999),
+            (
+                TimeoutSpec::from_duration(Duration::MAX),
+                i64::MAX,
+                999_999_999,
+            ),
+        ] {
+            let source = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::Timeout(spec, 0),
+                None,
+                None,
+            );
+            let ptr = match &*source.source_type() {
+                SourceType::Timeout(ts, _) => ts.as_raw_ptr(),
+                other => panic!("unexpected source type: {other:?}"),
+            };
+
+            {
+                let mut inner = source.inner.borrow_mut();
+                inner.wakers.result = None;
+                inner.latency_sensitive = true;
+            }
+            source.add_waiter_single(std::task::Waker::noop());
+
+            let ts = unsafe { std::ptr::read(ptr) };
+            assert_eq!(ts.tv_sec, expected_sec);
+            assert_eq!(ts.tv_nsec, expected_nsec);
+        }
     }
 }

@@ -108,6 +108,11 @@ impl UdpSocket {
     /// balancing is enough, it is possible to just bind to the same address
     /// from multiple executors.
     ///
+    /// Note that `bind` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a parsed
+    /// [`SocketAddr`] or IP literal to avoid blocking.
+    ///
     /// # Examples
     ///
     /// ```
@@ -146,6 +151,12 @@ impl UdpSocket {
     /// error would only be detected after the first send. If the OS returns an
     /// error for each of the specified addresses, the error returned from
     /// the last connection attempt (the last address) is returned.
+    ///
+    /// Note that `connect` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a
+    /// [`SocketAddr`] or resolve asynchronously with [`crate::net::lookup_host`]
+    /// first to avoid blocking.
     ///
     /// # Examples
     ///
@@ -601,6 +612,21 @@ impl UdpSocket {
         self.socket.socket.local_addr().map_err(Into::into)
     }
 
+    pub(crate) fn from_connected(socket: socket2::Socket) -> UdpSocket {
+        Self {
+            socket: GlommioDatagram::<net::UdpSocket>::from(socket),
+            connected: Cell::new(true),
+        }
+    }
+
+    /// Receives a single datagram from the connected peer with `MSG_TRUNC`,
+    /// returning `(copied_len, truncated)` where `copied_len <= buf.len()` and
+    /// `truncated` is `true` if the datagram exceeded `buf.len()`.
+    pub(crate) async fn recv_with_trunc(&self, buf: &mut [u8]) -> Result<(usize, bool)> {
+        self.ensure_connected()?;
+        self.socket.recv_with_trunc(buf).await.map_err(Into::into)
+    }
+
     /// Receives a single datagram message on the socket from the remote address
     /// to which it is connected.
     ///
@@ -683,6 +709,12 @@ impl UdpSocket {
     /// [`ToSocketAddrs`] trait. See its documentation for concrete examples.
     /// It is possible for `addr` to yield multiple addresses, but send_to will
     /// only send data to the first address yielded by `addr`.
+    ///
+    /// Note that `send_to` takes [`std::net::ToSocketAddrs`] (not
+    /// [`crate::net::ToSocketAddrs`]) and resolves non-literal hostnames
+    /// synchronously through glibc on the executor thread; pass a
+    /// [`SocketAddr`] or resolve asynchronously with [`crate::net::lookup_host`]
+    /// first to avoid blocking.
     ///
     /// # Examples
     ///
@@ -1382,6 +1414,73 @@ mod tests {
             let s = UdpSocket::bind("127.0.0.1:0").unwrap();
             s.set_ttl(42).expect("set_ttl call failed");
             assert_eq!(s.ttl().unwrap(), 42);
+        });
+    }
+
+    /// Verifies `recv_with_trunc` reports truncation cleanly without panicking
+    /// on both the immediate `yolo` path and the asynchronous `io_uring` path,
+    /// and that a connected UDP socket immediately surfaces `ECONNREFUSED`
+    /// upon ICMP port-unreachable on loopback.
+    #[test]
+    fn recv_with_trunc_and_connected_econnrefused() {
+        test_executor!(async move {
+            let (s1, s2) = connected_pair!();
+            let big = vec![0xABu8; 64];
+            let small = vec![0xCDu8; 16];
+
+            s2.send(&big).await.unwrap();
+            let mut buf = [0u8; 32];
+            let (copied, truncated) = s1.recv_with_trunc(&mut buf).await.unwrap();
+            assert_eq!(copied, 32);
+            assert!(truncated);
+            assert!(buf.iter().all(|&b| b == 0xAB));
+
+            s2.send(&small).await.unwrap();
+            let (copied, truncated) = s1.recv_with_trunc(&mut buf).await.unwrap();
+            assert_eq!(copied, 16);
+            assert!(!truncated);
+            assert!(buf[..16].iter().all(|&b| b == 0xCD));
+
+            let sender = crate::spawn_local(async move {
+                Timer::new(Duration::from_millis(10)).await;
+                s2.send(&big).await.unwrap();
+                Timer::new(Duration::from_millis(10)).await;
+                s2.send(&small).await.unwrap();
+            });
+            let (copied, truncated) = s1.recv_with_trunc(&mut buf).await.unwrap();
+            assert_eq!(copied, 32);
+            assert!(truncated);
+            assert!(buf.iter().all(|&b| b == 0xAB));
+
+            let (copied, truncated) = s1.recv_with_trunc(&mut buf).await.unwrap();
+            assert_eq!(copied, 16);
+            assert!(!truncated);
+            assert!(buf[..16].iter().all(|&b| b == 0xCD));
+            sender.await;
+
+            let ephemeral = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let closed_addr = ephemeral.local_addr().unwrap();
+            drop(ephemeral);
+
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            sock.bind(&socket2::SockAddr::from(SocketAddr::from((
+                Ipv4Addr::UNSPECIFIED,
+                0,
+            ))))
+            .unwrap();
+            sock.connect(&socket2::SockAddr::from(closed_addr)).unwrap();
+            let client = UdpSocket::from_connected(sock);
+
+            let start = Instant::now();
+            client.send(b"ping").await.unwrap();
+            let err = client.recv_with_trunc(&mut buf).await.unwrap_err();
+            let io_err: io::Error = err.into();
+            assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
+            assert!(
+                start.elapsed() < Duration::from_millis(50),
+                "connected UDP ECONNREFUSED took {:?}",
+                start.elapsed()
+            );
         });
     }
 }

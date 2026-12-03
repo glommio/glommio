@@ -2327,6 +2327,69 @@ pub async fn glommio::io::remove<P: core::convert::AsRef<std::path::Path>>(path:
 pub async fn glommio::io::rename<P: core::convert::AsRef<std::path::Path>, Q: core::convert::AsRef<std::path::Path>>(old_path: P, new_path: Q) -> glommio::Result<()>
 pub fn glommio::io::stdin() -> glommio::io::buffered_file_stream::Stdin
 pub mod glommio::net
+#[non_exhaustive] pub enum glommio::net::DnsError
+pub glommio::net::DnsError::NoNameservers
+pub glommio::net::DnsError::NoRecords
+pub glommio::net::DnsError::ServerFailure
+pub glommio::net::DnsError::ServerFailure::rcode: u16
+pub glommio::net::DnsError::ServerFailure::server: core::net::socket_addr::SocketAddr
+pub glommio::net::DnsError::Timeout
+pub glommio::net::DnsError::Unreachable
+pub glommio::net::DnsError::Unreachable::server: core::net::socket_addr::SocketAddr
+impl core::clone::Clone for glommio::net::DnsError
+pub fn glommio::net::DnsError::clone(&self) -> glommio::net::DnsError
+impl core::cmp::Eq for glommio::net::DnsError
+impl core::cmp::PartialEq for glommio::net::DnsError
+pub fn glommio::net::DnsError::eq(&self, other: &glommio::net::DnsError) -> bool
+impl core::error::Error for glommio::net::DnsError
+impl core::fmt::Debug for glommio::net::DnsError
+pub fn glommio::net::DnsError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for glommio::net::DnsError
+pub fn glommio::net::DnsError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for glommio::net::DnsError
+impl core::marker::Freeze for glommio::net::DnsError
+impl core::marker::Send for glommio::net::DnsError
+impl core::marker::Sync for glommio::net::DnsError
+impl core::marker::Unpin for glommio::net::DnsError
+impl core::marker::UnsafeUnpin for glommio::net::DnsError
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::net::DnsError
+impl core::panic::unwind_safe::UnwindSafe for glommio::net::DnsError
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::net::DnsError where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::net::DnsError where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::net::DnsError where U: core::convert::From<T>
+pub fn glommio::net::DnsError::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::net::DnsError where U: core::convert::Into<T>
+pub type glommio::net::DnsError::Error = core::convert::Infallible
+pub fn glommio::net::DnsError::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::net::DnsError where U: core::convert::TryFrom<T>
+pub type glommio::net::DnsError::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::net::DnsError::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for glommio::net::DnsError where T: core::clone::Clone
+pub type glommio::net::DnsError::Owned = T
+pub fn glommio::net::DnsError::clone_into(&self, target: &mut T)
+pub fn glommio::net::DnsError::to_owned(&self) -> T
+impl<T> alloc::string::ToString for glommio::net::DnsError where T: core::fmt::Display + ?core::marker::Sized
+pub fn glommio::net::DnsError::to_string(&self) -> alloc::string::String
+impl<T> core::any::Any for glommio::net::DnsError where T: 'static + ?core::marker::Sized
+pub fn glommio::net::DnsError::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::net::DnsError where T: ?core::marker::Sized
+pub fn glommio::net::DnsError::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::net::DnsError where T: ?core::marker::Sized
+pub fn glommio::net::DnsError::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for glommio::net::DnsError where T: core::clone::Clone
+pub unsafe fn glommio::net::DnsError::clone_to_uninit(&self, dest: *mut u8)
+impl<T> core::convert::From<T> for glommio::net::DnsError
+pub fn glommio::net::DnsError::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::net::DnsError
+pub type glommio::net::DnsError::Init = T
+pub const glommio::net::DnsError::ALIGN: usize
+pub unsafe fn glommio::net::DnsError::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::net::DnsError::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::net::DnsError::drop(ptr: usize)
+pub unsafe fn glommio::net::DnsError::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::net::DnsError
+impl<T> tracing::instrument::WithSubscriber for glommio::net::DnsError
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::DnsError where T: ?core::marker::Sized
 pub struct glommio::net::AcceptedTcpStream
 impl glommio::net::AcceptedTcpStream
 pub fn glommio::net::AcceptedTcpStream::bind_to_executor(self) -> glommio::net::TcpStream
@@ -2427,6 +2490,67 @@ pub unsafe fn glommio::net::AcceptedUnixStream::init(init: <T as crossbeam_epoch
 impl<T> tracing::instrument::Instrument for glommio::net::AcceptedUnixStream
 impl<T> tracing::instrument::WithSubscriber for glommio::net::AcceptedUnixStream
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::AcceptedUnixStream where T: ?core::marker::Sized
+pub struct glommio::net::DnsConfig
+impl glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::attempts(self, attempts: usize) -> Self
+pub fn glommio::net::DnsConfig::cache_capacity(self, capacity: usize) -> Self
+pub fn glommio::net::DnsConfig::custom<I>(nameservers: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = core::net::socket_addr::SocketAddr>
+pub fn glommio::net::DnsConfig::ndots(self, ndots: u8) -> Self
+pub fn glommio::net::DnsConfig::search_domains<I, S>(self, domains: I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::Into<alloc::string::String>
+pub fn glommio::net::DnsConfig::system() -> Self
+pub fn glommio::net::DnsConfig::timeout(self, timeout: core::time::Duration) -> Self
+pub fn glommio::net::DnsConfig::use_hosts_file(self, enabled: bool) -> Self
+impl core::clone::Clone for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::clone(&self) -> glommio::net::DnsConfig
+impl core::cmp::Eq for glommio::net::DnsConfig
+impl core::cmp::PartialEq for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::eq(&self, other: &glommio::net::DnsConfig) -> bool
+impl core::default::Default for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::default() -> Self
+impl core::fmt::Debug for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for glommio::net::DnsConfig
+impl core::marker::Freeze for glommio::net::DnsConfig
+impl core::marker::Send for glommio::net::DnsConfig
+impl core::marker::Sync for glommio::net::DnsConfig
+impl core::marker::Unpin for glommio::net::DnsConfig
+impl core::marker::UnsafeUnpin for glommio::net::DnsConfig
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::net::DnsConfig
+impl core::panic::unwind_safe::UnwindSafe for glommio::net::DnsConfig
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::net::DnsConfig where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::net::DnsConfig where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::net::DnsConfig where U: core::convert::From<T>
+pub fn glommio::net::DnsConfig::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::net::DnsConfig where U: core::convert::Into<T>
+pub type glommio::net::DnsConfig::Error = core::convert::Infallible
+pub fn glommio::net::DnsConfig::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::net::DnsConfig where U: core::convert::TryFrom<T>
+pub type glommio::net::DnsConfig::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::net::DnsConfig::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for glommio::net::DnsConfig where T: core::clone::Clone
+pub type glommio::net::DnsConfig::Owned = T
+pub fn glommio::net::DnsConfig::clone_into(&self, target: &mut T)
+pub fn glommio::net::DnsConfig::to_owned(&self) -> T
+impl<T> core::any::Any for glommio::net::DnsConfig where T: 'static + ?core::marker::Sized
+pub fn glommio::net::DnsConfig::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::net::DnsConfig where T: ?core::marker::Sized
+pub fn glommio::net::DnsConfig::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::net::DnsConfig where T: ?core::marker::Sized
+pub fn glommio::net::DnsConfig::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for glommio::net::DnsConfig where T: core::clone::Clone
+pub unsafe fn glommio::net::DnsConfig::clone_to_uninit(&self, dest: *mut u8)
+impl<T> core::convert::From<T> for glommio::net::DnsConfig
+pub fn glommio::net::DnsConfig::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::net::DnsConfig
+pub type glommio::net::DnsConfig::Init = T
+pub const glommio::net::DnsConfig::ALIGN: usize
+pub unsafe fn glommio::net::DnsConfig::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::net::DnsConfig::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::net::DnsConfig::drop(ptr: usize)
+pub unsafe fn glommio::net::DnsConfig::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::net::DnsConfig
+impl<T> tracing::instrument::WithSubscriber for glommio::net::DnsConfig
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::DnsConfig where T: ?core::marker::Sized
 pub struct glommio::net::NonBuffered
 impl core::default::Default for glommio::net::NonBuffered
 pub fn glommio::net::NonBuffered::default() -> glommio::net::NonBuffered
@@ -2573,14 +2697,139 @@ pub unsafe fn glommio::net::Preallocated::init(init: <T as crossbeam_epoch::atom
 impl<T> tracing::instrument::Instrument for glommio::net::Preallocated
 impl<T> tracing::instrument::WithSubscriber for glommio::net::Preallocated
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::Preallocated where T: ?core::marker::Sized
+pub struct glommio::net::TcpConnector
+impl glommio::net::TcpConnector
+pub async fn glommio::net::TcpConnector::connect<A: glommio::net::ToSocketAddrs>(&self, addr: A) -> glommio::Result<glommio::net::TcpStream>
+pub const fn glommio::net::TcpConnector::keepalive(self, keepalive: core::option::Option<glommio::net::TcpKeepalive>) -> Self
+pub const fn glommio::net::TcpConnector::new() -> Self
+pub const fn glommio::net::TcpConnector::nodelay(self, nodelay: bool) -> Self
+pub const fn glommio::net::TcpConnector::timeout(self, timeout: core::option::Option<core::time::Duration>) -> Self
+pub const fn glommio::net::TcpConnector::ttl(self, ttl: u32) -> Self
+impl core::clone::Clone for glommio::net::TcpConnector
+pub fn glommio::net::TcpConnector::clone(&self) -> glommio::net::TcpConnector
+impl core::cmp::Eq for glommio::net::TcpConnector
+impl core::cmp::PartialEq for glommio::net::TcpConnector
+pub fn glommio::net::TcpConnector::eq(&self, other: &glommio::net::TcpConnector) -> bool
+impl core::default::Default for glommio::net::TcpConnector
+pub fn glommio::net::TcpConnector::default() -> glommio::net::TcpConnector
+impl core::fmt::Debug for glommio::net::TcpConnector
+pub fn glommio::net::TcpConnector::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for glommio::net::TcpConnector
+impl core::marker::StructuralPartialEq for glommio::net::TcpConnector
+impl core::marker::Freeze for glommio::net::TcpConnector
+impl core::marker::Send for glommio::net::TcpConnector
+impl core::marker::Sync for glommio::net::TcpConnector
+impl core::marker::Unpin for glommio::net::TcpConnector
+impl core::marker::UnsafeUnpin for glommio::net::TcpConnector
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::net::TcpConnector
+impl core::panic::unwind_safe::UnwindSafe for glommio::net::TcpConnector
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::net::TcpConnector where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::net::TcpConnector where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::net::TcpConnector where U: core::convert::From<T>
+pub fn glommio::net::TcpConnector::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::net::TcpConnector where U: core::convert::Into<T>
+pub type glommio::net::TcpConnector::Error = core::convert::Infallible
+pub fn glommio::net::TcpConnector::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::net::TcpConnector where U: core::convert::TryFrom<T>
+pub type glommio::net::TcpConnector::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::net::TcpConnector::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for glommio::net::TcpConnector where T: core::clone::Clone
+pub type glommio::net::TcpConnector::Owned = T
+pub fn glommio::net::TcpConnector::clone_into(&self, target: &mut T)
+pub fn glommio::net::TcpConnector::to_owned(&self) -> T
+impl<T> core::any::Any for glommio::net::TcpConnector where T: 'static + ?core::marker::Sized
+pub fn glommio::net::TcpConnector::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::net::TcpConnector where T: ?core::marker::Sized
+pub fn glommio::net::TcpConnector::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::net::TcpConnector where T: ?core::marker::Sized
+pub fn glommio::net::TcpConnector::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for glommio::net::TcpConnector where T: core::clone::Clone
+pub unsafe fn glommio::net::TcpConnector::clone_to_uninit(&self, dest: *mut u8)
+impl<T> core::convert::From<T> for glommio::net::TcpConnector
+pub fn glommio::net::TcpConnector::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::net::TcpConnector
+pub type glommio::net::TcpConnector::Init = T
+pub const glommio::net::TcpConnector::ALIGN: usize
+pub unsafe fn glommio::net::TcpConnector::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::net::TcpConnector::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::net::TcpConnector::drop(ptr: usize)
+pub unsafe fn glommio::net::TcpConnector::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::net::TcpConnector
+impl<T> tracing::instrument::WithSubscriber for glommio::net::TcpConnector
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::TcpConnector where T: ?core::marker::Sized
+pub struct glommio::net::TcpKeepalive
+impl glommio::net::TcpKeepalive
+pub const fn glommio::net::TcpKeepalive::interval(&self) -> core::option::Option<core::time::Duration>
+pub const fn glommio::net::TcpKeepalive::new() -> Self
+pub const fn glommio::net::TcpKeepalive::retries(&self) -> core::option::Option<u32>
+pub const fn glommio::net::TcpKeepalive::time(&self) -> core::option::Option<core::time::Duration>
+pub const fn glommio::net::TcpKeepalive::with_interval(self, interval: core::time::Duration) -> Self
+pub const fn glommio::net::TcpKeepalive::with_retries(self, retries: u32) -> Self
+pub const fn glommio::net::TcpKeepalive::with_time(self, time: core::time::Duration) -> Self
+impl core::clone::Clone for glommio::net::TcpKeepalive
+pub fn glommio::net::TcpKeepalive::clone(&self) -> glommio::net::TcpKeepalive
+impl core::cmp::Eq for glommio::net::TcpKeepalive
+impl core::cmp::PartialEq for glommio::net::TcpKeepalive
+pub fn glommio::net::TcpKeepalive::eq(&self, other: &glommio::net::TcpKeepalive) -> bool
+impl core::default::Default for glommio::net::TcpKeepalive
+pub fn glommio::net::TcpKeepalive::default() -> glommio::net::TcpKeepalive
+impl core::fmt::Debug for glommio::net::TcpKeepalive
+pub fn glommio::net::TcpKeepalive::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for glommio::net::TcpKeepalive
+pub fn glommio::net::TcpKeepalive::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
+impl core::marker::Copy for glommio::net::TcpKeepalive
+impl core::marker::StructuralPartialEq for glommio::net::TcpKeepalive
+impl core::marker::Freeze for glommio::net::TcpKeepalive
+impl core::marker::Send for glommio::net::TcpKeepalive
+impl core::marker::Sync for glommio::net::TcpKeepalive
+impl core::marker::Unpin for glommio::net::TcpKeepalive
+impl core::marker::UnsafeUnpin for glommio::net::TcpKeepalive
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::net::TcpKeepalive
+impl core::panic::unwind_safe::UnwindSafe for glommio::net::TcpKeepalive
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::net::TcpKeepalive where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::net::TcpKeepalive where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::net::TcpKeepalive where U: core::convert::From<T>
+pub fn glommio::net::TcpKeepalive::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::net::TcpKeepalive where U: core::convert::Into<T>
+pub type glommio::net::TcpKeepalive::Error = core::convert::Infallible
+pub fn glommio::net::TcpKeepalive::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::net::TcpKeepalive where U: core::convert::TryFrom<T>
+pub type glommio::net::TcpKeepalive::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::net::TcpKeepalive::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for glommio::net::TcpKeepalive where T: core::clone::Clone
+pub type glommio::net::TcpKeepalive::Owned = T
+pub fn glommio::net::TcpKeepalive::clone_into(&self, target: &mut T)
+pub fn glommio::net::TcpKeepalive::to_owned(&self) -> T
+impl<T> core::any::Any for glommio::net::TcpKeepalive where T: 'static + ?core::marker::Sized
+pub fn glommio::net::TcpKeepalive::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::net::TcpKeepalive where T: ?core::marker::Sized
+pub fn glommio::net::TcpKeepalive::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::net::TcpKeepalive where T: ?core::marker::Sized
+pub fn glommio::net::TcpKeepalive::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for glommio::net::TcpKeepalive where T: core::clone::Clone
+pub unsafe fn glommio::net::TcpKeepalive::clone_to_uninit(&self, dest: *mut u8)
+impl<T> core::convert::From<T> for glommio::net::TcpKeepalive
+pub fn glommio::net::TcpKeepalive::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::net::TcpKeepalive
+pub type glommio::net::TcpKeepalive::Init = T
+pub const glommio::net::TcpKeepalive::ALIGN: usize
+pub unsafe fn glommio::net::TcpKeepalive::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::net::TcpKeepalive::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::net::TcpKeepalive::drop(ptr: usize)
+pub unsafe fn glommio::net::TcpKeepalive::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::net::TcpKeepalive
+impl<T> tracing::instrument::WithSubscriber for glommio::net::TcpKeepalive
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::net::TcpKeepalive where T: ?core::marker::Sized
 pub struct glommio::net::TcpListener
 impl glommio::net::TcpListener
 pub async fn glommio::net::TcpListener::accept(&self) -> glommio::Result<glommio::net::TcpStream>
 pub fn glommio::net::TcpListener::bind<A: std::net::socket_addr::ToSocketAddrs>(addr: A) -> glommio::Result<glommio::net::TcpListener>
 pub fn glommio::net::TcpListener::incoming(&self) -> impl futures_core::stream::Stream<Item = glommio::Result<glommio::net::TcpStream>> + core::marker::Unpin + '_
+pub fn glommio::net::TcpListener::keepalive(&self) -> glommio::Result<core::option::Option<glommio::net::TcpKeepalive>>
 pub fn glommio::net::TcpListener::local_addr(&self) -> glommio::Result<core::net::socket_addr::SocketAddr>
 pub fn glommio::net::TcpListener::poll_accept(&self, cx: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<glommio::Result<glommio::net::TcpStream>>
 pub fn glommio::net::TcpListener::poll_shared_accept(&self, cx: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<glommio::Result<glommio::net::AcceptedTcpStream>>
+pub fn glommio::net::TcpListener::set_keepalive(&self, keepalive: core::option::Option<glommio::net::TcpKeepalive>) -> glommio::Result<()>
 pub fn glommio::net::TcpListener::set_ttl(&self, ttl: u32) -> glommio::Result<()>
 pub async fn glommio::net::TcpListener::shared_accept(&self) -> glommio::Result<glommio::net::AcceptedTcpStream>
 pub fn glommio::net::TcpListener::ttl(&self) -> glommio::Result<u32>
@@ -2631,6 +2880,7 @@ pub struct glommio::net::TcpListenerBuilder
 impl glommio::net::TcpListenerBuilder
 pub fn glommio::net::TcpListenerBuilder::backlog(self, backlog: u32) -> Self
 pub fn glommio::net::TcpListenerBuilder::bind<A: std::net::socket_addr::ToSocketAddrs>(&self, addr: A) -> glommio::Result<glommio::net::TcpListener>
+pub fn glommio::net::TcpListenerBuilder::keepalive(self, keepalive: core::option::Option<glommio::net::TcpKeepalive>) -> Self
 pub fn glommio::net::TcpListenerBuilder::new() -> Self
 pub fn glommio::net::TcpListenerBuilder::reuse_address(self, reuse_address: bool) -> Self
 pub fn glommio::net::TcpListenerBuilder::reuse_port(self, reuse_port: bool) -> Self
@@ -2745,11 +2995,12 @@ pub struct glommio::net::TcpStream<B: glommio::net::RxBuf>
 impl glommio::net::TcpStream
 pub fn glommio::net::TcpStream::buffered(self) -> glommio::net::TcpStream<glommio::net::Preallocated>
 pub fn glommio::net::TcpStream::buffered_with<B: glommio::net::Buffered>(self, buf: B) -> glommio::net::TcpStream<B>
-pub async fn glommio::net::TcpStream::connect<A: std::net::socket_addr::ToSocketAddrs>(addr: A) -> glommio::Result<glommio::net::TcpStream>
-pub async fn glommio::net::TcpStream::connect_timeout<A: std::net::socket_addr::ToSocketAddrs>(addr: A, duration: core::time::Duration) -> glommio::Result<glommio::net::TcpStream>
+pub async fn glommio::net::TcpStream::connect<A: glommio::net::ToSocketAddrs>(addr: A) -> glommio::Result<glommio::net::TcpStream>
+pub async fn glommio::net::TcpStream::connect_timeout<A: glommio::net::ToSocketAddrs>(addr: A, duration: core::time::Duration) -> glommio::Result<glommio::net::TcpStream>
 impl glommio::net::TcpStream<glommio::net::NonBuffered>
 pub fn glommio::net::TcpStream<glommio::net::NonBuffered>::into_accepted(self) -> glommio::net::AcceptedTcpStream
 impl<B: glommio::net::RxBuf> glommio::net::TcpStream<B>
+pub fn glommio::net::TcpStream<B>::keepalive(&self) -> glommio::Result<core::option::Option<glommio::net::TcpKeepalive>>
 pub fn glommio::net::TcpStream<B>::local_addr(&self) -> glommio::Result<core::net::socket_addr::SocketAddr>
 pub fn glommio::net::TcpStream<B>::nodelay(&self) -> glommio::Result<bool>
 pub async fn glommio::net::TcpStream<B>::peek(&self, buf: &mut [u8]) -> glommio::Result<usize>
@@ -2760,6 +3011,7 @@ pub fn glommio::net::TcpStream<B>::poll_shutdown(&self, cx: &mut core::task::wak
 pub fn glommio::net::TcpStream<B>::read_timeout(&self) -> core::option::Option<core::time::Duration>
 pub async fn glommio::net::TcpStream<B>::read_uninit<'a>(&mut self, buf: &'a mut [core::mem::maybe_uninit::MaybeUninit<u8>]) -> std::io::error::Result<&'a mut [u8]>
 pub async fn glommio::net::TcpStream<B>::read_vec(&mut self, buf: &mut alloc::vec::Vec<u8>) -> std::io::error::Result<usize>
+pub fn glommio::net::TcpStream<B>::set_keepalive(&self, keepalive: core::option::Option<glommio::net::TcpKeepalive>) -> glommio::Result<()>
 pub fn glommio::net::TcpStream<B>::set_nodelay(&self, value: bool) -> glommio::Result<()>
 pub fn glommio::net::TcpStream<B>::set_read_timeout(&self, dur: core::option::Option<core::time::Duration>) -> glommio::Result<()>
 pub fn glommio::net::TcpStream<B>::set_ttl(&self, ttl: u32) -> glommio::Result<()>
@@ -2833,9 +3085,11 @@ impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusi
 impl<W> futures_lite::io::AsyncWriteExt for glommio::net::TcpStream<B> where W: futures_io::if_std::AsyncWrite + ?core::marker::Sized
 pub struct glommio::net::TcpWriteHalf
 impl glommio::net::TcpWriteHalf
+pub fn glommio::net::TcpWriteHalf::keepalive(&self) -> glommio::Result<core::option::Option<glommio::net::TcpKeepalive>>
 pub fn glommio::net::TcpWriteHalf::local_addr(&self) -> glommio::Result<core::net::socket_addr::SocketAddr>
 pub fn glommio::net::TcpWriteHalf::nodelay(&self) -> glommio::Result<bool>
 pub fn glommio::net::TcpWriteHalf::peer_addr(&self) -> glommio::Result<core::net::socket_addr::SocketAddr>
+pub fn glommio::net::TcpWriteHalf::set_keepalive(&self, keepalive: core::option::Option<glommio::net::TcpKeepalive>) -> glommio::Result<()>
 pub fn glommio::net::TcpWriteHalf::set_nodelay(&self, value: bool) -> glommio::Result<()>
 pub fn glommio::net::TcpWriteHalf::set_ttl(&self, ttl: u32) -> glommio::Result<()>
 pub fn glommio::net::TcpWriteHalf::set_write_timeout(&self, dur: core::option::Option<core::time::Duration>) -> glommio::Result<()>
@@ -3305,6 +3559,21 @@ pub fn glommio::net::Preallocated::read(&mut self, buf: &mut [u8]) -> usize
 pub fn glommio::net::Preallocated::restore_kernel_buffer(&mut self, buffer: glommio::net::OwnedRxBuf)
 pub fn glommio::net::Preallocated::take_kernel_buffer(&mut self) -> core::option::Option<glommio::net::OwnedRxBuf>
 pub fn glommio::net::Preallocated::unfilled(&mut self) -> &mut [u8]
+pub trait glommio::net::ToSocketAddrs: sealed::Sealed
+impl glommio::net::ToSocketAddrs for &[core::net::socket_addr::SocketAddr]
+impl glommio::net::ToSocketAddrs for (&alloc::string::String, u16)
+impl glommio::net::ToSocketAddrs for (&str, u16)
+impl glommio::net::ToSocketAddrs for (alloc::string::String, u16)
+impl glommio::net::ToSocketAddrs for (core::net::ip_addr::IpAddr, u16)
+impl glommio::net::ToSocketAddrs for (core::net::ip_addr::Ipv4Addr, u16)
+impl glommio::net::ToSocketAddrs for (core::net::ip_addr::Ipv6Addr, u16)
+impl glommio::net::ToSocketAddrs for alloc::string::String
+impl glommio::net::ToSocketAddrs for core::net::socket_addr::SocketAddr
+impl glommio::net::ToSocketAddrs for core::net::socket_addr::SocketAddrV4
+impl glommio::net::ToSocketAddrs for core::net::socket_addr::SocketAddrV6
+impl glommio::net::ToSocketAddrs for str
+impl<T: glommio::net::ToSocketAddrs + ?core::marker::Sized> glommio::net::ToSocketAddrs for &T
+pub async fn glommio::net::lookup_host<A: glommio::net::ToSocketAddrs>(addr: A) -> glommio::Result<impl core::iter::traits::iterator::Iterator<Item = core::net::socket_addr::SocketAddr>>
 pub mod glommio::prelude
 pub mod glommio::prelude::executor
 pub enum glommio::prelude::executor::Placement
@@ -3757,6 +4026,7 @@ pub struct glommio::prelude::executor::LocalExecutorBuilder
 impl glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::detect_stalls(self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> Self
+pub fn glommio::LocalExecutorBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorBuilder::io_memory(self, io_memory: usize) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::make(self) -> glommio::Result<glommio::LocalExecutor>
 pub fn glommio::LocalExecutorBuilder::name(self, name: &str) -> glommio::LocalExecutorBuilder
@@ -3811,6 +4081,7 @@ pub struct glommio::prelude::executor::LocalExecutorPoolBuilder
 impl glommio::LocalExecutorPoolBuilder
 pub fn glommio::LocalExecutorPoolBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::detect_stalls(self, handler_gen: core::option::Option<alloc::boxed::Box<dyn core::ops::function::Fn() -> alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>>) -> Self
+pub fn glommio::LocalExecutorPoolBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::io_memory(self, io_memory: usize) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::name(self, name: &str) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::new(placement: glommio::PoolPlacement) -> Self
@@ -4699,6 +4970,7 @@ pub struct glommio::prelude::LocalExecutorBuilder
 impl glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::detect_stalls(self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> Self
+pub fn glommio::LocalExecutorBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorBuilder::io_memory(self, io_memory: usize) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::make(self) -> glommio::Result<glommio::LocalExecutor>
 pub fn glommio::LocalExecutorBuilder::name(self, name: &str) -> glommio::LocalExecutorBuilder
@@ -4753,6 +5025,7 @@ pub struct glommio::prelude::LocalExecutorPoolBuilder
 impl glommio::LocalExecutorPoolBuilder
 pub fn glommio::LocalExecutorPoolBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::detect_stalls(self, handler_gen: core::option::Option<alloc::boxed::Box<dyn core::ops::function::Fn() -> alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>>) -> Self
+pub fn glommio::LocalExecutorPoolBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::io_memory(self, io_memory: usize) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::name(self, name: &str) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::new(placement: glommio::PoolPlacement) -> Self
@@ -5295,6 +5568,21 @@ impl<'a, T> !core::panic::unwind_safe::RefUnwindSafe for glommio::sync::RwLockWr
 impl<'a, T> !core::panic::unwind_safe::UnwindSafe for glommio::sync::RwLockWriteGuard<'a, T>
 impl<P, T> core::ops::deref::Receiver for glommio::sync::RwLockWriteGuard<'a, T> where P: core::ops::deref::Deref<Target = T> + ?core::marker::Sized, T: ?core::marker::Sized
 pub type glommio::sync::RwLockWriteGuard<'a, T>::Target = T
+impl<R> rand::rng::RngExt for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::Rng + ?core::marker::Sized
+impl<R> rand_core::CryptoRng for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::TryCryptoRng<Error = core::convert::Infallible> + ?core::marker::Sized
+impl<R> rand_core::Rng for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::TryRng<Error = core::convert::Infallible> + ?core::marker::Sized
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::fill_bytes(&mut self, dst: &mut [u8])
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::next_u32(&mut self) -> u32
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::next_u64(&mut self) -> u64
+impl<R> rand_core::RngCore for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::Rng
+impl<R> rand_core::TryCryptoRng for glommio::sync::RwLockWriteGuard<'a, T> where R: core::ops::deref::DerefMut, <R as core::ops::deref::Deref>::Target: rand_core::TryCryptoRng
+impl<R> rand_core::TryRng for glommio::sync::RwLockWriteGuard<'a, T> where R: core::ops::deref::DerefMut, <R as core::ops::deref::Deref>::Target: rand_core::TryRng
+pub type glommio::sync::RwLockWriteGuard<'a, T>::Error = <<R as core::ops::deref::Deref>::Target as rand_core::TryRng>::Error
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), <R as rand_core::TryRng>::Error>
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::try_next_u32(&mut self) -> core::result::Result<u32, <R as rand_core::TryRng>::Error>
+pub fn glommio::sync::RwLockWriteGuard<'a, T>::try_next_u64(&mut self) -> core::result::Result<u64, <R as rand_core::TryRng>::Error>
+impl<R> rand_core::TryRngCore for glommio::sync::RwLockWriteGuard<'a, T> where R: rand_core::TryRng
+pub type glommio::sync::RwLockWriteGuard<'a, T>::Error = <R as rand_core::TryRng>::Error
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::sync::RwLockWriteGuard<'a, T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::sync::RwLockWriteGuard<'a, T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
 impl<T, U> core::convert::Into<U> for glommio::sync::RwLockWriteGuard<'a, T> where U: core::convert::From<T>
@@ -6706,6 +6994,7 @@ pub struct glommio::LocalExecutorBuilder
 impl glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::detect_stalls(self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> Self
+pub fn glommio::LocalExecutorBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorBuilder::io_memory(self, io_memory: usize) -> glommio::LocalExecutorBuilder
 pub fn glommio::LocalExecutorBuilder::make(self) -> glommio::Result<glommio::LocalExecutor>
 pub fn glommio::LocalExecutorBuilder::name(self, name: &str) -> glommio::LocalExecutorBuilder
@@ -6760,6 +7049,7 @@ pub struct glommio::LocalExecutorPoolBuilder
 impl glommio::LocalExecutorPoolBuilder
 pub fn glommio::LocalExecutorPoolBuilder::blocking_thread_pool_placement(self, placement: glommio::PoolPlacement) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::detect_stalls(self, handler_gen: core::option::Option<alloc::boxed::Box<dyn core::ops::function::Fn() -> alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>>) -> Self
+pub fn glommio::LocalExecutorPoolBuilder::dns_config(self, config: glommio::net::DnsConfig) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::io_memory(self, io_memory: usize) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::name(self, name: &str) -> Self
 pub fn glommio::LocalExecutorPoolBuilder::new(placement: glommio::PoolPlacement) -> Self

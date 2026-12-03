@@ -22,7 +22,7 @@ use std::{
     mem::{ManuallyDrop, MaybeUninit},
     net::Shutdown,
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             io::{AsRawFd, FromRawFd, RawFd},
@@ -413,8 +413,9 @@ impl UnixStream {
 
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         let addr = UnixAddr::new(addr.as_ref()).map_err(io::Error::from)?;
-        let source = reactor.connect(socket.as_raw_fd(), addr);
+        let source = reactor.connect_owned(OwnedFd::from(socket), addr);
         source.collect_rw().await?;
+        let socket = Socket::from(source.take_connect_fd());
 
         Ok(Self {
             stream: GlommioStream::from(socket),

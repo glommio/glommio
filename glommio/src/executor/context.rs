@@ -7,7 +7,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::{task::registry::TaskRegistry, GlommioError, IoRequirements, Latency, Reactor, Shares};
+use crate::{
+    net::dns::LazyDnsResolver, task::registry::TaskRegistry, GlommioError, IoRequirements, Latency,
+    Reactor, Shares,
+};
 
 use super::{
     multitask, ExecutorQueues, Result, TaskQueue, TaskQueueHandle, UnobservedPanic, LOCAL_EX,
@@ -20,6 +23,7 @@ pub(crate) struct ExecutorContext {
     pub(super) tasks: Rc<TaskRegistry>,
     pub(super) id: usize,
     pub(super) reactor: Rc<Reactor>,
+    pub(super) dns: RefCell<LazyDnsResolver>,
     /// What a blocking closure's panic does when nobody awaits it.
     pub(super) on_unobserved_panic: UnobservedPanic,
 }
@@ -402,6 +406,7 @@ impl WeakExecutorContext {
             tasks: tasks.clone(),
             id: self.id,
             reactor: self.reactor.upgrade()?,
+            dns: RefCell::new(LazyDnsResolver::unavailable()),
             on_unobserved_panic: self.on_unobserved_panic.clone(),
         })
     }

@@ -11,7 +11,7 @@ use std::{
     fmt,
     future::Future,
     io, mem,
-    os::unix::io::RawFd,
+    os::unix::io::{AsRawFd, OwnedFd, RawFd},
     rc::Rc,
     sync::Arc,
     task::Waker,
@@ -22,7 +22,7 @@ use io_uring::CompletionStatus;
 use nix::sys::socket::{MsgFlags, SockaddrLike, SockaddrStorage};
 use smallvec::SmallVec;
 
-use crate::sys::source::NativePath;
+use crate::sys::source::{ConnectAddr, NativePath};
 use crate::{
     io::{FileScheduler, IoScheduler, ScheduledSource},
     sys::SockAddrStorage,
@@ -442,14 +442,34 @@ impl Reactor {
     }
 
     pub(crate) fn connect(&self, raw: RawFd, addr: impl SockaddrLike) -> Source {
-        let addr = unsafe { SockaddrStorage::from_raw(addr.as_ptr(), Some(addr.len())) }.unwrap();
-        let source = self.new_source(raw, SourceType::Connect(addr), None);
+        let source = self.new_source(raw, SourceType::Connect(None, ConnectAddr::new(addr)), None);
         self.sys.connect(&source);
         source
     }
 
-    pub(crate) fn connect_timeout(&self, raw: RawFd, addr: SockaddrStorage, d: Duration) -> Source {
-        let source = self.new_source(raw, SourceType::Connect(addr), None);
+    pub(crate) fn connect_owned(&self, fd: OwnedFd, addr: impl SockaddrLike) -> Source {
+        let raw = fd.as_raw_fd();
+        let source = self.new_source(
+            raw,
+            SourceType::Connect(Some(fd), ConnectAddr::new(addr)),
+            None,
+        );
+        self.sys.connect(&source);
+        source
+    }
+
+    pub(crate) fn connect_owned_timeout(
+        &self,
+        fd: OwnedFd,
+        addr: SockaddrStorage,
+        d: Duration,
+    ) -> Source {
+        let raw = fd.as_raw_fd();
+        let source = self.new_source(
+            raw,
+            SourceType::Connect(Some(fd), ConnectAddr::new(addr)),
+            None,
+        );
         source.set_timeout(d);
         self.sys.connect(&source);
         source

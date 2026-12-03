@@ -154,11 +154,8 @@ pub(crate) fn recvmsg_syscall<T: SockaddrLike>(
 mod dma_buffer;
 #[cfg(all(test, loom))]
 mod loom_tests;
-#[cfg_attr(loom, allow(dead_code))]
-mod membarrier;
 mod sync;
-pub(crate) use membarrier::initialize_strategy as initialize_membarrier_strategy;
-pub(crate) use membarrier::light as light_membarrier;
+pub(crate) use self::sync::fence;
 pub(crate) mod source;
 pub(crate) mod sysfs;
 mod uring;
@@ -167,6 +164,7 @@ pub use self::dma_buffer::DmaBuffer;
 use self::sync::{AtomicBool, Mutex};
 pub(crate) use self::{source::*, uring::*};
 use crate::error::{ExecutorErrorKind, GlommioError};
+use crossbeam::utils::CachePadded;
 use smallvec::SmallVec;
 use std::{convert::TryFrom, ops::Deref};
 
@@ -245,7 +243,10 @@ impl fmt::Debug for OsError {
 pub(crate) struct SleepNotifier {
     id: usize,
     eventfd: std::fs::File,
-    should_notify: AtomicBool,
+    /// Cache-line-padded away from `foreign_wakes_lock` so awake executors
+    /// checking `should_notify` from cross-thread notifiers stay in Shared
+    /// MESI state without false sharing.
+    should_notify: CachePadded<AtomicBool>,
     foreign_wakes: crossbeam::channel::Receiver<Waker>,
     waker_sender: crossbeam::channel::Sender<Waker>,
     foreign_wakes_closed: AtomicBool,
@@ -283,7 +284,7 @@ impl SleepNotifier {
         Ok(Arc::new(Self {
             eventfd,
             id,
-            should_notify: AtomicBool::new(false),
+            should_notify: CachePadded::new(AtomicBool::new(false)),
             waker_sender,
             foreign_wakes,
             foreign_wakes_closed: AtomicBool::new(false),
@@ -303,20 +304,24 @@ impl SleepNotifier {
 
     /// Wakes the owner if it is about to sleep, or always when `force`.
     ///
-    /// Callers publish their work first, with a store the owner drains after
-    /// its heavy barrier. The light barrier pairs with that: it keeps the
-    /// publish ahead of the look at `should_notify`, so either the owner sees
-    /// the work or this sees the owner going to sleep. It is a compiler fence
-    /// where the heavy barrier reaches every thread, and a full fence on the
-    /// fallback strategy, where it does not.
+    /// Callers publish their work first, with a `Release` store or mutex
+    /// unlock that the owner drains after its `SeqCst` fence in
+    /// [`Self::sleep_unless_woken`]. The symmetric `SeqCst` fence here keeps
+    /// the publish ahead of the load of `should_notify` in the C++20/Rust
+    /// total order, so either the owner's drain observes the work or this
+    /// load observes the owner going to sleep.
+    ///
+    /// Checking `should_notify.load(Relaxed)` before attempting the CAS keeps
+    /// the cache line in Shared MESI state whenever the target executor is
+    /// awake, avoiding RFO cache-line contention across shards.
     pub(crate) fn notify(&self, force: bool) {
-        membarrier::light();
-        if self
-            .should_notify
-            .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-            || force
-        {
+        self::sync::fence(Ordering::SeqCst);
+        let signaled = self.should_notify.load(Ordering::Relaxed)
+            && self
+                .should_notify
+                .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if signaled || force {
             self.signal();
         }
     }
@@ -341,11 +346,12 @@ impl SleepNotifier {
     /// The sender only errors out if the destination disconnected. That
     /// most likely happened because the remote executor already died, in which
     /// case they were no longer interested in this notification. But log.
+    ///
+    /// Dropping a waker can reenter this notifier, so the acceptance lock is
+    /// released before dropping a rejected waker.
     pub(crate) fn queue_waker(&self, waker: Waker, force_notify: bool) {
         let guard = self.foreign_wakes_lock.lock().unwrap();
         if !self.accepts_foreign_wakes() {
-            // Dropping a waker can reenter this notifier; never do so while
-            // holding the queue acceptance lock.
             drop(guard);
             drop(waker);
             return;
@@ -405,6 +411,10 @@ impl SleepNotifier {
     /// Lets foreign wakers know the owner is going to sleep, drains what they
     /// sent meanwhile, and sleeps only if that was nothing.
     ///
+    /// The `SeqCst` fence pairs with the symmetric `SeqCst` fence in
+    /// [`Self::notify`] and in unconnected shared-channel drops to establish
+    /// a Dekker store-load ordering without process-wide `sys_membarrier` IPIs.
+    ///
     /// Notification is turned off again on every way out, so a wake that
     /// arrives while the owner is awake does not write the eventfd. That is
     /// safe because the owner announces itself again before any later sleep.
@@ -414,7 +424,7 @@ impl SleepNotifier {
         sleep: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<usize> {
         self.prepare_to_sleep();
-        membarrier::heavy();
+        self::sync::fence(Ordering::SeqCst);
         let events = drain();
         let slept = if events == 0 { sleep() } else { Ok(()) };
         self.wake_up();

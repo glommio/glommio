@@ -12,7 +12,21 @@
 //! so that the earliest of them is found as cheaply as the earliest of all.
 
 use super::wheel::{Key, Millis, TimingWheel};
-use std::{task::Waker, time::Instant};
+use std::{
+    task::Waker,
+    time::{Duration, Instant},
+};
+
+/// Maximum time a wheel's `current_tick` may lag behind `now` while skipping
+/// `advance_to` on passes where no timer is due. Bounding the lag prevents
+/// `place_at` (`deadline - current_tick`) from drifting into coarser levels or
+/// the overflow map across long stretches of armed and cancelled timeouts.
+const DRIFT_GUARD: Duration = Duration::from_millis(256);
+
+/// Distance between an empty wheel's `last_advanced` and a newly inserted
+/// deadline past which `insert` without a caller-supplied `now` reads the
+/// clock once to catch `current_tick` up before placement.
+const EMPTY_INSERT_CATCHUP: Duration = Duration::from_secs(60);
 
 /// A registered timer: its handle in the wheel that holds it, and which
 /// wheel that is.
@@ -32,22 +46,139 @@ impl TimerId {
 
 type Wheel = TimingWheel<Waker, Millis>;
 
+/// A timing wheel paired with a lazily refreshed lower bound on its earliest
+/// live deadline.
+///
+/// Invariant: whenever [`Self::wheel`] is non-empty, [`Self::due`] is `Some(d)`
+/// with `d` no later than every live entry's deadline, even while
+/// [`Self::due_dirty`] is true. A removal that invalidates the tracked minimum
+/// marks [`Self::due_dirty`] in O(1); callers that only need to know whether
+/// anything is due now can still skip `advance_to` while `d > now`, while
+/// callers that need an up-to-date next expiry refresh once lazily.
+#[derive(Debug)]
+struct TrackedWheel {
+    wheel: Wheel,
+    due: Option<Instant>,
+    due_key: Option<Key>,
+    due_dirty: bool,
+}
+
+impl Default for TrackedWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrackedWheel {
+    fn new() -> Self {
+        Self {
+            wheel: TimingWheel::new(),
+            due: None,
+            due_key: None,
+            due_dirty: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn starting_at(start: Instant) -> Self {
+        Self {
+            wheel: TimingWheel::starting_at(start),
+            due: None,
+            due_key: None,
+            due_dirty: false,
+        }
+    }
+
+    fn insert(&mut self, now: Option<Instant>, expires_at: Instant, waker: Waker) -> Key {
+        if self.wheel.is_empty() {
+            let catchup_now = match now {
+                Some(now) if now > self.wheel.last_advanced() => Some(now),
+                Some(_) => None,
+                None if expires_at.saturating_duration_since(self.wheel.last_advanced())
+                    >= EMPTY_INSERT_CATCHUP =>
+                {
+                    let real_now = Instant::now();
+                    (real_now > self.wheel.last_advanced()).then_some(real_now)
+                }
+                None => None,
+            };
+            if let Some(catchup_now) = catchup_now {
+                self.wheel.advance_to(catchup_now);
+            }
+        }
+
+        let key = self.wheel.insert(expires_at, waker);
+        if self.due.is_none_or(|due| expires_at < due) {
+            self.due = Some(expires_at);
+            self.due_key = Some(key);
+            self.due_dirty = false;
+        }
+        key
+    }
+
+    fn remove(&mut self, key: Key) -> Option<Waker> {
+        let removed = self.wheel.remove(key)?;
+        if self.wheel.is_empty() {
+            self.due = None;
+            self.due_key = None;
+            self.due_dirty = false;
+        } else if self.due_key.is_none() || self.due_key == Some(key) {
+            self.due_key = None;
+            self.due_dirty = true;
+        }
+        Some(removed)
+    }
+
+    fn refresh_due(&mut self) {
+        if self.due_dirty {
+            self.due = self.wheel.next_expiry();
+            self.due_key = None;
+            self.due_dirty = false;
+        }
+    }
+
+    fn next_expiry(&mut self) -> Option<Instant> {
+        self.refresh_due();
+        self.due
+    }
+
+    /// Advances the wheel and drains expired wakers only when an entry may be
+    /// due or when `current_tick` has lagged behind `now` by [`DRIFT_GUARD`].
+    fn process_at(
+        &mut self,
+        now: Instant,
+        expired: &mut Vec<(Key, Waker)>,
+        wakers: &mut Vec<Waker>,
+    ) {
+        if self.wheel.is_empty() {
+            if now.saturating_duration_since(self.wheel.last_advanced()) >= DRIFT_GUARD {
+                self.wheel.advance_to(now);
+            }
+            return;
+        }
+        let is_due = self.due.is_some_and(|due| due <= now);
+        let drifted = now.saturating_duration_since(self.wheel.last_advanced()) >= DRIFT_GUARD;
+        if is_due || drifted {
+            self.wheel.advance_to(now);
+            self.wheel.drain_expired_into(expired);
+            if !expired.is_empty() {
+                wakers.extend(expired.drain(..).map(|(_, waker)| waker));
+            }
+            self.due = self.wheel.next_expiry();
+            self.due_key = None;
+            self.due_dirty = false;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ReactorTimers {
-    wheel: Wheel,
+    wheel: TrackedWheel,
 
     /// The timers registered from `Latency::Matters` queues. Built on the
     /// first such timer: an executor without one does not pay for a second
     /// wheel's slots.
-    latency: Option<Box<Wheel>>,
-
-    /// No later than the earliest timer in [`Self::latency`], and `None` when
-    /// it holds none. Advancing a wheel and asking it for its earliest entry
-    /// each cost hundreds of instructions, which the reactor would pay on
-    /// every pass, so the latency wheel is advanced and asked only once this
-    /// is due. A timer withdrawn before it is due leaves the bound early,
-    /// which costs at most a pass that finds nothing to do.
-    latency_due: Option<Instant>,
+    latency: Option<Box<TrackedWheel>>,
 
     /// Kept across polls so that draining a batch of expiries allocates
     /// nothing. Always empty between calls.
@@ -57,15 +188,14 @@ pub(crate) struct ReactorTimers {
 impl ReactorTimers {
     pub(crate) fn new() -> Self {
         Self {
-            wheel: TimingWheel::new(),
+            wheel: TrackedWheel::new(),
             latency: None,
-            latency_due: None,
             expired: Vec::new(),
         }
     }
 
-    /// The wheel that holds `id`, if it has been built.
-    fn wheel_of(&mut self, id: TimerId) -> Option<&mut Wheel> {
+    /// The tracked wheel that holds `id`, if it has been built.
+    fn tracked_wheel_of(&mut self, id: TimerId) -> Option<&mut TrackedWheel> {
         if id.latency {
             self.latency.as_deref_mut()
         } else {
@@ -77,17 +207,36 @@ impl ReactorTimers {
     /// times the timer cascades. `latency` says the timer was registered from
     /// a `Latency::Matters` queue.
     pub(crate) fn insert(&mut self, expires_at: Instant, waker: Waker, latency: bool) -> TimerId {
-        let wheel = if latency {
-            self.latency_due = Some(
-                self.latency_due
-                    .map_or(expires_at, |due| due.min(expires_at)),
-            );
+        self.insert_inner(None, expires_at, waker, latency)
+    }
+
+    /// Like [`Self::insert`], reusing a clock reading `now` already taken by
+    /// the caller so an empty wheel catches up in O(1) without a second clock
+    /// read.
+    pub(crate) fn insert_at(
+        &mut self,
+        now: Instant,
+        expires_at: Instant,
+        waker: Waker,
+        latency: bool,
+    ) -> TimerId {
+        self.insert_inner(Some(now), expires_at, waker, latency)
+    }
+
+    fn insert_inner(
+        &mut self,
+        now: Option<Instant>,
+        expires_at: Instant,
+        waker: Waker,
+        latency: bool,
+    ) -> TimerId {
+        let tracked = if latency {
             self.latency.get_or_insert_with(Box::default)
         } else {
             &mut self.wheel
         };
         TimerId {
-            key: wheel.insert(expires_at, waker),
+            key: tracked.insert(now, expires_at, waker),
             latency,
         }
     }
@@ -95,12 +244,7 @@ impl ReactorTimers {
     /// Withdraw a timer, handing back its waker. `None` if it has already
     /// fired.
     pub(crate) fn remove(&mut self, id: TimerId) -> Option<Waker> {
-        let wheel = self.wheel_of(id)?;
-        let removed = wheel.remove(id.key);
-        if id.latency && wheel.is_empty() {
-            self.latency_due = None;
-        }
-        removed
+        self.tracked_wheel_of(id)?.remove(id.key)
     }
 
     /// Points a registered timer at `waker`.
@@ -111,7 +255,7 @@ impl ReactorTimers {
     /// displaced waker is handed back rather than dropped here, since dropping
     /// a task's last waker can run code that reaches for these timers.
     pub(crate) fn update_waker(&mut self, id: TimerId, waker: &Waker) -> Option<Option<Waker>> {
-        let current = self.wheel_of(id)?.get_mut(id.key)?;
+        let current = self.tracked_wheel_of(id)?.wheel.get_mut(id.key)?;
         if current.will_wake(waker) {
             return Some(None);
         }
@@ -121,13 +265,15 @@ impl ReactorTimers {
     /// Whether a handle still names a live timer.
     pub(crate) fn contains(&self, id: TimerId) -> bool {
         if id.latency {
-            self.latency.as_ref().is_some_and(|w| w.contains(id.key))
+            self.latency
+                .as_ref()
+                .is_some_and(|w| w.wheel.contains(id.key))
         } else {
-            self.wheel.contains(id.key)
+            self.wheel.wheel.contains(id.key)
         }
     }
 
-    /// Expire what is due, hand back the wakers, and say when to wake next.
+    /// Expire what is due and hand back the wakers.
     ///
     /// Wakers are returned rather than woken here. The caller holds a
     /// `RefMut` on the reactor's timers for the duration of this call, and
@@ -136,42 +282,52 @@ impl ReactorTimers {
     ///
     /// The latency timers are drained first, so that of the queues woken
     /// together, a latency queue enters the run queue first.
+    #[cfg(test)]
     pub(crate) fn process_timers(&mut self, wakers: &mut Vec<Waker>) {
+        if self.is_empty() {
+            return;
+        }
         self.process_timers_at(Instant::now(), wakers);
     }
 
     /// [`Self::process_timers`], as of `now`.
-    fn process_timers_at(&mut self, now: Instant, wakers: &mut Vec<Waker>) {
+    pub(crate) fn process_timers_at(&mut self, now: Instant, wakers: &mut Vec<Waker>) {
         if let Some(latency) = self.latency.as_deref_mut() {
-            if self.latency_due.is_some_and(|due| due <= now) {
-                Self::expire(latency, now, &mut self.expired, wakers);
-                self.latency_due = latency.next_expiry();
-            }
+            latency.process_at(now, &mut self.expired, wakers);
         }
-        Self::expire(&mut self.wheel, now, &mut self.expired, wakers);
+        self.wheel.process_at(now, &mut self.expired, wakers);
     }
 
-    /// Advances `wheel` to `now` and hands back the wakers of what came due.
-    fn expire(
-        wheel: &mut Wheel,
-        now: Instant,
-        expired: &mut Vec<(Key, Waker)>,
-        wakers: &mut Vec<Waker>,
-    ) {
-        wheel.advance_to(now);
-        wheel.drain_expired_into(expired);
-        if !expired.is_empty() {
-            wakers.extend(expired.drain(..).map(|(_, waker)| waker));
+    /// When the earliest timer registered from a `Latency::Matters` queue is
+    /// due, or `None` when there is none.
+    ///
+    /// Recomputes lazily once after the earliest tracked latency timer is
+    /// withdrawn so a cancelled deadline never pins the bound or triggers a
+    /// spurious latency-ring timeout.
+    pub(crate) fn next_latency_expiry(&mut self) -> Option<Instant> {
+        self.latency
+            .as_deref_mut()
+            .and_then(TrackedWheel::next_expiry)
+    }
+
+    /// When the next armed timer (plain or latency) is due, or `None` when
+    /// none are armed.
+    ///
+    /// Called lazily only when the reactor is about to sleep, so busy passes
+    /// never pay for querying the plain wheel.
+    pub(crate) fn next_expiry(&mut self) -> Option<Instant> {
+        let latency = self.next_latency_expiry();
+        let plain = self.wheel.next_expiry();
+        match (plain, latency) {
+            (Some(plain), Some(latency)) => Some(plain.min(latency)),
+            (plain, latency) => plain.or(latency),
         }
     }
 
     /// When the next armed timer is due, and when the next latency timer is,
     /// each `None` when there is none.
-    ///
-    /// Separate from [`Self::process_timers`] because the spinning poll path
-    /// wakes what is due without caring when the next one is. Asked together
-    /// so that a pass reads the latency wheel once.
-    pub(crate) fn next_expiries(&self) -> (Option<Instant>, Option<Instant>) {
+    #[cfg(test)]
+    pub(crate) fn next_expiries(&mut self) -> (Option<Instant>, Option<Instant>) {
         let latency = self.next_latency_expiry();
         let next = match (self.wheel.next_expiry(), latency) {
             (Some(plain), Some(latency)) => Some(plain.min(latency)),
@@ -182,26 +338,17 @@ impl ReactorTimers {
 
     /// The delay until the next armed timer, or `None` when none are.
     #[cfg(test)]
-    fn next_timer(&self) -> Option<std::time::Duration> {
+    fn next_timer(&mut self) -> Option<std::time::Duration> {
         self.next_expiries()
             .0
             .map(|expires_at| expires_at.saturating_duration_since(Instant::now()))
     }
 
-    /// When the earliest timer registered from a `Latency::Matters` queue is
-    /// due, or `None` when there is none.
-    ///
-    /// Never later than the truth, and early only by a timer withdrawn since.
-    fn next_latency_expiry(&self) -> Option<Instant> {
-        self.latency_due
-    }
-
     #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
-        self.wheel.len() + self.latency.as_ref().map_or(0, |wheel| wheel.len())
+        self.wheel.wheel.len() + self.latency.as_ref().map_or(0, |w| w.wheel.len())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -393,5 +540,113 @@ mod tests {
         timers.process_timers(&mut wakers);
         wakers.into_iter().for_each(Waker::wake);
         assert_eq!(*log.lock().unwrap(), [1, 0, 2]);
+    }
+
+    /// Regression test: withdrawing the earliest latency timer while later
+    /// latency timers remain must invalidate the cached `latency_due` bound
+    /// and recompute it lazily, rather than pinning `latency_due` at the
+    /// cancelled deadline until that stale instant arrives.
+    #[test]
+    fn cancelling_earliest_latency_timer_advances_latency_due() {
+        let start = Instant::now();
+        let mut timers = ReactorTimers {
+            wheel: TrackedWheel::starting_at(start),
+            latency: Some(Box::new(TrackedWheel::starting_at(start))),
+            expired: Vec::new(),
+        };
+
+        let early_due = start + Duration::from_secs(30);
+        let late_due = start + Duration::from_secs(90);
+
+        let early = timers.insert_at(start, early_due, dummy_waker(), true);
+        let late = timers.insert_at(start, late_due, dummy_waker(), true);
+        assert_eq!(timers.next_latency_expiry(), Some(early_due));
+
+        assert!(timers.remove(early).is_some());
+        let refreshed = timers
+            .next_latency_expiry()
+            .expect("late latency timer is still armed");
+        assert!(
+            refreshed > early_due && refreshed <= late_due,
+            "stale cancelled deadline pinned latency_due: refreshed={:?} early={:?} late={:?}",
+            refreshed.duration_since(start),
+            early_due.duration_since(start),
+            late_due.duration_since(start),
+        );
+
+        let sooner = start + Duration::from_secs(5);
+        let sooner_id = timers.insert_at(start, sooner, dummy_waker(), true);
+        assert_eq!(timers.next_latency_expiry(), Some(sooner));
+        assert!(timers.remove(late).is_some());
+        assert_eq!(
+            timers.next_latency_expiry(),
+            Some(sooner),
+            "removing a non-earliest timer must keep the tracked earliest intact"
+        );
+        assert!(timers.remove(sooner_id).is_some());
+        assert_eq!(timers.next_latency_expiry(), None);
+    }
+
+    /// Regression/design guard: skipping `advance_to` while timers remain far
+    /// in the future must still advance `current_tick` periodically (drift
+    /// guard) and catch empty wheels up on insert, so hours of armed and
+    /// cancelled 30 s RPC timeouts never push placements past the wheel's
+    /// 18.6-hour reach into the overflow `BTreeMap`.
+    #[test]
+    fn drift_guard_prevents_wheel_cursor_from_falling_behind_over_hours() {
+        let start = Instant::now();
+        let mut timers = ReactorTimers {
+            wheel: TrackedWheel::starting_at(start),
+            latency: Some(Box::new(TrackedWheel::starting_at(start))),
+            expired: Vec::new(),
+        };
+        let mut wakers = Vec::new();
+        let mut now = start;
+
+        let mut plain_live =
+            timers.insert_at(now, now + Duration::from_secs(30), dummy_waker(), false);
+        let mut lat_live =
+            timers.insert_at(now, now + Duration::from_secs(30), dummy_waker(), true);
+
+        for _ in 0..2000 {
+            now += Duration::from_secs(36);
+            let next_plain =
+                timers.insert_at(now, now + Duration::from_secs(30), dummy_waker(), false);
+            let next_lat =
+                timers.insert_at(now, now + Duration::from_secs(30), dummy_waker(), true);
+            assert!(timers.remove(plain_live).is_some());
+            assert!(timers.remove(lat_live).is_some());
+            plain_live = next_plain;
+            lat_live = next_lat;
+
+            timers.process_timers_at(now, &mut wakers);
+            assert!(wakers.is_empty(), "future 30 s timers must not fire early");
+        }
+
+        assert!(
+            now.duration_since(timers.wheel.wheel.current_time())
+                <= DRIFT_GUARD + Duration::from_millis(2),
+            "plain wheel drifted behind now by {:?}",
+            now.duration_since(timers.wheel.wheel.current_time())
+        );
+        let lat_wheel = &timers.latency.as_ref().unwrap().wheel;
+        assert!(
+            now.duration_since(lat_wheel.current_time()) <= DRIFT_GUARD + Duration::from_millis(2),
+            "latency wheel drifted behind now by {:?}",
+            now.duration_since(lat_wheel.current_time())
+        );
+
+        assert!(timers.remove(plain_live).is_some());
+        assert!(timers.remove(lat_live).is_some());
+        assert!(timers.is_empty());
+
+        let later = now + Duration::from_secs(24 * 3600);
+        let after_idle =
+            timers.insert_at(later, later + Duration::from_secs(30), dummy_waker(), false);
+        assert!(
+            later.duration_since(timers.wheel.wheel.current_time()) <= Duration::from_millis(2),
+            "empty wheel did not catch up on insert_at"
+        );
+        assert!(timers.remove(after_idle).is_some());
     }
 }

@@ -37,10 +37,23 @@ struct Inner {
 }
 
 impl Inner {
+    fn new(when: Option<Instant>) -> Self {
+        let reactor = crate::executor().reactor();
+        Inner {
+            id: None,
+            when,
+            parked: None,
+            reactor: Rc::downgrade(&reactor),
+        }
+    }
+
     /// Deregisters the timer from the reactor, updates the deadline, and
     /// re-registers the timer with the new deadline. `None` is a deadline
     /// that never comes.
-    fn reset(&mut self, when: Option<Instant>) {
+    ///
+    /// Reuses `now` when the caller already read the clock so an empty wheel
+    /// catches up in O(1) without a second clock read.
+    fn reset(&mut self, now: Option<Instant>, when: Option<Instant>) {
         let mut waker = self.parked.take();
         if let Some(id) = self.id.take() {
             waker = self.reactor.upgrade().unwrap().remove_timer(id).or(waker);
@@ -51,11 +64,90 @@ impl Inner {
         if let Some(waker) = waker {
             match self.when {
                 Some(when) => {
-                    self.id = Some(self.reactor.upgrade().unwrap().insert_timer(when, waker));
+                    let reactor = self.reactor.upgrade().unwrap();
+                    self.id = Some(match now {
+                        Some(now) => reactor.insert_timer_at(now, when, waker),
+                        None => reactor.insert_timer(when, waker),
+                    });
                 }
                 None => self.parked = Some(waker),
             }
         }
+    }
+
+    /// Detaches any parked or registered waker without dropping it so callers
+    /// that hold a `RefCell` borrow release it before dropping the waker.
+    fn deregister(&mut self) -> (Option<Waker>, Option<Waker>) {
+        let parked = self.parked.take();
+        let registered = self
+            .id
+            .take()
+            .and_then(|id| self.reactor.upgrade()?.remove_timer(id));
+        (parked, registered)
+    }
+
+    /// Polls this timer, returning any removed or displaced waker for the
+    /// caller to drop after releasing any surrounding `RefCell` borrow.
+    fn poll_inner(&mut self, cx: &mut Context<'_>) -> (Poll<Instant>, Option<Waker>) {
+        let Some(when) = self.when else {
+            let replaced = self.parked.replace(cx.waker().clone());
+            return (Poll::Pending, replaced);
+        };
+        let now = Instant::now();
+        if now >= when {
+            let removed = self
+                .id
+                .take()
+                .and_then(|id| self.reactor.upgrade().unwrap().remove_timer(id));
+            (Poll::Ready(when), removed)
+        } else {
+            let reactor = self.reactor.upgrade().unwrap();
+            if let Some(id) = self.id.take() {
+                if let Some(displaced) = reactor.update_timer_waker(id, cx.waker()) {
+                    self.id = Some(id);
+                    return (Poll::Pending, displaced);
+                }
+            }
+            self.id = Some(reactor.insert_timer_at(now, when, cx.waker().clone()));
+            (Poll::Pending, None)
+        }
+    }
+}
+
+/// Shared timer future used exclusively by [`TimerActionOnce`], which needs
+/// concurrent handle access for [`TimerActionOnce::rearm_in`],
+/// [`TimerActionOnce::rearm_at`], and [`TimerActionOnce::destroy`].
+#[derive(Debug)]
+struct SharedTimer {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl SharedTimer {
+    fn new(when: Option<Instant>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(Inner::new(when))),
+        }
+    }
+}
+
+impl Drop for SharedTimer {
+    fn drop(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        let dropped = inner.deregister();
+        drop(inner);
+        drop(dropped);
+    }
+}
+
+impl Future for SharedTimer {
+    type Output = Instant;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut inner = self.inner.borrow_mut();
+        let (poll, dropped) = inner.poll_inner(cx);
+        drop(inner);
+        drop(dropped);
+        poll
     }
 }
 
@@ -94,7 +186,7 @@ impl Inner {
 /// [`TimerActionOnce`]: struct.TimerActionOnce.html
 #[derive(Debug)]
 pub struct Timer {
-    inner: Rc<RefCell<Inner>>,
+    inner: Inner,
 }
 
 impl Timer {
@@ -138,14 +230,8 @@ impl Timer {
     }
 
     fn with_deadline(when: Option<Instant>) -> Timer {
-        let reactor = crate::executor().reactor();
         Timer {
-            inner: Rc::new(RefCell::new(Inner {
-                id: None,
-                when,
-                parked: None,
-                reactor: Rc::downgrade(&reactor),
-            })),
+            inner: Inner::new(when),
         }
     }
 
@@ -171,7 +257,7 @@ impl Timer {
     /// });
     /// ```
     pub fn deadline(&self) -> Option<Instant> {
-        self.inner.borrow().when
+        self.inner.when
     }
 
     /// Resets the timer to expire after the new duration of time.
@@ -194,8 +280,8 @@ impl Timer {
     /// });
     /// ```
     pub fn reset(&mut self, dur: Duration) {
-        let mut inner = self.inner.borrow_mut();
-        inner.reset(Instant::now().checked_add(dur));
+        let now = Instant::now();
+        self.inner.reset(Some(now), now.checked_add(dur));
     }
 
     /// Resets the timer to expire at the given instant.
@@ -219,57 +305,24 @@ impl Timer {
     /// });
     /// ```
     pub fn reset_at(&mut self, when: Instant) {
-        let mut inner = self.inner.borrow_mut();
-        inner.reset(Some(when));
+        self.inner.reset(None, Some(when));
     }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        let parked = inner.parked.take();
-        let registered = inner
-            .id
-            .take()
-            .and_then(|id| inner.reactor.upgrade()?.remove_timer(id));
-        drop(inner);
-        drop((parked, registered));
+        let dropped = self.inner.deregister();
+        drop(dropped);
     }
 }
 
 impl Future for Timer {
     type Output = Instant;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut inner = self.inner.borrow_mut();
-
-        let Some(when) = inner.when else {
-            let replaced = inner.parked.replace(cx.waker().clone());
-            drop(inner);
-            drop(replaced);
-            return Poll::Pending;
-        };
-        if Instant::now() >= when {
-            let removed = inner
-                .id
-                .take()
-                .and_then(|id| inner.reactor.upgrade().unwrap().remove_timer(id));
-            drop(inner);
-            drop(removed);
-            Poll::Ready(when)
-        } else {
-            let reactor = inner.reactor.upgrade().unwrap();
-            if let Some(id) = inner.id.take() {
-                if let Some(displaced) = reactor.update_timer_waker(id, cx.waker()) {
-                    inner.id = Some(id);
-                    drop(inner);
-                    drop(displaced);
-                    return Poll::Pending;
-                }
-            }
-            inner.id = Some(reactor.insert_timer(when, cx.waker().clone()));
-            Poll::Pending
-        }
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let (poll, dropped) = self.inner.poll_inner(cx);
+        drop(dropped);
+        poll
     }
 }
 
@@ -392,17 +445,18 @@ impl<T: 'static> TimerActionOnce<T> {
         action: impl Future<Output = T> + 'static,
         tq: TaskQueueHandle,
     ) -> Result<TimerActionOnce<T>> {
-        Self::spawn_after(Timer::new(when), action, tq)
+        Self::spawn_after(Instant::now().checked_add(when), action, tq)
     }
 
-    /// Spawns `action` into `tq` behind `timer`, which already holds the
-    /// deadline, so the clock is read at most once.
+    /// Spawns `action` into `tq` behind a [`SharedTimer`] holding `when`, so
+    /// the clock is read at most once and the handle can rearm or destroy it.
     fn spawn_after(
-        timer: Timer,
+        when: Option<Instant>,
         action: impl Future<Output = T> + 'static,
         tq: TaskQueueHandle,
     ) -> Result<TimerActionOnce<T>> {
         let reactor = crate::executor().reactor();
+        let timer = SharedTimer::new(when);
         let inner = timer.inner.clone();
 
         let task = crate::spawn_local_into(
@@ -499,7 +553,7 @@ impl<T: 'static> TimerActionOnce<T> {
         action: impl Future<Output = T> + 'static,
         tq: TaskQueueHandle,
     ) -> Result<TimerActionOnce<T>> {
-        Self::spawn_after(Timer::at(when), action, tq)
+        Self::spawn_after(Some(when), action, tq)
     }
 
     /// Cancel an existing [`TimerActionOnce`] and waits for it to return
@@ -619,8 +673,9 @@ impl<T: 'static> TimerActionOnce<T> {
     /// [`TimerActionOnce`]: struct.TimerActionOnce.html
     /// [`Duration`]: https://doc.rust-lang.org/std/time/struct.Duration.html
     pub fn rearm_in(&self, dur: Duration) {
+        let now = Instant::now();
         let mut inner = self.inner.borrow_mut();
-        inner.reset(Instant::now().checked_add(dur));
+        inner.reset(Some(now), now.checked_add(dur));
     }
 
     /// Rearm a [`TimerActionOnce`], so it fires at the specified [`Instant`]
@@ -644,7 +699,7 @@ impl<T: 'static> TimerActionOnce<T> {
     /// [`TimerActionOnce`]: struct.TimerActionOnce.html
     /// [`Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html
     pub fn rearm_at(&self, when: Instant) {
-        self.inner.borrow_mut().reset(Some(when));
+        self.inner.borrow_mut().reset(None, Some(when));
     }
 }
 
@@ -869,16 +924,16 @@ mod test {
             let (_, waker) = counting_waker();
             let mut cx = Context::from_waker(&waker);
             assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
-            let armed = timer.inner.borrow().id;
+            let armed = timer.inner.id;
             assert!(armed.is_some());
 
             assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
-            assert_eq!(timer.inner.borrow().id, armed);
+            assert_eq!(timer.inner.id, armed);
 
             let (_, other) = counting_waker();
             let mut cx = Context::from_waker(&other);
             assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
-            assert_eq!(timer.inner.borrow().id, armed);
+            assert_eq!(timer.inner.id, armed);
         });
     }
 
@@ -1004,11 +1059,7 @@ mod test {
             let mut timer = Timer::new(Duration::MAX);
             assert!(futures::poll!(&mut timer).is_pending());
             timer.reset(Duration::from_secs(60));
-            let registered = timer
-                .inner
-                .borrow()
-                .id
-                .expect("the reset registered nothing");
+            let registered = timer.inner.id.expect("the reset registered nothing");
             assert!(crate::executor().reactor().timer_exists(registered));
             drop(timer);
             assert!(!crate::executor().reactor().timer_exists(registered));
@@ -1041,11 +1092,13 @@ mod test {
     fn dropping_a_forever_timer_releases_its_waker() {
         test_executor!(async move {
             let mut timer = Timer::new(Duration::MAX);
-            let inner = timer.inner.clone();
-            assert!(futures::poll!(&mut timer).is_pending());
-            assert!(inner.borrow().parked.is_some());
+            let (count, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
+            drop(waker);
+            assert_eq!(std::sync::Arc::strong_count(&count), 2);
             drop(timer);
-            assert!(inner.borrow().parked.is_none());
+            assert_eq!(std::sync::Arc::strong_count(&count), 1);
         });
     }
 
@@ -1160,7 +1213,7 @@ mod test {
     #[test]
     fn a_ready_timer_drops_its_registered_waker_outside_the_borrow() {
         test_executor!(async move {
-            let mut timer = Timer::new(Duration::from_millis(5));
+            let mut timer = SharedTimer::new(Instant::now().checked_add(Duration::from_millis(5)));
             HOOKED.with(|hooked| *hooked.borrow_mut() = Some(timer.inner.clone()));
             let hook = futures::task::waker(std::sync::Arc::new(BorrowOnDrop));
             assert!(Pin::new(&mut timer)
@@ -1177,7 +1230,7 @@ mod test {
     #[test]
     fn a_replaced_parked_waker_drops_outside_the_borrow() {
         test_executor!(async move {
-            let mut timer = Timer::new(Duration::MAX);
+            let mut timer = SharedTimer::new(None);
             HOOKED.with(|hooked| *hooked.borrow_mut() = Some(timer.inner.clone()));
             let hook = futures::task::waker(std::sync::Arc::new(BorrowOnDrop));
             let mut cx = Context::from_waker(&hook);
@@ -1603,16 +1656,13 @@ mod test {
     }
 
     rusty_fork_test! {
-        /// The first timer of a process sleeps for its duration, without
-        /// paying for the executor's `membarrier` registration, which took
-        /// 30-80ms when it waited for the first sleep. Building the executor
-        /// registers instead.
+        /// The first timer of a process sleeps for its duration, and neither
+        /// `early_init()`, building the executor, nor parking on a timer
+        /// registers `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` (eliminating
+        /// the 30-80ms startup IPI and per-park `sys_membarrier` IPIs).
         ///
-        /// Forked, because registration is per process and any earlier
-        /// executor in the test binary would already have done it. The
-        /// registration is asked of the kernel rather than read off a clock:
-        /// a loaded machine delays a 3ms timer by as much as registering
-        /// costs, so a bound on the elapsed time measured the load.
+        /// Forked, because membarrier registration is per process and any
+        /// earlier code in the test binary would pollute the probe.
         #[test]
         fn first_timer_finishes_with_expected_duration() {
             let before = membarrier_registered();
@@ -1621,16 +1671,10 @@ mod test {
                 Some(true),
                 "a fresh process is registered already, so this cannot see who registers it"
             );
+            crate::early_init();
             let local_ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
                 .make()
                 .unwrap();
-            if before.is_some() {
-                assert_eq!(
-                    membarrier_registered(),
-                    Some(true),
-                    "the executor left its membarrier registration to the first sleep"
-                );
-            }
             local_ex.run(async {
                 let start = Instant::now();
                 Timer::new(Duration::from_millis(3)).await;
@@ -1640,6 +1684,89 @@ mod test {
                     "Timer expired too soon: {elapsed:?}"
                 );
             });
+            assert_ne!(
+                membarrier_registered(),
+                Some(true),
+                "glommio must not register private expedited membarrier"
+            );
         }
+    }
+
+    /// Stage 2 probe #4: verifies `Timer` stores `Inner` inline with no
+    /// `Rc<RefCell<_>>` heap indirection, and that arming and cancelling 1000
+    /// concurrent 30 s RPC timers across reactor passes on both plain and
+    /// `Latency::Matters` queues triggers zero `main_ring` `io_uring_enter`
+    /// syscalls and arms zero `latency_timer_src` timeouts.
+    #[test]
+    fn concurrent_30s_rpc_timers_are_inline_and_avoid_main_ring_and_latency_timer_syscalls() {
+        assert_eq!(
+            std::mem::size_of::<Timer>(),
+            std::mem::size_of::<Inner>(),
+            "Timer must store Inner inline without Rc<RefCell<_>> indirection"
+        );
+        assert!(
+            std::mem::size_of::<Timer>() <= 64,
+            "inline Timer grew unexpectedly large: {} bytes",
+            std::mem::size_of::<Timer>()
+        );
+
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        ex.run(async {
+            let latency_tq = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::Matters(Duration::from_millis(10)),
+                "rpc_latency",
+            );
+            crate::executor()
+                .reactor()
+                .react(|| Some(Duration::from_millis(10)), false)
+                .unwrap();
+
+            for tq in [crate::executor().current_task_queue(), latency_tq] {
+                crate::spawn_local_into(
+                    async move {
+                        let reactor = crate::executor().reactor();
+                        let waker = Waker::noop().clone();
+                        let mut cx = Context::from_waker(&waker);
+
+                        let mut timers: Vec<Timer> = (0..1000)
+                            .map(|_| Timer::new(Duration::from_secs(30)))
+                            .collect();
+                        for t in &mut timers {
+                            assert!(Pin::new(t).poll(&mut cx).is_pending());
+                        }
+                        reactor
+                            .react(|| Some(Duration::from_millis(10)), false)
+                            .unwrap();
+
+                        let enters_before = reactor.sys.main_ring_enter_count();
+                        for _ in 0..8 {
+                            for timer in timers.iter_mut().take(100) {
+                                *timer = Timer::new(Duration::from_secs(30));
+                                assert!(Pin::new(timer).poll(&mut cx).is_pending());
+                            }
+                            reactor
+                                .react(|| Some(Duration::from_millis(10)), false)
+                                .unwrap();
+                            assert!(
+                                !reactor.sys.has_armed_latency_timer(),
+                                "30 s RPC timers must not arm a latency-ring timeout"
+                            );
+                        }
+                        let enters_after = reactor.sys.main_ring_enter_count();
+                        assert_eq!(
+                            enters_after, enters_before,
+                            "expected zero main_ring io_uring_enter syscalls across RPC timer churn"
+                        );
+                        drop(timers);
+                    },
+                    tq,
+                )
+                .unwrap()
+                .await;
+            }
+        });
     }
 }

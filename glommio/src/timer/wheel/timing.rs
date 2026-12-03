@@ -540,6 +540,13 @@ impl<T, P: Policy> TimingWheel<T, P> {
             .as_millis()
             .min(u64::MAX as u128) as u64;
 
+        if self.is_empty() {
+            if target > self.current_tick {
+                self.current_tick = target;
+            }
+            return;
+        }
+
         while self.current_tick < target {
             match self.next_work_tick(target) {
                 Some(tick) => {

@@ -2521,6 +2521,22 @@ async fn udp_connect_via<A: ToSocketAddrs>(sock: &UdpSocket, addr: A) -> glommio
     sock.connect(addr).await
 }
 
+async fn verify_udp_connect_via<A: ToSocketAddrs>(
+    udp_recv: &UdpSocket,
+    expected_peer: SocketAddr,
+    addr: A,
+    payload: &[u8],
+) {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_connect_via(&sender, addr).await.unwrap();
+    assert_eq!(sender.peer_addr().unwrap(), expected_peer);
+    assert_eq!(sender.send(payload).await.unwrap(), payload.len());
+    let mut buf = [0u8; 16];
+    let (n, from) = udp_recv.recv_from(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], payload);
+    assert_eq!(from, sender.local_addr().unwrap());
+}
+
 async fn udp_send_to_via<A: ToSocketAddrs>(
     sock: &UdpSocket,
     buf: &[u8],
@@ -2568,20 +2584,15 @@ fn generic_to_socket_addrs_forwarding() {
         let udp_str = format!("127.0.0.1:{udp_port}");
         let udp_host = String::from("127.0.0.1");
         let udp_slice: &[SocketAddr] = &[udp_addr];
-        let udp_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 
-        udp_connect_via(&udp_sender, udp_addr).await.unwrap();
-        udp_connect_via(&udp_sender, udp_str.as_str())
-            .await
-            .unwrap();
-        udp_connect_via(&udp_sender, udp_str.clone()).await.unwrap();
-        udp_connect_via(&udp_sender, (&udp_host, udp_port))
-            .await
-            .unwrap();
-        udp_connect_via(&udp_sender, (udp_host.clone(), udp_port))
-            .await
-            .unwrap();
-        udp_connect_via(&udp_sender, udp_slice).await.unwrap();
+        verify_udp_connect_via(&udp_recv, udp_addr, udp_addr, b"c1").await;
+        verify_udp_connect_via(&udp_recv, udp_addr, udp_str.as_str(), b"c2").await;
+        verify_udp_connect_via(&udp_recv, udp_addr, udp_str.clone(), b"c3").await;
+        verify_udp_connect_via(&udp_recv, udp_addr, (&udp_host, udp_port), b"c4").await;
+        verify_udp_connect_via(&udp_recv, udp_addr, (udp_host.clone(), udp_port), b"c5").await;
+        verify_udp_connect_via(&udp_recv, udp_addr, udp_slice, b"c6").await;
+
+        let udp_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 
         assert_eq!(
             udp_send_to_via(&udp_sender, b"u1", udp_addr).await.unwrap(),

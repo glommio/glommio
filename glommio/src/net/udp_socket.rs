@@ -38,14 +38,17 @@ pub struct UdpSocket {
     /// the previous peer in place, so this stays set on error. Any polled
     /// `connect` attempt to port 0 conservatively clears this flag before
     /// submitting the operation (so cancelling mid-flight never leaves stale
-    /// `connected == true` state) and does not set it back on success, since
-    /// the kernel disconnects the socket and reports no peer for it; if a
-    /// port-0 `connect` fails without disconnecting the prior peer, the next
-    /// `recv` or `peek` re-checks `getpeername` once and restores it. An
-    /// unconnected answer is not kept, since the socket may be connected
-    /// later through its descriptor. A disconnect made directly through the
-    /// raw descriptor (`connect` with `AF_UNSPEC`) is not seen: `recv` then
-    /// takes datagrams from any sender.
+    /// `connected == true` state) and unconditionally writes `port != 0` on
+    /// `Ok(_)` completion (closing the race where a sibling `recv`/`peek`
+    /// calls `getpeername` while the port-0 `connect` is in flight and
+    /// re-sets `connected = true`), since clearing the remote port makes
+    /// `getpeername` report `ENOTCONN` (even though Linux may retain the
+    /// remote IP receive filter); if a port-0 `connect` fails without
+    /// clearing the prior peer port, the next `recv` or `peek` re-checks
+    /// `getpeername` once and restores it. An unconnected answer is not
+    /// kept, since the socket may be connected later through its descriptor.
+    /// A disconnect made directly through the raw descriptor (`connect` with
+    /// `AF_UNSPEC`) is not seen: `recv` then takes datagrams from any sender.
     connected: Cell<bool>,
 }
 
@@ -141,9 +144,7 @@ impl Future for UdpConnectFuture<'_> {
                 port_nonzero,
             } => match ready!(source.poll_collect_rw(cx)) {
                 Ok(_) => {
-                    if *port_nonzero {
-                        socket.connected.set(true);
-                    }
+                    socket.connected.set(*port_nonzero);
                     Poll::Ready(Ok(()))
                 }
                 Err(err) => Poll::Ready(Err(err.into())),
@@ -266,10 +267,13 @@ impl UdpSocket {
     /// is returned. If `addr` yields no addresses, an
     /// [`io::ErrorKind::InvalidInput`] error is returned.
     ///
-    /// Connecting to port `0` disconnects an already-connected UDP socket on
-    /// Linux and leaves no peer associated with the socket, so subsequent
-    /// [`recv`] and [`peek`](UdpSocket::peek) calls fail with `ENOTCONN`
-    /// until the socket is connected to a non-zero port again.
+    /// Connecting to port `0` clears the remote port on Linux so
+    /// [`peer_addr`](UdpSocket::peer_addr), [`recv`], and
+    /// [`peek`](UdpSocket::peek) fail with `ENOTCONN` until the socket is
+    /// connected to a non-zero port again; however, on Linux the kernel may
+    /// retain the remote IP address as a receive filter on the socket (only a
+    /// raw `connect` with `AF_UNSPEC` dissolves the remote IP association
+    /// completely).
     ///
     /// # Examples
     ///
@@ -347,9 +351,7 @@ impl UdpSocket {
             let source = self.start_connect_source(addr);
             match source.collect_rw().await {
                 Ok(_) => {
-                    if addr.port() != 0 {
-                        self.connected.set(true);
-                    }
+                    self.connected.set(addr.port() != 0);
                     return Ok(());
                 }
                 Err(err) => {
@@ -929,7 +931,7 @@ impl UdpSocket {
         buf: &'a [u8],
         addr: A,
     ) -> UdpSendToFuture<'a> {
-        let target = dns::resolve_addrs(&addr).into_connect_target();
+        let target = dns::resolve_first_addr(&addr).into_connect_target();
         drop(addr);
 
         match target {
@@ -1789,6 +1791,21 @@ mod tests {
     /// Lowers the process's soft `RLIMIT_NOFILE` so that exactly `spare`
     /// lowest-numbered file descriptor slots remain available above the
     /// currently open descriptors.
+    ///
+    /// SAFETY:
+    /// - `libc::getrlimit` and `libc::setrlimit`: passed valid, properly
+    ///   aligned stack-allocated `libc::rlimit` pointers with
+    ///   `new_cur <= limit.rlim_max`, invoked only inside a single-threaded
+    ///   `rusty_fork_test!` child process so lowering the process-wide soft
+    ///   limit cannot interfere with sibling tests.
+    /// - `libc::dup(0)`: duplicates inherited stdin (`fd 0`) without aliasing
+    ///   or closing any existing descriptor; the returned descriptor is
+    ///   asserted non-negative before use.
+    /// - `libc::close(probe)`: closes only the freshly `dup`'d descriptor
+    ///   created on the line immediately above, which has no other owner.
+    /// - `OwnedFd::from_raw_fd(fd)`: takes unique ownership of each freshly
+    ///   `dup`'d descriptor (`fd >= 0`) so all probe descriptors are closed
+    ///   when `probes` is dropped.
     #[cfg(not(miri))]
     fn set_exact_spare_fds(spare: usize) {
         let mut limit = libc::rlimit {
@@ -2093,14 +2110,15 @@ mod tests {
                         assert_io_err_kind(v4_sender.send_to(b"empty", empty).await, io::ErrorKind::InvalidInput);
                     assert_eq!(err.to_string(), "no addresses to send data to");
 
-                    yield_now().await;
+                    v4_recv
+                        .set_read_timeout(Some(Duration::from_millis(50)))
+                        .unwrap();
                     let mut probe = [0u8; 64];
-                    assert!(
-                        poll_once(Box::pin(v4_recv.recv_from(&mut probe)))
-                            .await
-                            .is_none(),
+                    let probe_err = v4_recv.recv_from(&mut probe).await.expect_err(&format!(
                         "IPv4 receiver unexpectedly received packet after EAFNOSUPPORT (tx_yolo={yolo})"
-                    );
+                    ));
+                    assert_eq!(io::Error::from(probe_err).kind(), io::ErrorKind::TimedOut);
+                    v4_recv.set_read_timeout(None).unwrap();
 
                     match UdpSocket::bind("[::1]:0") {
                         Ok(v6_lo_sender) => {
@@ -2393,6 +2411,159 @@ mod tests {
                     .is_none(),
                 "unpolled send_to must transmit zero datagrams"
             );
+        });
+    }
+
+    /// Regression: verifies that when a sibling caller on a shared
+    /// `Rc<UdpSocket>` runs `peek`/`recv` (calling `getpeername` and setting
+    /// `connected = true`) while a port-0 `connect` is already in flight,
+    /// completing the port-0 `connect` unconditionally clears `connected` on
+    /// both the single-address (`UdpConnectFuture::Single`) and multi-address
+    /// (`connect_addrs`) paths so subsequent `peek`/`recv` fail with
+    /// `ENOTCONN` instead of accepting unrelated datagrams.
+    #[test]
+    fn udp_port_zero_connect_clears_connected_even_after_inflight_sibling_peek() {
+        LocalExecutorBuilder::default()
+            .preempt_timer(Duration::from_secs(60))
+            .make()
+            .unwrap()
+            .run(async move {
+                let (udp_raw, peer) = connected_pair!();
+                let udp = Rc::new(udp_raw);
+                let peer_addr = peer.local_addr().unwrap();
+                let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let port_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let mut buf = [0u8; 32];
+
+                assert!(udp.connected.get());
+                peer.send(b"pre-single").await.unwrap();
+                let mut single_fut = Box::pin(udp.connect(port_zero));
+                assert!(poll_once(&mut single_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-single");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-single");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv before port-0 connect completion should re-set connected"
+                );
+
+                single_fut.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "port-0 single-address connect completion must clear connected unconditionally"
+                );
+                stranger
+                    .send_to(b"intruder-single", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-single");
+                assert_eq!(from, stranger.local_addr().unwrap());
+
+                udp.connect(peer_addr).await.unwrap();
+                assert!(udp.connected.get());
+                peer.send(b"pre-multi").await.unwrap();
+                let port_zero_pair = [port_zero, port_zero];
+                let mut multi_fut = Box::pin(udp.connect(&port_zero_pair[..]));
+                assert!(poll_once(&mut multi_fut).await.is_none());
+                assert!(!udp.connected.get());
+
+                let sibling = Rc::clone(&udp);
+                let sibling_task = crate::spawn_local(async move {
+                    let mut sbuf = [0u8; 32];
+                    let n = sibling.peek(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-multi");
+                    let n = sibling.recv(&mut sbuf).await.unwrap();
+                    assert_eq!(&sbuf[..n], b"pre-multi");
+                });
+                sibling_task.await;
+                assert!(
+                    udp.connected.get(),
+                    "sibling peek/recv before multi-address port-0 connect completion should re-set connected"
+                );
+
+                multi_fut.await.unwrap();
+                assert!(
+                    !udp.connected.get(),
+                    "port-0 multi-address connect completion must clear connected unconditionally"
+                );
+                stranger
+                    .send_to(b"intruder-multi", udp.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                assert_raw_os_err(udp.peek(&mut buf).await, libc::ENOTCONN);
+                assert_raw_os_err(udp.recv(&mut buf).await, libc::ENOTCONN);
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"intruder-multi");
+                assert_eq!(from, stranger.local_addr().unwrap());
+            });
+    }
+
+    /// Regression: verifies `UdpSocket::send_to` with a 10-element
+    /// `&[SocketAddr]` slice (and `&&[SocketAddr]`) delivers to `addrs[0]`
+    /// via the zero-allocation `resolve_first` path without sending to
+    /// subsequent entries, and that an empty `&[][..]` slice returns
+    /// `InvalidInput`.
+    #[test]
+    fn udp_send_to_large_slice_uses_first_addr_and_empty_slice_errors() {
+        test_executor!(async move {
+            let first_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let second_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut addrs = Vec::with_capacity(10);
+            addrs.push(first_recv.local_addr().unwrap());
+            addrs.push(second_recv.local_addr().unwrap());
+            for i in 0..8u16 {
+                addrs.push(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::LOCALHOST,
+                    9100 + i,
+                )));
+            }
+            assert_eq!(addrs.len(), 10);
+
+            let slice: &[SocketAddr] = &addrs;
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut buf = [0u8; 32];
+
+            for yolo in [true, false] {
+                sender.socket.tx_yolo.set(yolo);
+                assert_eq!(sender.send_to(b"slice-10", slice).await.unwrap(), 8);
+                let (n, from) = first_recv.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"slice-10");
+                assert_eq!(from, sender.local_addr().unwrap());
+
+                sender.socket.tx_yolo.set(yolo);
+                let slice_ref: &&[SocketAddr] = &slice;
+                assert_eq!(sender.send_to(b"slice-ref", slice_ref).await.unwrap(), 9);
+                let (n, from) = first_recv.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"slice-ref");
+                assert_eq!(from, sender.local_addr().unwrap());
+            }
+
+            second_recv
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let err = second_recv
+                .recv_from(&mut buf)
+                .await
+                .expect_err("send_to must only send to addrs[0]");
+            assert_eq!(io::Error::from(err).kind(), io::ErrorKind::TimedOut);
+
+            let empty: &[SocketAddr] = &[];
+            let err = assert_io_err_kind(
+                sender.send_to(b"empty", empty).await,
+                io::ErrorKind::InvalidInput,
+            );
+            assert_eq!(err.to_string(), "no addresses to send data to");
         });
     }
 
@@ -3021,14 +3192,55 @@ mod tests {
                         t2.cancel().await;
                     }
 
-                    for _ in 0..64 {
+                    for _ in 0..32 {
                         let mut c_fut = Box::pin(udp.connect(recv_addr));
-                        let _ = poll_once(&mut c_fut).await;
+                        assert!(poll_once(&mut c_fut).await.is_none());
                         drop(c_fut);
 
                         udp.socket.tx_yolo.set(false);
                         let mut s_fut = Box::pin(udp.send_to(b"ring-drop", recv_addr));
                         let _ = poll_once(&mut s_fut).await;
+                        drop(s_fut);
+                    }
+
+                    let mut submitted_connect = udp.prepare_connect(recv_addr);
+                    assert!(poll_once(&mut submitted_connect).await.is_none());
+                    assert!(matches!(
+                        &submitted_connect,
+                        UdpConnectFuture::Single { source, .. }
+                            if matches!(
+                                source.inner.borrow().enqueued.as_ref().map(|e| e.status),
+                                Some(crate::sys::source::EnqueuedStatus::Enqueued)
+                            )
+                    ));
+                    Timer::new(Duration::from_millis(1)).await;
+                    assert!(
+                        matches!(
+                            &submitted_connect,
+                            UdpConnectFuture::Single { source, .. }
+                                if !matches!(
+                                    source.inner.borrow().enqueued.as_ref().map(|e| e.status),
+                                    Some(crate::sys::source::EnqueuedStatus::Enqueued)
+                                )
+                        ),
+                        "connect SQE must have been submitted to io_uring before drop"
+                    );
+                    drop(submitted_connect);
+
+                    for _ in 0..16 {
+                        let mut c_fut = Box::pin(udp.connect(recv_addr));
+                        assert!(poll_once(&mut c_fut).await.is_none());
+                        Timer::new(Duration::from_millis(1)).await;
+                        drop(c_fut);
+                    }
+
+                    for _ in 0..32 {
+                        let mut c_fut = Box::pin(udp.connect(recv_addr));
+                        assert!(poll_once(&mut c_fut).await.is_none());
+                        udp.socket.tx_yolo.set(false);
+                        let mut s_fut = Box::pin(udp.send_to(b"ring-drop-interleaved", recv_addr));
+                        let _ = poll_once(&mut s_fut).await;
+                        drop(c_fut);
                         drop(s_fut);
                     }
 

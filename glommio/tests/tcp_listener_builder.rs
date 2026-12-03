@@ -16,8 +16,9 @@ use glommio::{
 };
 use socket2::SockRef;
 use std::{
+    cell::Cell,
     io::{ErrorKind, Read},
-    net::SocketAddr,
+    net::{SocketAddr, ToSocketAddrs as StdToSocketAddrs},
     process::Command,
     time::{Duration, Instant},
 };
@@ -209,13 +210,30 @@ fn multi_address_bind_failover_preserves_builder_options_and_backlog() {
             ErrorKind::InvalidInput
         );
         assert_eq!(kind(UdpSocket::bind(empty)), ErrorKind::InvalidInput);
+
+        struct SpyAddrs<'a>(&'a Cell<bool>);
+
+        impl StdToSocketAddrs for SpyAddrs<'_> {
+            type Iter = std::option::IntoIter<SocketAddr>;
+
+            fn to_socket_addrs(&self) -> std::io::Result<Self::Iter> {
+                self.0.set(true);
+                Ok(Some("127.0.0.1:0".parse().unwrap()).into_iter())
+            }
+        }
+
+        let resolved = Cell::new(false);
         assert_eq!(
             kind(
                 TcpListenerBuilder::new()
                     .keepalive(Some(TcpKeepalive::new().with_retries(0)))
-                    .bind(empty)
+                    .bind(SpyAddrs(&resolved))
             ),
             ErrorKind::InvalidInput
+        );
+        assert!(
+            !resolved.get(),
+            "TcpListenerBuilder::bind must reject invalid TcpKeepalive before calling to_socket_addrs"
         );
     });
 }

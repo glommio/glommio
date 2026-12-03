@@ -1552,16 +1552,16 @@ rusty_fork_test! {
                     drop(fut);
                 }
 
-                for batch_idx in 0..3 {
-                    let mut batch = Vec::with_capacity(8);
-                    for i in 0..8 {
+                for batch_idx in 0..12 {
+                    let mut batch = Vec::with_capacity(2);
+                    for i in 0..2 {
                         let mut fut = Box::pin(TcpStream::connect(format!(
                             "cancel-dispatched-{batch_idx}-{i}.test:80"
                         )));
                         assert!(poll_once(&mut fut).await.is_none());
                         batch.push(fut);
                     }
-                    let expected_udp = (batch_idx + 1) * 16;
+                    let expected_udp = (batch_idx + 1) * 4;
                     let udp_wait_deadline = Instant::now() + Duration::from_secs(2);
                     while held_dispatched_udp_queries.get() < expected_udp {
                         assert!(
@@ -1582,25 +1582,29 @@ rusty_fork_test! {
                 hold_queries.set(false);
                 hold_tcp.set(true);
 
-                let mut tcp_cancel_tasks = Vec::with_capacity(16);
-                for i in 0..16 {
-                    tcp_cancel_tasks.push(glommio::spawn_local(async move {
-                        let _ = lookup_host(format!("cancel-tcp-{i}.test:80")).await;
-                    }));
-                }
+                for tcp_batch in 0..4 {
+                    let mut tcp_cancel_tasks = Vec::with_capacity(4);
+                    for i in 0..4 {
+                        let idx = tcp_batch * 4 + i;
+                        tcp_cancel_tasks.push(glommio::spawn_local(async move {
+                            let _ = lookup_host(format!("cancel-tcp-{idx}.test:80")).await;
+                        }));
+                    }
 
-                let tcp_wait_deadline = Instant::now() + Duration::from_secs(2);
-                while held_tcp_queries.get() < 16 {
-                    assert!(
-                        Instant::now() < tcp_wait_deadline,
-                        "expected 16 mid-TCP-fallback queries to reach server, got {}",
-                        held_tcp_queries.get()
-                    );
-                    Timer::new(Duration::from_millis(2)).await;
-                }
-                Timer::new(Duration::from_millis(5)).await;
-                for task in tcp_cancel_tasks {
-                    task.cancel().await;
+                    let expected_tcp = (tcp_batch + 1) * 4;
+                    let tcp_wait_deadline = Instant::now() + Duration::from_secs(2);
+                    while held_tcp_queries.get() < expected_tcp {
+                        assert!(
+                            Instant::now() < tcp_wait_deadline,
+                            "expected {expected_tcp} mid-TCP-fallback queries to reach server, got {}",
+                            held_tcp_queries.get()
+                        );
+                        Timer::new(Duration::from_millis(2)).await;
+                    }
+                    Timer::new(Duration::from_millis(5)).await;
+                    for task in tcp_cancel_tasks {
+                        task.cancel().await;
+                    }
                 }
 
                 let deadline = Instant::now() + Duration::from_secs(2);

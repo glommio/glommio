@@ -1038,6 +1038,17 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// call so large DNS answers cannot exhaust file descriptors.
 const MAX_IN_FLIGHT_CONNECTS: usize = 8;
 
+/// Minimum age an in-flight connect attempt must reach before transient FD or
+/// buffer exhaustion (`EMFILE` / `ENFILE` / `ENOBUFS` / `ENOMEM`) below
+/// [`MAX_IN_FLIGHT_CONNECTS`] is allowed to evict it.
+///
+/// Set comfortably above Linux's 1.0 s `TCP_TIMEOUT_INIT` initial SYN
+/// retransmit interval (plus RTT/jitter) so young live attempts are not
+/// cancelled on the first 250 ms stagger under tight FD limits, while still
+/// allowing blackholed leading addresses to be evicted well within 3–4 s
+/// connect timeouts.
+const MIN_FD_PRESSURE_EVICT_AGE: Duration = Duration::from_millis(1500);
+
 /// Short retry backoff used after evicting an in-flight connect attempt under
 /// FD or kernel buffer pressure so the reactor can reap its cancellation CQE
 /// and close the evicted `OwnedFd`.
@@ -1078,9 +1089,9 @@ fn empty_addr_error() -> io::Error {
 /// Distinguishes per-address socket creation failures (which should fail over
 /// to other resolved addresses, such as `EAFNOSUPPORT` on an IPv4-only host
 /// trying an IPv6 address), transient FD or buffer exhaustion (which should
-/// evict an older in-flight attempt and retry after the reactor reaps its
-/// cancellation CQE), and local socket option errors (which should fail
-/// immediately without retrying).
+/// wait while in-flight attempts are young, evict aged-out or over-cap
+/// attempts, and retry after the reactor reaps cancellation CQEs), and local
+/// socket option errors (which should fail immediately without retrying).
 enum SocketPrepError {
     PerAddress(io::Error),
     ResourceExhausted(io::Error),
@@ -1723,7 +1734,7 @@ impl TcpConnector {
         let mut stagger_timer: Option<Timer> = None;
         let mut fd_retry_timer: Option<Timer> = None;
         let mut evicted_awaiting_reap: u8 = 0;
-        let mut active: SmallVec<[Source; 4]> = SmallVec::new();
+        let mut active: SmallVec<[(Source, Instant); 4]> = SmallVec::new();
         let mut last_connect_err: Option<io::Error> = None;
         let mut first_dns_err: Option<io::Error> = None;
 
@@ -1741,9 +1752,9 @@ impl TcpConnector {
 
             let mut i = 0;
             while i < active.len() {
-                match active[i].poll_collect_rw(cx) {
+                match active[i].0.poll_collect_rw(cx) {
                     Poll::Ready(Ok(_)) => {
-                        let winner = active.remove(i);
+                        let (winner, _) = active.remove(i);
                         let fd = winner.take_connect_fd();
                         active.clear();
                         fut_aaaa = None;
@@ -1894,7 +1905,7 @@ impl TcpConnector {
                         let popped = queue.pop_next();
                         debug_assert_eq!(popped, Some(addr));
                         evicted_awaiting_reap = 0;
-                        active.push(source);
+                        active.push((source, Instant::now()));
                         if !queue.is_empty() || fut_aaaa.is_some() || fut_a.is_some() {
                             let rem =
                                 deadline.and_then(|dl| dl.checked_duration_since(Instant::now()));
@@ -1912,14 +1923,49 @@ impl TcpConnector {
                         continue;
                     }
                     Err(SocketPrepError::ResourceExhausted(err)) => {
-                        if !evicted_this_poll && !active.is_empty() {
-                            drop(active.remove(0));
-                            evicted_this_poll = true;
-                        }
                         if evicted_this_poll {
                             evicted_awaiting_reap = MAX_FD_EVICTION_RETRIES;
                         } else if evicted_awaiting_reap > 0 {
                             evicted_awaiting_reap -= 1;
+                        } else if !active.is_empty() {
+                            let now = Instant::now();
+                            let rem = match deadline {
+                                Some(dl) => match dl.checked_duration_since(now) {
+                                    Some(rem) if !rem.is_zero() => Some(rem),
+                                    _ => {
+                                        active.clear();
+                                        fut_aaaa = None;
+                                        fut_a = None;
+                                        stagger_timer = None;
+                                        fd_retry_timer = None;
+                                        resolution_delay_timer = None;
+                                        deadline_timer = None;
+                                        return Poll::Ready(CandidateConnectOutcome::Fatal(
+                                            timed_out_error().into(),
+                                        ));
+                                    }
+                                },
+                                None => None,
+                            };
+                            let stagger = happy_eyeballs_stagger(rem);
+                            let min_evict_age = MIN_FD_PRESSURE_EVICT_AGE.max(stagger);
+                            let age = now.saturating_duration_since(active[0].1);
+                            if age >= min_evict_age {
+                                drop(active.remove(0));
+                                evicted_awaiting_reap = MAX_FD_EVICTION_RETRIES;
+                            } else {
+                                evicted_awaiting_reap = 0;
+                                let wait = match rem {
+                                    Some(r) => stagger.max(FD_PRESSURE_RETRY_DELAY).min(r),
+                                    None => stagger,
+                                };
+                                let timer = stagger_timer.insert(Timer::new(wait));
+                                if Pin::new(timer).poll(cx).is_ready() {
+                                    stagger_timer = None;
+                                    continue;
+                                }
+                                return Poll::Pending;
+                            }
                         } else {
                             active.clear();
                             fut_aaaa = None;
@@ -2008,7 +2054,7 @@ impl TcpConnector {
         let mut stagger_timer: Option<Timer> = None;
         let mut fd_retry_timer: Option<Timer> = None;
         let mut evicted_awaiting_reap: u8 = 0;
-        let mut active: SmallVec<[Source; 4]> = SmallVec::new();
+        let mut active: SmallVec<[(Source, Instant); 4]> = SmallVec::new();
         let mut next_idx: usize = 0;
         let mut last_err: Option<io::Error> = None;
 
@@ -2023,9 +2069,9 @@ impl TcpConnector {
 
             let mut i = 0;
             while i < active.len() {
-                match active[i].poll_collect_rw(cx) {
+                match active[i].0.poll_collect_rw(cx) {
                     Poll::Ready(Ok(_)) => {
-                        let winner = active.remove(i);
+                        let (winner, _) = active.remove(i);
                         let fd = winner.take_connect_fd();
                         active.clear();
                         stagger_timer = None;
@@ -2101,7 +2147,7 @@ impl TcpConnector {
                     Ok(source) => {
                         next_idx += 1;
                         evicted_awaiting_reap = 0;
-                        active.push(source);
+                        active.push((source, Instant::now()));
                         if next_idx < addrs.len() {
                             let rem =
                                 deadline.and_then(|dl| dl.checked_duration_since(Instant::now()));
@@ -2118,14 +2164,44 @@ impl TcpConnector {
                         continue;
                     }
                     Err(SocketPrepError::ResourceExhausted(err)) => {
-                        if !evicted_this_poll && !active.is_empty() {
-                            drop(active.remove(0));
-                            evicted_this_poll = true;
-                        }
                         if evicted_this_poll {
                             evicted_awaiting_reap = MAX_FD_EVICTION_RETRIES;
                         } else if evicted_awaiting_reap > 0 {
                             evicted_awaiting_reap -= 1;
+                        } else if !active.is_empty() {
+                            let now = Instant::now();
+                            let rem = match deadline {
+                                Some(dl) => match dl.checked_duration_since(now) {
+                                    Some(rem) if !rem.is_zero() => Some(rem),
+                                    _ => {
+                                        active.clear();
+                                        stagger_timer = None;
+                                        fd_retry_timer = None;
+                                        deadline_timer = None;
+                                        return Poll::Ready(Err(timed_out_error().into()));
+                                    }
+                                },
+                                None => None,
+                            };
+                            let stagger = happy_eyeballs_stagger(rem);
+                            let min_evict_age = MIN_FD_PRESSURE_EVICT_AGE.max(stagger);
+                            let age = now.saturating_duration_since(active[0].1);
+                            if age >= min_evict_age {
+                                drop(active.remove(0));
+                                evicted_awaiting_reap = MAX_FD_EVICTION_RETRIES;
+                            } else {
+                                evicted_awaiting_reap = 0;
+                                let wait = match rem {
+                                    Some(r) => stagger.max(FD_PRESSURE_RETRY_DELAY).min(r),
+                                    None => stagger,
+                                };
+                                let timer = stagger_timer.insert(Timer::new(wait));
+                                if Pin::new(timer).poll(cx).is_ready() {
+                                    stagger_timer = None;
+                                    continue;
+                                }
+                                return Poll::Pending;
+                            }
                         } else {
                             active.clear();
                             stagger_timer = None;
@@ -6584,8 +6660,8 @@ mod tests {
     /// off-machine traffic.
     #[cfg(not(miri))]
     struct LoopbackBlackhole {
-        _listener: Socket,
-        _fillers: Vec<Socket>,
+        listener: Socket,
+        fillers: Vec<Socket>,
         addr: SocketAddr,
     }
 
@@ -6652,10 +6728,41 @@ mod tests {
                 "failed to saturate loopback listener backlog at {addr}"
             );
             Ok(Self {
-                _listener: listener,
-                _fillers: fillers,
+                listener,
+                fillers,
                 addr,
             })
+        }
+
+        /// Drains all queued filler connections from the listener's accept
+        /// queue while preserving the exact process open-FD count (reclaiming
+        /// the closed filler FD slots with `dup(0)`) so an already-pending
+        /// client connect completes on its next Linux SYN retransmit even when
+        /// zero spare FDs remain.
+        fn release_backlog_preserving_fd_pressure(&mut self) -> Vec<OwnedFd> {
+            self.listener
+                .set_nonblocking(true)
+                .expect("failed to set loopback listener non-blocking");
+            let filler_count = self.fillers.len();
+            assert!(
+                filler_count > 0,
+                "saturated loopback listener must hold at least one filler"
+            );
+            self.fillers.clear();
+            loop {
+                match self.listener.accept() {
+                    Ok((conn, _)) => drop(conn),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("unexpected accept error draining blackhole backlog: {err}"),
+                }
+            }
+            let mut placeholders = Vec::with_capacity(filler_count);
+            for _ in 0..filler_count {
+                let fd = unsafe { libc::dup(0) };
+                assert!(fd >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+                placeholders.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            placeholders
         }
 
         fn addr(&self) -> SocketAddr {
@@ -7839,6 +7946,283 @@ mod tests {
                 );
                 drop(stream);
                 drop(blackholes);
+                dns_task.cancel().await;
+            });
+        }
+
+        /// Under tight FD limits (1, 2, and 3 spare FDs), Happy Eyeballs must
+        /// not evict a young in-flight attempt (`< MIN_FD_PRESSURE_EVICT_AGE`)
+        /// when launching subsequent addresses hits `EMFILE`:
+        /// - `[slow_live, bh1, bh2, bh3]` where `slow_live` accepts at 500 ms
+        ///   so the pending client SYN completes on its ~1.0 s Linux SYN
+        ///   retransmit succeeds in ~1.0–1.5 s instead of timing out at 4 s.
+        /// - `[bh, live]` with 1 spare FD still evicts `bh` once it ages past
+        ///   `MIN_FD_PRESSURE_EVICT_AGE` (~1.5 s) and connects to `live`.
+        /// - External FD pressure draining the remaining spare FD after
+        ///   launching `slow_live` does not cancel `slow_live` or fail with
+        ///   `EMFILE` at 250 ms.
+        #[test]
+        fn tcp_connect_happy_eyeballs_preserves_young_slow_attempt_under_fd_pressure() {
+            let mut orig_limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig_limit) },
+                0
+            );
+            let restore_limit = move || {
+                assert_eq!(
+                    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig_limit) },
+                    0
+                );
+            };
+
+            test_executor!(async move {
+                for spare_fds in [1usize, 2usize, 3usize] {
+                    restore_limit();
+                    let slow_live = Rc::new(RefCell::new(LoopbackBlackhole::new()));
+                    let slow_addr = slow_live.borrow().addr();
+                    let blackholes: Vec<LoopbackBlackhole> =
+                        (0..3).map(|_| LoopbackBlackhole::new()).collect();
+                    let mut addrs = Vec::with_capacity(4);
+                    addrs.push(slow_addr);
+                    addrs.extend(blackholes.iter().map(LoopbackBlackhole::addr));
+
+                    set_exact_spare_fds(spare_fds);
+
+                    let release_task = crate::spawn_local({
+                        let slow_live = Rc::clone(&slow_live);
+                        async move {
+                            Timer::new(Duration::from_millis(500)).await;
+                            slow_live
+                                .borrow_mut()
+                                .release_backlog_preserving_fd_pressure()
+                        }
+                    });
+
+                    let start = Instant::now();
+                    let stream =
+                        TcpStream::connect_timeout(addrs.as_slice(), Duration::from_secs(4))
+                            .await
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "slow_live with {spare_fds} spare FDs must succeed on SYN retransmit, got {err:?}"
+                                )
+                            });
+                    let elapsed = start.elapsed();
+                    assert_eq!(stream.peer_addr().unwrap(), slow_addr);
+                    assert!(
+                        elapsed >= Duration::from_millis(800)
+                            && elapsed < Duration::from_millis(2500),
+                        "expected ~1.0-1.5s SYN-retransmit connect with {spare_fds} spare FDs, elapsed={elapsed:?}"
+                    );
+                    drop(stream);
+                    let placeholders = release_task.await;
+                    drop(placeholders);
+                    drop(blackholes);
+                    drop(slow_live);
+                    Timer::new(Duration::from_millis(20)).await;
+                }
+
+                restore_limit();
+                let bh = LoopbackBlackhole::new();
+                let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let live_addr = live_listener.local_addr().unwrap();
+                let bh_then_live = [bh.addr(), live_addr];
+
+                set_exact_spare_fds(1);
+
+                let start = Instant::now();
+                let stream = TcpStream::connect_timeout(
+                    bh_then_live.as_slice(),
+                    Duration::from_secs(4),
+                )
+                .await
+                .unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(stream.peer_addr().unwrap(), live_addr);
+                assert!(
+                    elapsed >= Duration::from_millis(1400)
+                        && elapsed < Duration::from_millis(3500),
+                    "expected [bh, live] with 1 spare FD to evict bh after ~1.5s and connect, elapsed={elapsed:?}"
+                );
+                drop(stream);
+                restore_limit();
+                let accepted = live_listener.accept().await.unwrap();
+                drop(accepted);
+                drop(bh);
+                drop(live_listener);
+                Timer::new(Duration::from_millis(20)).await;
+
+                restore_limit();
+                let ext_slow = Rc::new(RefCell::new(LoopbackBlackhole::new()));
+                let ext_slow_addr = ext_slow.borrow().addr();
+                let ext_bh = LoopbackBlackhole::new();
+                let ext_addrs = [ext_slow_addr, ext_bh.addr()];
+
+                set_exact_spare_fds(2);
+
+                let ext_hog_task = crate::spawn_local(async move {
+                    Timer::new(Duration::from_millis(50)).await;
+                    let fd = unsafe { libc::dup(0) };
+                    assert!(fd >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+                    let hog = unsafe { OwnedFd::from_raw_fd(fd) };
+                    Timer::new(Duration::from_millis(1800)).await;
+                    drop(hog);
+                });
+                let ext_release_task = crate::spawn_local({
+                    let ext_slow = Rc::clone(&ext_slow);
+                    async move {
+                        Timer::new(Duration::from_millis(500)).await;
+                        ext_slow
+                            .borrow_mut()
+                            .release_backlog_preserving_fd_pressure()
+                    }
+                });
+
+                let start = Instant::now();
+                let stream = TcpStream::connect_timeout(
+                    ext_addrs.as_slice(),
+                    Duration::from_secs(4),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "external FD pressure must not cancel young slow attempt with EMFILE, got {err:?}"
+                    )
+                });
+                let elapsed = start.elapsed();
+                assert_eq!(stream.peer_addr().unwrap(), ext_slow_addr);
+                assert!(
+                    elapsed >= Duration::from_millis(800)
+                        && elapsed < Duration::from_millis(2500),
+                    "expected external-pressure slow attempt to succeed in ~1.0-1.5s, elapsed={elapsed:?}"
+                );
+                drop(stream);
+                let placeholders = ext_release_task.await;
+                drop(placeholders);
+                ext_hog_task.cancel().await;
+                restore_limit();
+                drop(ext_bh);
+                drop(ext_slow);
+            });
+        }
+
+        /// Incremental hostname Happy Eyeballs also preserves a young live
+        /// first attempt (`[slow_live, bh1, bh2, bh3]`) under 1 spare FD so it
+        /// completes on its ~1.0 s Linux SYN retransmit instead of evicting
+        /// the live attempt at 250 ms.
+        #[test]
+        fn tcp_connect_incremental_happy_eyeballs_preserves_young_slow_attempt_under_fd_pressure() {
+            use hickory_proto::{
+                op::{Message, OpCode},
+                rr::{
+                    rdata::{A, SOA},
+                    Name, RData, Record, RecordType,
+                },
+            };
+            use std::net::Ipv4Addr;
+
+            let mock_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mock_addr = mock_udp.local_addr().unwrap();
+
+            let ex = LocalExecutorBuilder::default()
+                .dns_config(
+                    crate::net::DnsConfig::custom([mock_addr])
+                        .timeout(Duration::from_secs(2))
+                        .attempts(1)
+                        .use_hosts_file(false),
+                )
+                .make()
+                .unwrap();
+            ex.run(async move {
+                let (_live_anchor, mut peers, _refused) = bind_live_with_loopback_peers(4, 0);
+                let port = _live_anchor.local_addr().unwrap().port();
+                let slow_live = Rc::new(RefCell::new(peers.remove(0)));
+                let slow_addr = slow_live.borrow().addr();
+                let mut answer_ips: Vec<Ipv4Addr> = Vec::with_capacity(4);
+                answer_ips.push(slow_live.borrow().ip());
+                answer_ips.extend(peers.iter().map(LoopbackBlackhole::ip));
+
+                let udp = crate::net::UdpSocket::from(Socket::from(mock_udp));
+                let dns_task = crate::spawn_local(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                        resp.add_query(q.clone());
+                        if q.query_type == RecordType::A {
+                            for &ip in &answer_ips {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(ip)),
+                                ));
+                            }
+                        } else {
+                            resp.add_authority(Record::from_rdata(
+                                Name::from_ascii("test.").unwrap(),
+                                60,
+                                RData::SOA(SOA::new(
+                                    Name::from_ascii("ns.test.").unwrap(),
+                                    Name::from_ascii("hostmaster.test.").unwrap(),
+                                    1,
+                                    60,
+                                    60,
+                                    60,
+                                    60,
+                                )),
+                            ));
+                        }
+                        let _ = udp.send_to(&resp.to_vec().unwrap(), peer).await;
+                    }
+                });
+
+                let warmed: Vec<SocketAddr> = crate::net::lookup_host(("young-slow.test", port))
+                    .await
+                    .unwrap()
+                    .collect();
+                assert_eq!(warmed.len(), 4);
+                assert_eq!(warmed[0], slow_addr);
+
+                set_exact_spare_fds(1);
+
+                let release_task = crate::spawn_local({
+                    let slow_live = Rc::clone(&slow_live);
+                    async move {
+                        Timer::new(Duration::from_millis(500)).await;
+                        slow_live
+                            .borrow_mut()
+                            .release_backlog_preserving_fd_pressure()
+                    }
+                });
+
+                let start = Instant::now();
+                let stream = TcpStream::connect_timeout(
+                    ("young-slow.test", port),
+                    Duration::from_secs(4),
+                )
+                .await
+                .unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(stream.peer_addr().unwrap(), slow_addr);
+                assert!(
+                    elapsed >= Duration::from_millis(800)
+                        && elapsed < Duration::from_millis(2500),
+                    "expected ~1.0-1.5s incremental connect on SYN retransmit, elapsed={elapsed:?}"
+                );
+                drop(stream);
+                let placeholders = release_task.await;
+                drop(placeholders);
+                drop(peers);
+                drop(slow_live);
                 dns_task.cancel().await;
             });
         }

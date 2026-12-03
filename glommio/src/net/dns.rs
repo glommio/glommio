@@ -12,13 +12,18 @@
 //! filesystem or network. Hostname network queries execute natively on the
 //! calling [`LocalExecutor`](crate::LocalExecutor)'s `io_uring` reactor with
 //! shard-local singleflight coalescing, bounded per-shard socket concurrency
-//! (`(RLIMIT_NOFILE / 8).clamp(16, 256)`, falling back to `64` if the limit
-//! cannot be queried), and an `O(1)` LRU TTL cache. System `/etc/resolv.conf`
-//! and `/etc/hosts` loading and parsing run off the executor thread on the
-//! executor's existing blocking thread pool (sharing parsed `/etc/hosts` tables
-//! across executors via [`Arc`]); after the initial cold load, post-cooldown
-//! reloads run stale-while-revalidate in the background without delaying
-//! lookups.
+//! (`((RLIMIT_NOFILE / 4) / available_parallelism().max(4)).clamp(4, 64)`,
+//! falling back to `16` if `RLIMIT_NOFILE` cannot be queried, with short
+//! deadline-bounded backpressure retries on transient `EMFILE` / `ENFILE`), and
+//! an `O(1)` LRU TTL cache. Each shard computes its socket concurrency cap once
+//! from the process's soft `RLIMIT_NOFILE` and `available_parallelism()` when
+//! that shard first initializes its resolver; raising `RLIMIT_NOFILE` afterward
+//! does not resize an already-initialized shard's semaphore. System
+//! `/etc/resolv.conf` and `/etc/hosts` loading and parsing run off the executor
+//! thread on the executor's existing blocking thread pool (sharing parsed
+//! `/etc/hosts` tables across executors via [`Arc`]); after the initial cold
+//! load, post-cooldown reloads run stale-while-revalidate in the background
+//! without delaying lookups.
 
 use crate::{
     net::{TcpConnector, UdpSocket},
@@ -80,18 +85,24 @@ const MAX_DNS_NDOTS: u8 = 15;
 
 /// Fallback maximum number of concurrent upstream DNS sockets open on a single
 /// shard when `RLIMIT_NOFILE` cannot be queried or under Miri.
-const DEFAULT_CONCURRENT_DNS_SOCKETS: u64 = 64;
+const DEFAULT_CONCURRENT_DNS_SOCKETS: u64 = 16;
 
 /// Lower bound on the dynamic per-shard concurrent DNS socket cap derived from
-/// soft `RLIMIT_NOFILE`.
-const MIN_CONCURRENT_DNS_SOCKETS: u64 = 16;
+/// soft `RLIMIT_NOFILE` and `available_parallelism()`.
+const MIN_CONCURRENT_DNS_SOCKETS: u64 = 4;
 
 /// Upper bound on the dynamic per-shard concurrent DNS socket cap derived from
-/// soft `RLIMIT_NOFILE`.
-const MAX_CONCURRENT_DNS_SOCKETS: u64 = 256;
+/// soft `RLIMIT_NOFILE` and `available_parallelism()`.
+const MAX_CONCURRENT_DNS_SOCKETS: u64 = 64;
 
-fn dns_socket_permits_for_nofile(soft_nofile: u64) -> u64 {
-    (soft_nofile / 8).clamp(MIN_CONCURRENT_DNS_SOCKETS, MAX_CONCURRENT_DNS_SOCKETS)
+/// Short backoff between retries when upstream DNS socket creation encounters
+/// local resource exhaustion (`EMFILE` / `ENFILE` / `ENOBUFS` / `ENOMEM`).
+const DNS_RESOURCE_EXHAUSTED_BACKOFF: Duration = Duration::from_millis(5);
+
+fn dns_socket_permits_for_nofile(soft_nofile: u64, parallelism: u64) -> u64 {
+    let process_budget = soft_nofile / 4;
+    let shards = parallelism.max(4);
+    (process_budget / shards).clamp(MIN_CONCURRENT_DNS_SOCKETS, MAX_CONCURRENT_DNS_SOCKETS)
 }
 
 fn default_dns_socket_permits() -> u64 {
@@ -101,8 +112,9 @@ fn default_dns_socket_permits() -> u64 {
     }
     #[cfg(not(miri))]
     {
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
         match rlimit::Resource::NOFILE.get() {
-            Ok((soft, _hard)) => dns_socket_permits_for_nofile(soft),
+            Ok((soft, _hard)) => dns_socket_permits_for_nofile(soft, parallelism),
             Err(_) => DEFAULT_CONCURRENT_DNS_SOCKETS,
         }
     }
@@ -232,11 +244,19 @@ fn dns_no_nameservers_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, DnsError::NoNameservers)
 }
 
+fn is_resource_exhausted_io(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
 fn wrap_nameserver_transport_error(server: SocketAddr, err: io::Error) -> io::Error {
     if err
         .get_ref()
         .and_then(|e| e.downcast_ref::<DnsError>())
         .is_some()
+        || is_resource_exhausted_io(&err)
     {
         return err;
     }
@@ -271,10 +291,16 @@ enum DnsConfigSource {
 /// 5-second cooldown without blocking subsequent lookups. Executors that never
 /// resolve hostnames perform zero startup I/O and zero resolver allocations.
 ///
-/// Each shard caps concurrent upstream DNS sockets dynamically from the
-/// process's soft `RLIMIT_NOFILE` as `(soft_nofile / 8).clamp(16, 256)`
-/// (falling back to `64` if `RLIMIT_NOFILE` cannot be queried), acquiring a
-/// permit before starting each per-attempt exchange timeout.
+/// Each shard divides a process-wide DNS file descriptor budget
+/// (`soft_nofile / 4`, reserving 75% of process descriptors for the
+/// application) across `std::thread::available_parallelism().max(4)`, clamping
+/// the per-shard concurrent upstream DNS socket cap to `4..=64` (falling back
+/// to `16` if `RLIMIT_NOFILE` cannot be queried), acquiring a permit before
+/// starting each per-attempt exchange timeout and backing off briefly on
+/// transient `EMFILE` / `ENFILE` socket exhaustion. The cap is computed once
+/// from soft `RLIMIT_NOFILE` and `available_parallelism()` when a shard first
+/// initializes its resolver; raising `RLIMIT_NOFILE` afterward does not resize
+/// an already-initialized shard's semaphore.
 ///
 /// Use [`DnsConfig::custom`] to point an executor at explicit upstream
 /// nameserver socket addresses (including non-standard ports) without reading
@@ -2909,29 +2935,44 @@ async fn exchange_across_nameservers(
     let mut last_err = None;
     for _ in 0..cfg.attempts {
         for &ns in &cfg.nameservers {
-            if Instant::now() >= resolution_deadline {
-                return Err(last_err.unwrap_or_else(dns_timeout_error));
-            }
-            let permit = match acquire_socket_permit(socket_permits, resolution_deadline).await {
-                Ok(permit) => permit,
-                Err(err) => return Err(last_err.unwrap_or(err)),
-            };
-            let now = Instant::now();
-            if now >= resolution_deadline {
+            loop {
+                if Instant::now() >= resolution_deadline {
+                    return Err(last_err.unwrap_or_else(dns_timeout_error));
+                }
+                let permit = match acquire_socket_permit(socket_permits, resolution_deadline).await
+                {
+                    Ok(permit) => permit,
+                    Err(err) => return Err(last_err.unwrap_or(err)),
+                };
+                let now = Instant::now();
+                if now >= resolution_deadline {
+                    drop(permit);
+                    return Err(last_err.unwrap_or_else(dns_timeout_error));
+                }
+                let exchange_deadline = now
+                    .checked_add(cfg.timeout)
+                    .map_or(resolution_deadline, |d| d.min(resolution_deadline));
+                let res =
+                    exchange_nameserver(resolver, ns, qname, qtype, exchange_deadline, cfg.use_vc)
+                        .await;
                 drop(permit);
-                return Err(last_err.unwrap_or_else(dns_timeout_error));
-            }
-            let exchange_deadline = now
-                .checked_add(cfg.timeout)
-                .map_or(resolution_deadline, |d| d.min(resolution_deadline));
-            let res =
-                exchange_nameserver(resolver, ns, qname, qtype, exchange_deadline, cfg.use_vc)
-                    .await;
-            drop(permit);
-            match res {
-                Ok(msg) => return Ok(msg),
-                Err(err) => {
-                    last_err = Some(wrap_nameserver_transport_error(ns, err));
+                match res {
+                    Ok(msg) => return Ok(msg),
+                    Err(err) if is_resource_exhausted_io(&err) => {
+                        let now = Instant::now();
+                        let Some(rem) = resolution_deadline.checked_duration_since(now) else {
+                            return Err(err);
+                        };
+                        if rem <= DNS_RESOURCE_EXHAUSTED_BACKOFF {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                        Timer::new(DNS_RESOURCE_EXHAUSTED_BACKOFF).await;
+                    }
+                    Err(err) => {
+                        last_err = Some(wrap_nameserver_transport_error(ns, err));
+                        break;
+                    }
                 }
             }
         }
@@ -5585,23 +5626,32 @@ mod tests {
             }
         }
 
-        assert_eq!(dns_socket_permits_for_nofile(0), MIN_CONCURRENT_DNS_SOCKETS);
         assert_eq!(
-            dns_socket_permits_for_nofile(64),
+            dns_socket_permits_for_nofile(0, 4),
             MIN_CONCURRENT_DNS_SOCKETS
         );
         assert_eq!(
-            dns_socket_permits_for_nofile(128),
+            dns_socket_permits_for_nofile(64, 1),
             MIN_CONCURRENT_DNS_SOCKETS
         );
-        assert_eq!(dns_socket_permits_for_nofile(512), 64);
-        assert_eq!(dns_socket_permits_for_nofile(1024), 128);
         assert_eq!(
-            dns_socket_permits_for_nofile(2048),
+            dns_socket_permits_for_nofile(64, 4),
+            MIN_CONCURRENT_DNS_SOCKETS
+        );
+        assert_eq!(dns_socket_permits_for_nofile(512, 4), 32);
+        assert_eq!(
+            dns_socket_permits_for_nofile(1024, 4),
             MAX_CONCURRENT_DNS_SOCKETS
         );
+        assert_eq!(dns_socket_permits_for_nofile(1024, 8), 32);
+        assert_eq!(dns_socket_permits_for_nofile(1024, 16), 16);
         assert_eq!(
-            dns_socket_permits_for_nofile(1_048_576),
+            dns_socket_permits_for_nofile(1024, 64),
+            MIN_CONCURRENT_DNS_SOCKETS
+        );
+        assert_eq!(dns_socket_permits_for_nofile(2048, 64), 8);
+        assert_eq!(
+            dns_socket_permits_for_nofile(1_048_576, 64),
             MAX_CONCURRENT_DNS_SOCKETS
         );
 
@@ -5703,6 +5753,22 @@ mod tests {
                 rcode: 2,
             })
         );
+        for raw_errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            let preserved =
+                wrap_nameserver_transport_error(srv, io::Error::from_raw_os_error(raw_errno));
+            assert_eq!(
+                preserved.raw_os_error(),
+                Some(raw_errno),
+                "local resource exhaustion errno {raw_errno} must not be wrapped as DnsError::Unreachable"
+            );
+            assert!(
+                preserved
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<DnsError>())
+                    .is_none(),
+                "local resource exhaustion errno {raw_errno} must not downcast to DnsError"
+            );
+        }
 
         let mut lazy = LazyDnsResolver::new(DnsConfig::system());
         assert!(matches!(lazy, LazyDnsResolver::Uninit(Some(_))));
@@ -6687,10 +6753,10 @@ mod tests {
     #[cfg(not(miri))]
     rusty_fork_test! {
         /// Verifies that 200 concurrent distinct uncached lookups against a
-        /// 50 ms mock DNS server with `timeout(200ms)` and `attempts(1)` suffer
-        /// zero timeouts with dynamic `RLIMIT_NOFILE`-derived socket permits,
-        /// and that under a tight permit cap, semaphore queueing time bounded
-        /// by `resolution_deadline` does not consume the per-attempt
+        /// 50 ms mock DNS server suffer zero timeouts under the dynamic
+        /// `RLIMIT_NOFILE`- and parallelism-derived per-shard permit cap, and
+        /// that under a tight permit cap, semaphore queueing time bounded by
+        /// `resolution_deadline` does not consume the per-attempt
         /// `exchange_deadline`.
         #[test]
         fn burst_200_uncached_names_and_permit_wait_does_not_burn_exchange_timeout() {
@@ -6702,13 +6768,21 @@ mod tests {
                 unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
                 0
             );
-            if limit.rlim_cur < 2048 && limit.rlim_max >= 2048 {
+            let parallelism = std::thread::available_parallelism()
+                .map_or(4, |n| n.get() as u64)
+                .max(4);
+            let desired_cur = (MAX_CONCURRENT_DNS_SOCKETS
+                .saturating_mul(4)
+                .saturating_mul(parallelism) as libc::rlim_t)
+                .max(2048)
+                .min(limit.rlim_max);
+            if limit.rlim_cur < desired_cur {
                 assert_eq!(
                     unsafe {
                         libc::setrlimit(
                             libc::RLIMIT_NOFILE,
                             &libc::rlimit {
-                                rlim_cur: 2048,
+                                rlim_cur: desired_cur,
                                 rlim_max: limit.rlim_max,
                             },
                         )
@@ -6716,6 +6790,9 @@ mod tests {
                     0
                 );
             }
+            let permits = default_dns_socket_permits() as usize;
+            let waves = 400_usize.div_ceil(permits);
+            let burst_timeout = Duration::from_millis((waves as u64 * 50).max(200) + 250);
 
             let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let server_addr = std_udp.local_addr().unwrap();
@@ -6723,7 +6800,7 @@ mod tests {
             let _ = mock_sock.set_recv_buffer_size(2 * 1024 * 1024);
 
             let cfg = DnsConfig::custom([server_addr])
-                .timeout(Duration::from_millis(200))
+                .timeout(burst_timeout)
                 .attempts(1)
                 .use_hosts_file(false)
                 .cache_capacity(0);
@@ -6787,14 +6864,14 @@ mod tests {
                 }
                 assert_eq!(
                     timeouts, 0,
-                    "200 distinct uncached lookups against 50ms mock DNS with 200ms timeout must suffer 0 timeouts"
+                    "200 distinct uncached lookups against 50ms mock DNS must suffer 0 timeouts"
                 );
 
                 udp_task.cancel().await;
             });
 
             let open_now = count_open_fds() as libc::rlim_t;
-            let tight_cur = (open_now + 64).min(128).min(limit.rlim_max);
+            let tight_cur = (open_now + 32).min(64).min(limit.rlim_max);
             assert_eq!(
                 unsafe {
                     libc::setrlimit(
@@ -6814,7 +6891,7 @@ mod tests {
 
             let cfg2 = DnsConfig::custom([server_addr2])
                 .timeout(Duration::from_millis(120))
-                .attempts(2)
+                .attempts(3)
                 .use_hosts_file(false)
                 .cache_capacity(0);
 
@@ -6856,8 +6933,8 @@ mod tests {
                     }
                 });
 
-                let mut tasks = Vec::with_capacity(16);
-                for i in 0..16 {
+                let mut tasks = Vec::with_capacity(6);
+                for i in 0..6 {
                     tasks.push(crate::spawn_local(async move {
                         lookup_host(format!("queued-{i}.permit.test:80"))
                             .await
@@ -6871,6 +6948,291 @@ mod tests {
 
                 udp_task.cancel().await;
             });
+        }
+
+        /// Under a tight `RLIMIT_NOFILE` of `1024`, 8 concurrent executors
+        /// each issuing 100 distinct cold lookups against a delayed (30 ms)
+        /// local mock DNS server must complete with zero `EMFILE` failures and
+        /// zero errors overall.
+        #[test]
+        fn multi_executor_dns_under_tight_rlimit_nofile_zero_emfile() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            let tight_cur = (1024 as libc::rlim_t).min(limit.rlim_max);
+            assert_eq!(
+                unsafe {
+                    libc::setrlimit(
+                        libc::RLIMIT_NOFILE,
+                        &libc::rlimit {
+                            rlim_cur: tight_cur,
+                            rlim_max: limit.rlim_max,
+                        },
+                    )
+                },
+                0
+            );
+
+            let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = std_udp.local_addr().unwrap();
+            let mock_sock = Socket::from(std_udp);
+            let _ = mock_sock.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = mock_sock.set_send_buffer_size(4 * 1024 * 1024);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_server = Arc::clone(&stop);
+            let server_thread = std::thread::spawn(move || {
+                let server_ex = crate::LocalExecutorBuilder::default()
+                    .ring_depth(128)
+                    .make()
+                    .unwrap();
+                server_ex.run(async move {
+                    let udp = Rc::new(UdpSocket::from(mock_sock));
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        if stop_server.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(req) = Message::from_vec(&buf[..n]) else {
+                            continue;
+                        };
+                        let q = req.queries[0].clone();
+                        let udp_reply = Rc::clone(&udp);
+                        crate::spawn_local(async move {
+                            Timer::new(Duration::from_millis(30)).await;
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.add_query(q.clone());
+                            if q.query_type == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name.clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                        })
+                        .detach();
+                    }
+                });
+            });
+
+            let cfg = DnsConfig::custom([server_addr])
+                .timeout(Duration::from_secs(5))
+                .attempts(2)
+                .use_hosts_file(false)
+                .cache_capacity(0);
+
+            let pool = crate::LocalExecutorPoolBuilder::new(crate::PoolPlacement::Unbound(8))
+                .ring_depth(128)
+                .dns_config(cfg)
+                .on_all_shards(|| async move {
+                    let shard_id = crate::executor().id();
+                    let mut tasks = Vec::with_capacity(100);
+                    for i in 0..100 {
+                        tasks.push(crate::spawn_local(async move {
+                            lookup_host(format!("s{shard_id}-cold-{i}.multi.test:80"))
+                                .await
+                                .map(|it| it.collect::<Vec<_>>())
+                        }));
+                    }
+                    let mut emfiles = 0usize;
+                    let mut other_errs = 0usize;
+                    for task in tasks {
+                        match task.await {
+                            Ok(addrs) => {
+                                assert_eq!(addrs, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+                            }
+                            Err(err) => {
+                                let io_err: io::Error = err.into();
+                                if io_err.raw_os_error() == Some(libc::EMFILE) {
+                                    emfiles += 1;
+                                } else {
+                                    other_errs += 1;
+                                }
+                            }
+                        }
+                    }
+                    (emfiles, other_errs)
+                })
+                .unwrap();
+
+            for res in pool.join_all() {
+                let (emfiles, other_errs) = res.unwrap();
+                assert_eq!(emfiles, 0, "multi-executor DNS burst must suffer 0 EMFILE");
+                assert_eq!(
+                    other_errs, 0,
+                    "multi-executor DNS burst must suffer 0 errors"
+                );
+            }
+
+            stop.store(true, Ordering::Release);
+            if let Ok(wake) = std::net::UdpSocket::bind("127.0.0.1:0") {
+                let _ = wake.send_to(&[0u8; 1], server_addr);
+            }
+            server_thread.join().unwrap();
+        }
+
+        /// Verifies that transient `EMFILE` inside `bind_connected_udp` (when
+        /// fewer spare FDs exist than `MIN_CONCURRENT_DNS_SOCKETS`) is handled
+        /// as backpressure with short retries and succeeds with zero errors,
+        /// whereas persistent 0-spare-FD exhaustion past `resolution_deadline`
+        /// returns raw `EMFILE` without wrapping it as `DnsError::Unreachable`.
+        #[test]
+        fn dns_emfile_backpressure_recovers_and_exhausted_deadline_preserves_raw_emfile() {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+            let mut orig_limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig_limit) },
+                0
+            );
+            let set_spare_fds = |spare: usize| {
+                let new_cur = if spare == 0 {
+                    let probe = unsafe { libc::dup(0) };
+                    assert!(probe >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+                    assert_eq!(unsafe { libc::close(probe) }, 0);
+                    probe as libc::rlim_t
+                } else {
+                    let mut probes: Vec<OwnedFd> = Vec::with_capacity(spare);
+                    for _ in 0..spare {
+                        let fd = unsafe { libc::dup(0) };
+                        assert!(fd >= 0, "dup(0) failed: {}", io::Error::last_os_error());
+                        probes.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                    }
+                    let max_fd = probes.iter().map(AsRawFd::as_raw_fd).max().unwrap();
+                    drop(probes);
+                    (max_fd + 1) as libc::rlim_t
+                };
+                assert_eq!(
+                    unsafe {
+                        libc::setrlimit(
+                            libc::RLIMIT_NOFILE,
+                            &libc::rlimit {
+                                rlim_cur: new_cur,
+                                rlim_max: orig_limit.rlim_max,
+                            },
+                        )
+                    },
+                    0
+                );
+            };
+
+            let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = std_udp.local_addr().unwrap();
+
+            let cfg = DnsConfig::custom([server_addr])
+                .timeout(Duration::from_secs(2))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0);
+
+            let ex = crate::LocalExecutorBuilder::default()
+                .dns_config(cfg)
+                .make()
+                .unwrap();
+
+            ex.run(async move {
+                let udp = Rc::new(UdpSocket::from(Socket::from(std_udp)));
+                let udp_task = crate::spawn_local({
+                    let udp = Rc::clone(&udp);
+                    async move {
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                                break;
+                            };
+                            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                                continue;
+                            };
+                            let q = req.queries[0].clone();
+                            let udp_reply = Rc::clone(&udp);
+                            crate::spawn_local(async move {
+                                Timer::new(Duration::from_millis(25)).await;
+                                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                                resp.add_query(q.clone());
+                                if q.query_type == RecordType::A {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name.clone(),
+                                        60,
+                                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                                    ));
+                                }
+                                let _ = udp_reply.send_to(&resp.to_vec().unwrap(), peer).await;
+                            })
+                            .detach();
+                        }
+                    }
+                });
+
+                set_spare_fds(2);
+
+                let mut tasks = Vec::with_capacity(12);
+                for i in 0..12 {
+                    tasks.push(crate::spawn_local(async move {
+                        lookup_host(format!("emfile-recover-{i}.test:80"))
+                            .await
+                            .unwrap()
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for task in tasks {
+                    assert_eq!(task.await, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+                }
+
+                udp_task.cancel().await;
+            });
+
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig_limit) },
+                0
+            );
+
+            let std_udp2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr2 = std_udp2.local_addr().unwrap();
+            let cfg2 = DnsConfig::custom([server_addr2])
+                .timeout(Duration::from_millis(40))
+                .attempts(1)
+                .use_hosts_file(false)
+                .cache_capacity(0);
+            let ex2 = crate::LocalExecutorBuilder::default()
+                .dns_config(cfg2)
+                .make()
+                .unwrap();
+
+            ex2.run(async move {
+                set_spare_fds(0);
+
+                let err: io::Error = lookup_host("zero-fd-emfile.test:80")
+                    .await
+                    .err()
+                    .expect("0 spare FDs must fail")
+                    .into();
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(libc::EMFILE),
+                    "persistent EMFILE at deadline must preserve raw EMFILE, got {err:?}"
+                );
+                assert!(
+                    err.get_ref()
+                        .and_then(|e| e.downcast_ref::<DnsError>())
+                        .is_none(),
+                    "EMFILE must not be wrapped as DnsError::Unreachable, got {err:?}"
+                );
+            });
+            drop(std_udp2);
         }
     }
 

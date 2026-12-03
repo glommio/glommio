@@ -3390,7 +3390,7 @@ pub(crate) async fn resolve_candidate_family(
     }
 }
 
-async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedAddrs> {
+pub(crate) async fn resolve_hostname_async(host: String, port: u16) -> io::Result<ResolvedAddrs> {
     let plan = prepare_hostname_connect(host, port).await?;
     let HostnameConnectPlan::Network {
         resolver,
@@ -3803,9 +3803,7 @@ pub(crate) mod sealed {
 ///
 /// Note that [`TcpListener::bind`](crate::net::TcpListener::bind),
 /// [`TcpListenerBuilder::bind`](crate::net::TcpListenerBuilder::bind), and
-/// [`UdpSocket::bind`](crate::net::UdpSocket::bind),
-/// [`UdpSocket::connect`](crate::net::UdpSocket::connect), and
-/// [`UdpSocket::send_to`](crate::net::UdpSocket::send_to) still take
+/// [`UdpSocket::bind`](crate::net::UdpSocket::bind) still take
 /// [`std::net::ToSocketAddrs`] and resolve hostnames synchronously through
 /// glibc on the executor thread.
 ///

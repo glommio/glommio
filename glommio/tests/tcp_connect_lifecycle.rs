@@ -2517,9 +2517,22 @@ async fn connector_connect_via<A: ToSocketAddrs>(
     connector.connect(addr).await
 }
 
+async fn udp_connect_via<A: ToSocketAddrs>(sock: &UdpSocket, addr: A) -> glommio::Result<()> {
+    sock.connect(addr).await
+}
+
+async fn udp_send_to_via<A: ToSocketAddrs>(
+    sock: &UdpSocket,
+    buf: &[u8],
+    addr: A,
+) -> glommio::Result<usize> {
+    sock.send_to(buf, addr).await
+}
+
 /// Verifies external user code written generically over
 /// `glommio::net::ToSocketAddrs` compiles and works across `lookup_host`,
-/// `TcpStream::connect`, and `TcpConnector::connect`.
+/// `TcpStream::connect`, `TcpConnector::connect`, `UdpSocket::connect`, and
+/// `UdpSocket::send_to`.
 #[test]
 fn generic_to_socket_addrs_forwarding() {
     LocalExecutor::default().run(async {
@@ -2548,6 +2561,67 @@ fn generic_to_socket_addrs_forwarding() {
         .await
         .unwrap();
         echo_round_trip(&mut c2, &mut s2).await;
+
+        let udp_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = udp_recv.local_addr().unwrap();
+        let udp_port = udp_addr.port();
+        let udp_str = format!("127.0.0.1:{udp_port}");
+        let udp_host = String::from("127.0.0.1");
+        let udp_slice: &[SocketAddr] = &[udp_addr];
+        let udp_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        udp_connect_via(&udp_sender, udp_addr).await.unwrap();
+        udp_connect_via(&udp_sender, udp_str.as_str())
+            .await
+            .unwrap();
+        udp_connect_via(&udp_sender, udp_str.clone()).await.unwrap();
+        udp_connect_via(&udp_sender, (&udp_host, udp_port))
+            .await
+            .unwrap();
+        udp_connect_via(&udp_sender, (udp_host.clone(), udp_port))
+            .await
+            .unwrap();
+        udp_connect_via(&udp_sender, udp_slice).await.unwrap();
+
+        assert_eq!(
+            udp_send_to_via(&udp_sender, b"u1", udp_addr).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            udp_send_to_via(&udp_sender, b"u2", udp_str.as_str())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            udp_send_to_via(&udp_sender, b"u3", udp_str.clone())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            udp_send_to_via(&udp_sender, b"u4", (&udp_host, udp_port))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            udp_send_to_via(&udp_sender, b"u5", (udp_host, udp_port))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            udp_send_to_via(&udp_sender, b"u6", udp_slice)
+                .await
+                .unwrap(),
+            2
+        );
+        let mut buf = [0u8; 8];
+        for expected in [b"u1", b"u2", b"u3", b"u4", b"u5", b"u6"] {
+            let (n, _) = udp_recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
     });
 }
 

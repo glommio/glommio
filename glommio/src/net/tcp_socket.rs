@@ -5,6 +5,7 @@
 //!
 use super::{
     dns::{self, ConnectTarget, HostnameConnectPlan, SingleOrMany},
+    empty_addr_error,
     stream::GlommioStream,
     ToSocketAddrs as AsyncToSocketAddrs,
 };
@@ -483,7 +484,13 @@ impl TcpListenerBuilder {
     /// Creates a TCP listener bound to `addr` with these options.
     ///
     /// Binding with port number 0 will request an available port from the OS.
-    /// Of the addresses `addr` resolves to, only the first is tried.
+    ///
+    /// If `addr` yields multiple addresses, `bind` will be attempted with each
+    /// of the addresses until one succeeds and returns the bound listener. If
+    /// none of the addresses succeed in creating a listener, the error
+    /// returned from the last attempt (the last address) is returned. If
+    /// `addr` yields no addresses, an [`io::ErrorKind::InvalidInput`] error is
+    /// returned.
     ///
     /// The socket is non-blocking whatever the options, since an accept is
     /// first tried directly and a blocking one would park the executor.
@@ -496,11 +503,18 @@ impl TcpListenerBuilder {
         if let Some(keepalive) = self.keepalive {
             validate_tcp_keepalive(keepalive)?;
         }
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("empty address"))?;
+        let addrs = addr.to_socket_addrs()?;
+        let mut last_err = None;
+        for addr in addrs {
+            match self.bind_one(addr) {
+                Ok(listener) => return Ok(listener),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(empty_addr_error).into())
+    }
 
+    fn bind_one(&self, addr: SocketAddr) -> io::Result<TcpListener> {
         let domain = if addr.is_ipv6() {
             Domain::IPV6
         } else {
@@ -561,6 +575,13 @@ impl TcpListener {
     /// Creates a TCP listener bound to the specified address.
     ///
     /// Binding with port number 0 will request an available port from the OS.
+    ///
+    /// If `addr` yields multiple addresses, `bind` will be attempted with each
+    /// of the addresses until one succeeds and returns the bound listener. If
+    /// none of the addresses succeed in creating a listener, the error
+    /// returned from the last attempt (the last address) is returned. If
+    /// `addr` yields no addresses, an [`io::ErrorKind::InvalidInput`] error is
+    /// returned.
     ///
     /// This method sets the ReusePort option in the bound socket, so it is
     /// designed to be called from multiple executors to achieve
@@ -1077,13 +1098,6 @@ fn is_resource_exhausted(err: &io::Error) -> bool {
 
 fn timed_out_error() -> io::Error {
     io::Error::from_raw_os_error(libc::ETIMEDOUT)
-}
-
-fn empty_addr_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "could not resolve to any addresses",
-    )
 }
 
 /// Distinguishes per-address socket creation failures (which should fail over

@@ -3149,7 +3149,7 @@ impl glommio::net::UdpSocket
 pub fn glommio::net::UdpSocket::bind<A: std::net::socket_addr::ToSocketAddrs>(addr: A) -> glommio::Result<glommio::net::UdpSocket>
 pub fn glommio::net::UdpSocket::broadcast(&self) -> glommio::Result<bool>
 pub fn glommio::net::UdpSocket::buffer_size(&mut self) -> usize
-pub async fn glommio::net::UdpSocket::connect<A: std::net::socket_addr::ToSocketAddrs>(&self, addr: A) -> glommio::Result<()>
+pub async fn glommio::net::UdpSocket::connect<A: glommio::net::ToSocketAddrs>(&self, addr: A) -> glommio::Result<()>
 pub fn glommio::net::UdpSocket::join_multicast_v4(&self, multiaddr: &core::net::ip_addr::Ipv4Addr, interface: &core::net::ip_addr::Ipv4Addr) -> glommio::Result<()>
 pub fn glommio::net::UdpSocket::join_multicast_v6(&self, multiaddr: &core::net::ip_addr::Ipv6Addr, interface: u32) -> glommio::Result<()>
 pub fn glommio::net::UdpSocket::leave_multicast_v4(&self, multiaddr: &core::net::ip_addr::Ipv4Addr, interface: &core::net::ip_addr::Ipv4Addr) -> glommio::Result<()>
@@ -3165,7 +3165,7 @@ pub fn glommio::net::UdpSocket::read_timeout(&self) -> core::option::Option<core
 pub async fn glommio::net::UdpSocket::recv(&self, buf: &mut [u8]) -> glommio::Result<usize>
 pub async fn glommio::net::UdpSocket::recv_from(&self, buf: &mut [u8]) -> glommio::Result<(usize, core::net::socket_addr::SocketAddr)>
 pub async fn glommio::net::UdpSocket::send(&self, buf: &[u8]) -> glommio::Result<usize>
-pub async fn glommio::net::UdpSocket::send_to<A: std::net::socket_addr::ToSocketAddrs>(&self, buf: &[u8], addr: A) -> glommio::Result<usize>
+pub async fn glommio::net::UdpSocket::send_to<A: glommio::net::ToSocketAddrs>(&self, buf: &[u8], addr: A) -> glommio::Result<usize>
 pub fn glommio::net::UdpSocket::set_broadcast(&self, broadcast: bool) -> glommio::Result<()>
 pub fn glommio::net::UdpSocket::set_buffer_size(&mut self, buffer_size: usize)
 pub fn glommio::net::UdpSocket::set_multicast_loop_v4(&self, multicast_loop_v4: bool) -> glommio::Result<()>

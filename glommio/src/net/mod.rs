@@ -16,6 +16,15 @@ use std::{
     },
 };
 
+/// Returns the canonical `InvalidInput` error used when address resolution
+/// yields zero socket addresses for `bind` or `connect`.
+pub(crate) fn empty_addr_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "could not resolve to any addresses",
+    )
+}
+
 /// `None` when the call would block, so the caller falls back to the ring.
 fn unless_would_block<T>(res: nix::Result<T>) -> Option<io::Result<T>> {
     match res {

@@ -104,6 +104,10 @@ impl Timers {
         self.wheel.insert(when, waker, latency)
     }
 
+    fn insert_at(&mut self, now: Instant, when: Instant, waker: Waker, latency: bool) -> TimerId {
+        self.wheel.insert_at(now, when, waker, latency)
+    }
+
     fn remove(&mut self, id: TimerId) -> Option<Waker> {
         self.wheel.remove(id)
     }
@@ -116,14 +120,23 @@ impl Timers {
         self.wheel.contains(id)
     }
 
-    /// Appends the wakers of everything that has come due.
-    fn process_timers(&mut self, wakers: &mut Vec<Waker>) {
-        self.wheel.process_timers(wakers)
+    fn is_empty(&self) -> bool {
+        self.wheel.is_empty()
     }
 
-    /// When the next timer is due, and when the next latency timer is.
-    fn next_expiries(&self) -> (Option<Instant>, Option<Instant>) {
-        self.wheel.next_expiries()
+    /// Appends the wakers of everything that has come due as of `now`.
+    fn process_timers_at(&mut self, now: Instant, wakers: &mut Vec<Waker>) {
+        self.wheel.process_timers_at(now, wakers)
+    }
+
+    /// When the next latency timer is due, if any.
+    fn next_latency_expiry(&mut self) -> Option<Instant> {
+        self.wheel.next_latency_expiry()
+    }
+
+    /// When the next armed timer (plain or latency) is due, if any.
+    fn next_expiry(&mut self) -> Option<Instant> {
+        self.wheel.next_expiry()
     }
 }
 
@@ -944,6 +957,17 @@ impl Reactor {
     /// unnoticed for a whole slice. A registration that cannot tell whether a
     /// slice runs is treated alike.
     pub(crate) fn insert_timer(&self, when: Instant, waker: Waker) -> TimerId {
+        self.insert_timer_inner(None, when, waker)
+    }
+
+    /// Like [`Self::insert_timer`], reusing a clock reading `now` already
+    /// taken by the caller so an empty wheel catches up without an extra clock
+    /// read.
+    pub(crate) fn insert_timer_at(&self, now: Instant, when: Instant, waker: Waker) -> TimerId {
+        self.insert_timer_inner(Some(now), when, waker)
+    }
+
+    fn insert_timer_inner(&self, now: Option<Instant>, when: Instant, waker: Waker) -> TimerId {
         let latency = if crate::executor::slice_is_running_on(self) {
             matches!(
                 self.io_scheduler.requirements().latency_req,
@@ -952,7 +976,13 @@ impl Reactor {
         } else {
             self.latency_queues.get()
         };
-        let id = self.timers.borrow_mut().insert(when, waker, latency);
+        let id = match now {
+            Some(now) => self
+                .timers
+                .borrow_mut()
+                .insert_at(now, when, waker, latency),
+            None => self.timers.borrow_mut().insert(when, waker, latency),
+        };
         if latency {
             let _ = self.sys.hasten_latency_timer(when);
         }
@@ -982,17 +1012,30 @@ impl Reactor {
 
     /// Wakes everything that has come due, and says how many that was.
     ///
+    /// Reads no clock when no timers are armed.
+    fn process_timers(&self) -> usize {
+        if self.timers.borrow().is_empty() {
+            return 0;
+        }
+        self.process_timers_at(Instant::now())
+    }
+
+    /// Wakes everything that has come due as of `now`, and says how many that
+    /// was.
+    ///
     /// The wakers are collected under the `timers` borrow and woken after it
     /// ends, since one that arms or cancels a timer would otherwise re-enter
     /// and panic on the second borrow.
-    fn process_timers(&self) -> usize {
+    fn process_timers_at(&self, now: Instant) -> usize {
         let mut scratch = std::mem::take(&mut *self.timer_wakers.borrow_mut());
         debug_assert!(
             scratch.is_empty(),
             "scratch is drained before it is returned"
         );
 
-        self.timers.borrow_mut().process_timers(&mut scratch);
+        self.timers
+            .borrow_mut()
+            .process_timers_at(now, &mut scratch);
 
         let woke = scratch.len();
         for waker in scratch.drain(..) {
@@ -1045,20 +1088,38 @@ impl Reactor {
         Ok(woke_any)
     }
 
-    /// Wakes what is due, and says how long until the next timer is due,
-    /// when the next latency timer is due and how long until then, and how
-    /// many tasks were woken. The clock is read once for both, and not at all
-    /// when no timer is armed.
-    fn process_external_events(&self) -> (Option<Duration>, Option<(Instant, Duration)>, usize) {
-        let mut woke = self.process_timers();
-        woke += self.process_shared_channels();
-        let (next, latency) = self.timers.borrow().next_expiries();
-        let Some(next) = next else {
-            return (None, None, woke);
+    /// Wakes what is due, and says when the next latency timer is due (with
+    /// how long remains until then) and how many tasks were woken.
+    ///
+    /// Reads the clock at most once on a pass: not at all when no timer is
+    /// armed, and reuses the expiry timestamp when computing the latency
+    /// timer's remaining duration. The plain timer wheel is queried lazily
+    /// through [`Self::next_user_timer`] only when the reactor commits to
+    /// sleeping.
+    fn process_external_events(&self) -> (Option<(Instant, Duration)>, usize) {
+        let now = if self.timers.borrow().is_empty() {
+            None
+        } else {
+            Some(Instant::now())
         };
-        let now = Instant::now();
-        let until = |at: Instant| at.saturating_duration_since(now);
-        (Some(until(next)), latency.map(|at| (at, until(at))), woke)
+        let mut woke = match now {
+            Some(now) => self.process_timers_at(now),
+            None => 0,
+        };
+        woke += self.process_shared_channels();
+        let latency = self.timers.borrow_mut().next_latency_expiry();
+        let latency_timer = latency.map(|at| {
+            let now = now.unwrap_or_else(Instant::now);
+            (at, at.saturating_duration_since(now))
+        });
+        (latency_timer, woke)
+    }
+
+    /// How long until the next armed timer (plain or latency) expires, computed
+    /// lazily right before parking so busy passes never query the plain wheel.
+    fn next_user_timer(&self) -> Option<Duration> {
+        let next = self.timers.borrow_mut().next_expiry()?;
+        Some(next.saturating_duration_since(Instant::now()))
     }
 
     /// Processes new events, blocking until the first event or the timeout.
@@ -1083,11 +1144,11 @@ impl Reactor {
         let mut recheck_throttles = started_idle || !deferred;
         loop {
             self.sys.begin_pass();
-            let (next_timer, latency_timer, woke) = self.process_external_events();
+            let (latency_timer, woke) = self.process_external_events();
 
             match self.sys.wait_with_recheck(
                 &timeout,
-                next_timer,
+                || self.next_user_timer(),
                 latency_timer,
                 may_sleep,
                 recheck_throttles,
@@ -1095,7 +1156,8 @@ impl Reactor {
                 || self.process_shared_channels(),
             ) {
                 Ok(true) => {
-                    self.process_external_events();
+                    self.process_timers();
+                    self.process_shared_channels();
                     if started_idle {
                         self.defer_next_react_recheck.set(true);
                     }

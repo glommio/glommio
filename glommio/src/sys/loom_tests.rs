@@ -280,8 +280,8 @@ fn a_connect_is_not_left_waiting_for_a_peer_that_connected() {
 /// never leaves that connect parked with nothing to wake it.
 ///
 /// The drop marks itself disconnected, then looks for the peer's id and
-/// notifies the peer's executor only if it is set. The light barrier
-/// between the two pairs with the heavy one the connecting side parks
+/// notifies the peer's executor only if it is set. The `SeqCst` fence
+/// between the two pairs with the `SeqCst` fence the connecting side parks
 /// behind: either the park drain sees the disconnect, or the drop sees the
 /// connecting side's id and notifies it.
 #[test]
@@ -294,7 +294,7 @@ fn a_connect_is_not_left_waiting_for_a_peer_dropped_unconnected() {
             let (notifier, ids) = (notifier.clone(), ids.clone());
             thread::spawn(move || {
                 ids[1].swap(usize::MAX, Ordering::Release);
-                super::membarrier::light();
+                super::sync::fence(Ordering::SeqCst);
                 if ids[0].load(Ordering::Acquire) != 0 {
                     notifier.notify(false);
                 }
@@ -320,6 +320,120 @@ fn a_connect_is_not_left_waiting_for_a_peer_dropped_unconnected() {
         }
         if let Some(dropper) = dropper {
             dropper.join().unwrap();
+        }
+    });
+}
+
+/// P8: two concurrent producers racing a single sleeper via `notify(false)`
+/// never lose a wakeup when `notify` checks `should_notify.load(Relaxed)`
+/// before attempting `compare_exchange(true, false)`.
+///
+/// Whichever producer wins the CAS signals the eventfd; the loser's skipped
+/// signal is safe because the winner's signal wakes the sleeper, which then
+/// drains both published slots.
+#[test]
+fn two_concurrent_producers_never_lose_a_wake_with_load_then_cas() {
+    loom::model(|| {
+        let notifier = new_sleep_notifier().unwrap();
+        let pub1 = Arc::new(super::sync::AtomicBool::new(false));
+        let pub2 = Arc::new(super::sync::AtomicBool::new(false));
+
+        let mut p1 = Some({
+            let (notifier, pub1) = (notifier.clone(), pub1.clone());
+            thread::spawn(move || {
+                pub1.store(true, Ordering::Release);
+                notifier.notify(false);
+            })
+        });
+        let mut p2 = Some({
+            let (notifier, pub2) = (notifier.clone(), pub2.clone());
+            thread::spawn(move || {
+                pub2.store(true, Ordering::Release);
+                notifier.notify(false);
+            })
+        });
+
+        notifier
+            .sleep_unless_woken(
+                || {
+                    (pub1.load(Ordering::Acquire) as usize)
+                        + (pub2.load(Ordering::Acquire) as usize)
+                },
+                || {
+                    p1.take().unwrap().join().unwrap();
+                    p2.take().unwrap().join().unwrap();
+                    assert!(
+                        notifier.signals() > 0,
+                        "the owner slept over two published values with nothing to wake it"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        if let Some(p1) = p1 {
+            p1.join().unwrap();
+        }
+        if let Some(p2) = p2 {
+            p2.join().unwrap();
+        }
+    });
+}
+
+/// P9: two consecutive `sleep_unless_woken` rounds racing two producers
+/// exhaustively verify the Sleep 1 -> Sleep 2 CAS ABA interleaving.
+///
+/// If Producer 1 loads `should_notify == true` during Sleep 1, stalls before
+/// its CAS, and then clears Sleep 2's `true` with `CAS(true -> false)`,
+/// Producer 2 may observe `false` and skip signaling, yet Producer 1 itself
+/// won the CAS after Sleep 2 prepared to sleep (after `consumed` snapshotted
+/// prior eventfd drains) and therefore signals Sleep 2.
+#[test]
+fn consecutive_sleeps_survive_producer_cas_aba_interleaving() {
+    loom::model(|| {
+        let notifier = new_sleep_notifier().unwrap();
+        let pub1 = Arc::new(super::sync::AtomicBool::new(false));
+        let pub2 = Arc::new(super::sync::AtomicBool::new(false));
+
+        let mut p1 = Some({
+            let (notifier, pub1) = (notifier.clone(), pub1.clone());
+            thread::spawn(move || {
+                pub1.store(true, Ordering::Release);
+                notifier.notify(false);
+            })
+        });
+        let mut p2 = Some({
+            let (notifier, pub2) = (notifier.clone(), pub2.clone());
+            thread::spawn(move || {
+                pub2.store(true, Ordering::Release);
+                notifier.notify(false);
+            })
+        });
+
+        let _ = notifier
+            .sleep_unless_woken(|| pub1.load(Ordering::Acquire) as usize, || Ok(()))
+            .unwrap();
+
+        let consumed_before_sleep2 = notifier.signals();
+        notifier
+            .sleep_unless_woken(
+                || pub2.load(Ordering::Acquire) as usize,
+                || {
+                    p1.take().unwrap().join().unwrap();
+                    p2.take().unwrap().join().unwrap();
+                    assert!(
+                        notifier.signals() > consumed_before_sleep2,
+                        "sleep 2 parked over pub2 with no fresh signal after round 1 ABA"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        if let Some(p1) = p1 {
+            p1.join().unwrap();
+        }
+        if let Some(p2) = p2 {
+            p2.join().unwrap();
         }
     });
 }

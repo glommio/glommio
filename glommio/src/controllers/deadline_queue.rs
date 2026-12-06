@@ -6,10 +6,13 @@
 use crate::{
     channels::local_channel::{self, LocalReceiver, LocalSender},
     controllers::ControllerStatus,
-    enclose, task, Latency, Shares, SharesManager, TaskQueueHandle,
+    enclose,
+    sync::wait_queue::{WaitNode, WaitQueue},
+    task, Latency, Shares, SharesManager, TaskQueueHandle,
 };
 use futures_lite::StreamExt;
 use log::trace;
+use pin_project::{pin_project, pinned_drop};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -18,6 +21,7 @@ use std::{
     io,
     pin::Pin,
     rc::Rc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -123,11 +127,138 @@ impl<T> Drop for PriorityBump<T> {
 }
 
 type QueueItem<T> = Rc<dyn DeadlineSource<Output = T>>;
-type Request<T> = (QueueItem<T>, LocalSender<T>);
+type Request<T> = (u64, QueueItem<T>, LocalSender<T>);
+
+/// One admitted item tracked by [`InnerQueue`] until the worker completes it
+/// or the waiting caller cancels before sending.
+#[derive(Debug)]
+struct QueueEntry<T> {
+    id: u64,
+    expiration: Instant,
+    source: QueueItem<T>,
+}
+
+/// Serializes `push_work` senders in strict FIFO admission order using direct
+/// handoff so later callers cannot barge past a woken waiter into
+/// `local_channel`.
+#[derive(Debug)]
+struct SendGate {
+    locked: bool,
+    waiters: WaitQueue<()>,
+}
+
+impl SendGate {
+    fn new() -> Self {
+        Self {
+            locked: false,
+            waiters: WaitQueue::new(),
+        }
+    }
+}
+
+/// Waits for a caller's FIFO turn to push an admitted item into the bounded
+/// worker channel. Dropping before acquisition withdraws the entry and passes
+/// any direct handoff on to the next waiter.
+#[pin_project(PinnedDrop)]
+#[derive(Debug)]
+struct SendTurnWaiter<'a, T> {
+    #[pin]
+    node: WaitNode<()>,
+    queue: &'a InnerQueue<T>,
+    id: u64,
+    acquired: bool,
+}
+
+impl<'a, T> Future for SendTurnWaiter<'a, T> {
+    type Output = SendTurnGuard<'a, T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        debug_assert!(!*this.acquired, "SendTurnWaiter polled after completion");
+        let node = this.node.as_ref();
+        let mut gate = this.queue.send_gate.borrow_mut();
+
+        if node.take_woken() {
+            debug_assert!(gate.locked, "direct handoff must keep send gate locked");
+            debug_assert!(!node.is_parked());
+            *this.acquired = true;
+            return Poll::Ready(SendTurnGuard {
+                queue: this.queue,
+                id: *this.id,
+                sent: false,
+            });
+        }
+
+        if !gate.locked {
+            debug_assert!(gate.waiters.is_empty());
+            debug_assert!(!node.is_parked());
+            gate.locked = true;
+            *this.acquired = true;
+            return Poll::Ready(SendTurnGuard {
+                queue: this.queue,
+                id: *this.id,
+                sent: false,
+            });
+        }
+
+        let displaced = gate.waiters.park(node, cx.waker());
+        drop(gate);
+        drop(displaced);
+        Poll::Pending
+    }
+}
+
+#[pinned_drop]
+impl<T> PinnedDrop for SendTurnWaiter<'_, T> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if *this.acquired {
+            return;
+        }
+        let removed = this.queue.take_entry(*this.id);
+        if this.node.is_woken() {
+            this.queue.release_send_turn();
+        } else if this.node.is_parked() {
+            let mut gate = this.queue.send_gate.borrow_mut();
+            unsafe { gate.waiters.cancel(this.node.as_ref()) };
+            drop(gate);
+            drop(this.node.take_waker());
+        }
+        drop(removed);
+    }
+}
+
+/// Holds the FIFO send turn while pushing an admitted item into the bounded
+/// worker channel. Dropping before [`Self::mark_sent`] withdraws the entry
+/// before handing the turn to the next waiter.
+#[derive(Debug)]
+struct SendTurnGuard<'a, T> {
+    queue: &'a InnerQueue<T>,
+    id: u64,
+    sent: bool,
+}
+
+impl<T> SendTurnGuard<'_, T> {
+    fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+}
+
+impl<T> Drop for SendTurnGuard<'_, T> {
+    fn drop(&mut self) {
+        let removed = (!self.sent)
+            .then(|| self.queue.take_entry(self.id))
+            .flatten();
+        self.queue.release_send_turn();
+        drop(removed);
+    }
+}
 
 #[derive(Debug)]
 struct InnerQueue<T> {
-    queue: RefCell<VecDeque<(Instant, QueueItem<T>)>>,
+    queue: RefCell<VecDeque<QueueEntry<T>>>,
+    next_id: Cell<u64>,
+    send_gate: RefCell<SendGate>,
     _last_adjusted: Cell<Instant>,
     last_shares: Cell<usize>,
     accumulated_error: Cell<f64>,
@@ -193,6 +324,10 @@ impl<T> SharesManager for InnerQueue<T> {
     ///  An item with a zero `expected_duration` has no time to divide: it is
     /// due at once, so all of its units are expected, which is the value the
     /// time fraction reaches for any item as its remaining time runs out.
+    ///
+    ///  When `expected < 0.01`, too little time has elapsed for a meaningful
+    /// PI step, so the previous output is preserved while still respecting
+    /// [`Self::min_shares`] (including any active [`PriorityBump`]).
     fn shares(&self) -> usize {
         if let ControllerStatus::Disabled(shares) = self.state.get() {
             return shares;
@@ -203,30 +338,30 @@ impl<T> SharesManager for InnerQueue<T> {
         let mut processed = 0.0;
         let now = Instant::now();
 
-        for (exp, source) in queue.iter() {
-            let remaining_time = exp.saturating_duration_since(now);
+        for entry in queue.iter() {
+            let remaining_time = entry.expiration.saturating_duration_since(now);
             trace!(
                 "Remaining time for this source: {remaining_time:#?}, total_units {}",
-                source.total_units()
+                entry.source.total_units()
             );
-            let expected_duration = source.expected_duration();
+            let expected_duration = entry.source.expected_duration();
             let time_fraction = if expected_duration.is_zero() {
                 1.0
             } else {
                 1.0 - (remaining_time.as_secs_f64() / expected_duration.as_secs_f64())
             };
-            if remaining_time.as_nanos() == 0 && now.saturating_duration_since(*exp).as_secs() > 5 {
-                // already too late, bump it up hard
+            if remaining_time.as_nanos() == 0
+                && now.saturating_duration_since(entry.expiration).as_secs() > 5
+            {
                 self.last_shares.set(1000);
                 return 1000;
             }
-            expected += source.total_units() as f64 * time_fraction;
-            processed += source.processed_units() as f64;
+            expected += entry.source.total_units() as f64 * time_fraction;
+            processed += entry.source.processed_units() as f64;
         }
 
-        // so little time has passed we can't really make any useful prediction
         if expected < 0.01 {
-            return self.last_shares.get();
+            return self.last_shares.get().max(self.min_shares());
         }
 
         let error = 1.0 - processed / expected;
@@ -283,6 +418,8 @@ impl<T> InnerQueue<T> {
         let now = Instant::now();
         Self {
             queue: RefCell::new(VecDeque::new()),
+            next_id: Cell::new(0),
+            send_gate: RefCell::new(SendGate::new()),
             _last_adjusted: Cell::new(now),
             last_shares: Cell::new(1),
             accumulated_error: Cell::new(0.0),
@@ -304,23 +441,76 @@ impl<T> InnerQueue<T> {
     /// Items are served in order, so a deadline may not fall before that of
     /// an item still waiting. Items that finished or were withdrawn no longer
     /// constrain it.
-    fn admit(&self, source: Rc<dyn DeadlineSource<Output = T>>) -> io::Result<()> {
+    fn admit(&self, source: QueueItem<T>) -> io::Result<u64> {
         let expiration = Instant::now()
             .checked_add(source.expected_duration())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mut queue = self.queue.borrow_mut();
-        if queue.back().is_some_and(|(last, _)| expiration < *last) {
+        if queue
+            .back()
+            .is_some_and(|last| expiration < last.expiration)
+        {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        queue.push_back((expiration, source.clone()));
-        Ok(())
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1));
+        queue.push_back(QueueEntry {
+            id,
+            expiration,
+            source,
+        });
+        Ok(id)
     }
 
-    fn withdraw(&self, source: &QueueItem<T>) {
-        let mut queue = self.queue.borrow_mut();
-        if let Some(at) = queue.iter().rposition(|(_, s)| Rc::ptr_eq(s, source)) {
-            queue.remove(at);
+    fn acquire_send_turn(&self, id: u64) -> SendTurnWaiter<'_, T> {
+        SendTurnWaiter {
+            node: WaitNode::new(()),
+            queue: self,
+            id,
+            acquired: false,
         }
+    }
+
+    /// Releases the FIFO send turn, passing ownership directly to the next
+    /// queued waiter if one exists so newcomers cannot barge ahead.
+    fn release_send_turn(&self) {
+        let waker = {
+            let mut gate = self.send_gate.borrow_mut();
+            debug_assert!(gate.locked, "release_send_turn called while unlocked");
+            if let Some(waker) = gate.waiters.wake_first() {
+                Some(waker)
+            } else {
+                gate.locked = false;
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Detaches the entry with `id` from `queue` without running the source's
+    /// destructor while `queue` is borrowed.
+    fn take_entry(&self, id: u64) -> Option<QueueEntry<T>> {
+        let mut queue = self.queue.borrow_mut();
+        let at = queue.iter().position(|entry| entry.id == id)?;
+        queue.remove(at)
+    }
+
+    /// Removes the completed item `id` after its action finishes (or unwinds),
+    /// dropping the source outside the `RefCell` borrow.
+    fn complete(&self, id: u64) {
+        let removed = {
+            let mut queue = self.queue.borrow_mut();
+            let at = queue.iter().position(|entry| entry.id == id);
+            debug_assert_eq!(
+                at,
+                Some(0),
+                "completed item must be at the front of the queue"
+            );
+            at.and_then(|at| queue.remove(at))
+        };
+        drop(removed);
     }
 }
 
@@ -433,23 +623,14 @@ impl<T: 'static> DeadlineQueue<T> {
         let handle = crate::spawn_local_into(
             enclose! { (queue_weak) async move {
                 let mut stream = receiver.stream();
-                while let Some((request, reply)) = stream.next().await {
+                while let Some((id, request, reply)) = stream.next().await {
+                    let complete = scopeguard::guard((), |()| {
+                        if let Some(queue) = queue_weak.upgrade() {
+                            queue.complete(id);
+                        }
+                    });
                     let res = request.action().await;
-                    // now that we have executed the action, pop it from
-                    // the queue. We must do it regardless of whether we succeeded.
-                    //
-                    // It is legal for the queue not to be present anymore in
-                    // case the DeadlineQueue itself was destroyed after the action
-                    // was done. But if it does exist we expect to be able to pop
-                    // the element: so we unwrap() pop_front().
-                    //
-                    // Note that because this is a queue with concurrency of one we
-                    // can safely pop_front(). If we ever do this with higher concurrency
-                    // (very unlikely), then we need to move to a more complex data structure.
-                    if let Some(queue) = queue_weak.upgrade() {
-                        let mut queue = queue.queue.borrow_mut();
-                        queue.pop_front().unwrap();
-                    }
+                    drop(complete);
                     if reply.try_send(res).is_err() {
                         trace!("the caller stopped waiting for its result");
                     }
@@ -524,11 +705,13 @@ impl<T: 'static> DeadlineQueue<T> {
     /// });
     /// ```
     pub async fn push_work(&self, source: Rc<dyn DeadlineSource<Output = T>>) -> io::Result<T> {
-        self.queue.admit(source.clone())?;
-        let admitted = scopeguard::guard(source.clone(), |source| self.queue.withdraw(&source));
+        let id = self.queue.admit(source.clone())?;
         let (reply, response) = local_channel::new_bounded(1);
-        self.sender.send((source, reply)).await?;
-        scopeguard::ScopeGuard::into_inner(admitted);
+        {
+            let mut turn = self.queue.acquire_send_turn(id).await;
+            self.sender.send((id, source, reply)).await?;
+            turn.mark_sent();
+        }
         response
             .recv()
             .await
@@ -657,6 +840,573 @@ mod test {
         fn processed_units(&self) -> u64 {
             0
         }
+    }
+
+    /// Deterministic source whose action records when it starts and optionally
+    /// waits for an explicit gate signal before completing.
+    struct Controlled {
+        id: u32,
+        duration: Duration,
+        started: Rc<RefCell<Vec<u32>>>,
+        gate: Option<LocalReceiver<()>>,
+    }
+
+    impl Controlled {
+        fn gated(
+            id: u32,
+            duration: Duration,
+            started: Rc<RefCell<Vec<u32>>>,
+        ) -> (Rc<Self>, LocalSender<()>) {
+            let (tx, rx) = local_channel::new_bounded(1);
+            let item = Rc::new(Self {
+                id,
+                duration,
+                started,
+                gate: Some(rx),
+            });
+            (item, tx)
+        }
+
+        fn immediate(id: u32, duration: Duration, started: Rc<RefCell<Vec<u32>>>) -> Rc<Self> {
+            Rc::new(Self {
+                id,
+                duration,
+                started,
+                gate: None,
+            })
+        }
+    }
+
+    impl DeadlineSource for Controlled {
+        type Output = u32;
+
+        fn expected_duration(&self) -> Duration {
+            self.duration
+        }
+
+        fn action(self: Rc<Self>) -> Pin<Box<dyn Future<Output = u32> + 'static>> {
+            Box::pin(async move {
+                self.started.borrow_mut().push(self.id);
+                if let Some(rx) = &self.gate {
+                    let _ = rx.recv().await;
+                }
+                self.id
+            })
+        }
+
+        fn total_units(&self) -> u64 {
+            1
+        }
+
+        fn processed_units(&self) -> u64 {
+            0
+        }
+    }
+
+    struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCounter {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    async fn yield_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if cond() {
+                return;
+            }
+            crate::executor().yield_task_queue_now().await;
+        }
+        panic!("condition was not met after 1000 yields");
+    }
+
+    /// Regression test: a later caller must not barge past a woken parked
+    /// sender and corrupt `InnerQueue.queue` when the earlier caller cancels.
+    #[test]
+    fn a_barging_push_does_not_bypass_a_waiting_push_or_corrupt_the_queue() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "fifo-cancel",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let item3 = Controlled::immediate(3, Duration::from_secs(30), started.clone());
+            let mut third = Box::pin(queue.push_work(item3));
+            let wakes3 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker3 = std::task::Waker::from(wakes3.clone());
+            let mut cx3 = std::task::Context::from_waker(&waker3);
+            assert!(third.as_mut().poll(&mut cx3).is_pending());
+            assert_eq!(queue.queue.queue.borrow().len(), 3);
+
+            tx1.try_send(()).unwrap();
+            yield_until(|| started.borrow().as_slice() == [1, 2]).await;
+            assert!(
+                wakes3.0.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+                "third sender should have been woken when slot opened"
+            );
+            assert!(!queue.sender.is_full());
+
+            let item4 = Controlled::immediate(4, Duration::from_secs(60), started.clone());
+            let fourth = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item4).await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 3).await;
+
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+            for _ in 0..4 {
+                crate::executor().yield_task_queue_now().await;
+            }
+
+            drop(third);
+            assert_eq!(fourth.await.unwrap().unwrap(), 4);
+            assert_eq!(*started.borrow(), vec![1, 2, 4]);
+
+            assert!(
+                queue.queue.queue.borrow().is_empty(),
+                "completed item stayed stuck in InnerQueue.queue"
+            );
+            for entry in queue.queue.queue.borrow_mut().iter_mut() {
+                entry.expiration -= Duration::from_secs(100);
+            }
+            assert!(
+                queue.queue.shares() < 1000,
+                "stuck entry pinned shares at 1000"
+            );
+            queue
+                .push_work(Rc::new(Due(Duration::from_secs(1))))
+                .await
+                .expect("queue admission was wedged by a stuck entry");
+        });
+    }
+
+    /// Regression test: concurrent `push_work` callers execute in strict FIFO
+    /// admission order even when a later caller arrives before a woken waiter
+    /// is polled.
+    #[test]
+    fn concurrent_pushes_execute_in_strict_fifo_admission_order() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "fifo-order",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let item3 = Controlled::immediate(3, Duration::from_secs(30), started.clone());
+            let mut third = Box::pin(queue.push_work(item3));
+            let wakes3 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker3 = std::task::Waker::from(wakes3.clone());
+            let mut cx3 = std::task::Context::from_waker(&waker3);
+            assert!(third.as_mut().poll(&mut cx3).is_pending());
+
+            tx1.try_send(()).unwrap();
+            yield_until(|| started.borrow().as_slice() == [1, 2]).await;
+
+            let item4 = Controlled::immediate(4, Duration::from_secs(40), started.clone());
+            let fourth = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item4).await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 3).await;
+
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+            for _ in 0..4 {
+                crate::executor().yield_task_queue_now().await;
+            }
+
+            assert_eq!(third.await.unwrap(), 3);
+            assert_eq!(fourth.await.unwrap().unwrap(), 4);
+            assert_eq!(*started.borrow(), vec![1, 2, 3, 4]);
+            assert!(queue.queue.queue.borrow().is_empty());
+        });
+    }
+
+    /// Regression test: `InnerQueue::shares` enforces the `PriorityBump`
+    /// 250-share floor even when `expected < 0.01`, without permanently raising
+    /// `last_shares` or overriding `ControllerStatus::Disabled`.
+    #[test]
+    fn a_priority_bump_holds_when_expected_is_below_threshold() {
+        let queue = Rc::new(InnerQueue::<usize>::new(Duration::from_millis(250)));
+        assert_eq!(queue.shares(), 1);
+
+        let bump = PriorityBump::new(queue.clone());
+        assert_eq!(queue.shares(), 250);
+        drop(bump);
+        assert_eq!(queue.shares(), 1);
+
+        queue
+            .admit(DeadlineSourceTest::new(Duration::from_secs(3600), 0))
+            .unwrap();
+        let first = PriorityBump::new(queue.clone());
+        let second = PriorityBump::new(queue.clone());
+        assert_eq!(queue.shares(), 250);
+        drop(first);
+        assert_eq!(queue.shares(), 250);
+        drop(second);
+        assert_eq!(queue.shares(), 1);
+
+        let fresh = Rc::new(InnerQueue::<usize>::new(Duration::from_millis(250)));
+        fresh
+            .admit(DeadlineSourceTest::new(Duration::from_secs(3600), 1))
+            .unwrap();
+        let fresh_bump = PriorityBump::new(fresh.clone());
+        assert_eq!(fresh.shares(), 250);
+        drop(fresh_bump);
+        assert_eq!(fresh.shares(), 1);
+
+        queue.last_shares.set(500);
+        let high = PriorityBump::new(queue.clone());
+        assert_eq!(queue.shares(), 500);
+        drop(high);
+        assert_eq!(queue.shares(), 500);
+
+        queue.state.set(ControllerStatus::Disabled(50));
+        let disabled_bump = PriorityBump::new(queue.clone());
+        assert_eq!(queue.shares(), 50);
+        drop(disabled_bump);
+    }
+
+    /// Design guard: dropping a waiter that was already handed the FIFO send
+    /// turn before being polled must pass the turn to the next waiter and
+    /// withdraw its entry.
+    #[test]
+    fn cancelling_a_woken_send_turn_waiter_hands_off_to_the_next_waiter() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "handoff-cancel",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let mut third = Box::pin(queue.push_work(Controlled::immediate(
+                3,
+                Duration::from_secs(30),
+                started.clone(),
+            )));
+            let wakes3 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker3 = std::task::Waker::from(wakes3);
+            let mut cx3 = std::task::Context::from_waker(&waker3);
+            assert!(third.as_mut().poll(&mut cx3).is_pending());
+
+            let mut fourth = Box::pin(queue.push_work(Controlled::immediate(
+                4,
+                Duration::from_secs(40),
+                started.clone(),
+            )));
+            let wakes4 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker4 = std::task::Waker::from(wakes4.clone());
+            let mut cx4 = std::task::Context::from_waker(&waker4);
+            assert!(fourth.as_mut().poll(&mut cx4).is_pending());
+
+            let fifth = crate::spawn_local(enclose! { (queue, started) async move {
+                queue
+                    .push_work(Controlled::immediate(5, Duration::from_secs(50), started))
+                    .await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 5).await;
+
+            drop(third);
+            assert_eq!(wakes4.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+            drop(fourth);
+            assert_eq!(queue.queue.queue.borrow().len(), 3);
+
+            tx1.try_send(()).unwrap();
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+            assert_eq!(fifth.await.unwrap().unwrap(), 5);
+            assert_eq!(*started.borrow(), vec![1, 2, 5]);
+            assert!(queue.queue.queue.borrow().is_empty());
+        });
+    }
+
+    /// Design guard: cancelling a parked waiter in the middle of the FIFO send
+    /// queue removes only its own entry and preserves order for surrounding
+    /// callers.
+    #[test]
+    fn cancelling_a_parked_middle_waiter_preserves_order_and_queue() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "middle-cancel",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let third = crate::spawn_local(enclose! { (queue, started) async move {
+                queue
+                    .push_work(Controlled::immediate(3, Duration::from_secs(30), started))
+                    .await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 3).await;
+
+            let mut fourth = Box::pin(queue.push_work(Controlled::immediate(
+                4,
+                Duration::from_secs(40),
+                started.clone(),
+            )));
+            let wakes4 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker4 = std::task::Waker::from(wakes4);
+            let mut cx4 = std::task::Context::from_waker(&waker4);
+            assert!(fourth.as_mut().poll(&mut cx4).is_pending());
+
+            let fifth = crate::spawn_local(enclose! { (queue, started) async move {
+                queue
+                    .push_work(Controlled::immediate(5, Duration::from_secs(50), started))
+                    .await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 5).await;
+
+            drop(fourth);
+            assert_eq!(queue.queue.queue.borrow().len(), 4);
+
+            tx1.try_send(()).unwrap();
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+            assert_eq!(third.await.unwrap().unwrap(), 3);
+            assert_eq!(fifth.await.unwrap().unwrap(), 5);
+            assert_eq!(*started.borrow(), vec![1, 2, 3, 5]);
+            assert!(queue.queue.queue.borrow().is_empty());
+        });
+    }
+
+    /// Design guard: spuriously polling a parked send waiter with a new waker
+    /// updates its waker without losing its FIFO position.
+    #[test]
+    fn spuriously_polling_a_parked_send_waiter_keeps_its_fifo_position() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "spurious-poll",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let third = crate::spawn_local(enclose! { (queue, started) async move {
+                queue
+                    .push_work(Controlled::immediate(3, Duration::from_secs(30), started))
+                    .await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 3).await;
+
+            let mut fourth = Box::pin(queue.push_work(Controlled::immediate(
+                4,
+                Duration::from_secs(40),
+                started.clone(),
+            )));
+            let wakes_old =
+                std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker_old = std::task::Waker::from(wakes_old.clone());
+            let mut cx_old = std::task::Context::from_waker(&waker_old);
+            assert!(fourth.as_mut().poll(&mut cx_old).is_pending());
+
+            let fifth = crate::spawn_local(enclose! { (queue, started) async move {
+                queue
+                    .push_work(Controlled::immediate(5, Duration::from_secs(50), started))
+                    .await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 5).await;
+
+            let wakes_new =
+                std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker_new = std::task::Waker::from(wakes_new.clone());
+            let mut cx_new = std::task::Context::from_waker(&waker_new);
+            assert!(fourth.as_mut().poll(&mut cx_new).is_pending());
+
+            tx1.try_send(()).unwrap();
+            tx2.try_send(()).unwrap();
+            yield_until(|| wakes_new.0.load(std::sync::atomic::Ordering::Relaxed) == 1).await;
+            assert_eq!(wakes_old.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+            assert_eq!(third.await.unwrap().unwrap(), 3);
+            assert_eq!(fourth.await.unwrap(), 4);
+            assert_eq!(fifth.await.unwrap().unwrap(), 5);
+            assert_eq!(*started.borrow(), vec![1, 2, 3, 4, 5]);
+            assert!(queue.queue.queue.borrow().is_empty());
+        });
+    }
+
+    /// Design guard: submitting the same `Rc` source multiple times tracks
+    /// each admission by unique ID so cancelling one waiter withdraws only its
+    /// own entry.
+    #[test]
+    fn duplicate_rc_sources_withdraw_only_the_cancelled_entry() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "dup-rc",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let shared = Controlled::immediate(7, Duration::from_secs(30), started.clone());
+            let mut third = Box::pin(queue.push_work(shared.clone()));
+            let wakes3 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker3 = std::task::Waker::from(wakes3);
+            let mut cx3 = std::task::Context::from_waker(&waker3);
+            assert!(third.as_mut().poll(&mut cx3).is_pending());
+
+            let fourth = crate::spawn_local(enclose! { (queue, shared) async move {
+                queue.push_work(shared).await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 4).await;
+
+            drop(third);
+            assert_eq!(queue.queue.queue.borrow().len(), 3);
+
+            tx1.try_send(()).unwrap();
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+            assert_eq!(fourth.await.unwrap().unwrap(), 7);
+            assert_eq!(*started.borrow(), vec![1, 2, 7]);
+            assert!(queue.queue.queue.borrow().is_empty());
+        });
+    }
+
+    /// Design guard: cancelling a caller after its item entered the bounded
+    /// channel (while awaiting the reply) must neither withdraw the in-flight
+    /// entry nor stall subsequent callers.
+    #[test]
+    fn cancelling_after_send_while_waiting_for_reply_does_not_block_next_caller() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "cancel-after-send",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let mut second = Box::pin(queue.push_work(Controlled::immediate(
+                2,
+                Duration::from_secs(20),
+                started.clone(),
+            )));
+            let wakes2 = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker2 = std::task::Waker::from(wakes2);
+            let mut cx2 = std::task::Context::from_waker(&waker2);
+            assert!(second.as_mut().poll(&mut cx2).is_pending());
+            assert!(queue.sender.is_full());
+
+            let third = crate::spawn_local(enclose! { (queue, started) async move {
+                queue
+                    .push_work(Controlled::immediate(3, Duration::from_secs(30), started))
+                    .await
+            }})
+            .detach();
+            yield_until(|| queue.queue.queue.borrow().len() == 3).await;
+
+            drop(second);
+            assert_eq!(queue.queue.queue.borrow().len(), 3);
+
+            tx1.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(third.await.unwrap().unwrap(), 3);
+            assert_eq!(*started.borrow(), vec![1, 2, 3]);
+            assert!(queue.queue.queue.borrow().is_empty());
+        });
     }
 
     #[test]

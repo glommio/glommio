@@ -36,7 +36,7 @@ use crate::{
         blocking::{BlockingThreadOp, BlockingThreadPool},
         dma_buffer::{BufferStorage, DmaBuffer},
         DirectIo, EnqueuedSource, EnqueuedStatus, EventFdBuffer, InnerSource, IoBuffer,
-        PinnedTimespec, PollableStatus, Source, SourceType, Statx, TimeoutSpec,
+        PinnedTimespec, PollableStatus, Source, SourceType, TimeoutSpec,
     },
     GlommioError, IoRequirements, IoStats, ReactorErrorKind, RingIoStats, TaskQueueHandle,
 };
@@ -62,7 +62,7 @@ enum UringOpDescriptor {
     LinkTimeout(*const crate::sys::KernelTimespec),
     Accept,
     Fallocate(u64, u64, libc::c_int),
-    StatxFd(RawFd, *mut Statx),
+    StatxFd,
     Timeout(*const crate::sys::KernelTimespec, u32),
     TimeoutRemove(u64),
     SockSend(*const u8, usize, i32),
@@ -488,6 +488,15 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
 ///   `LINK_TIMEOUT_USER_DATA_BIT` `user_data` until the `LinkTimeout`'s own
 ///   CQE is reaped (or ring teardown), independent of the linked `Source`.
 ///
+/// # Safety
+///
+/// The `unsafe { storage.prepare(buf.as_mut_ptr(), len) }` call inside the
+/// `UringOpDescriptor::SockRecvMsg` arm is sound because the preceding
+/// `assert!(slot.is_none())` guarantees this `SourceType::SockRecvMsg` has not
+/// yet been submitted to the kernel, and storing `buf` into `*slot = Some(buf)`
+/// inside the `Source` retained by `SourceMap` keeps `(buf_ptr, len)` live for
+/// kernel writes until CQE retirement (or ring teardown).
+///
 /// # Notes
 ///
 /// * For `LinkTimeout` and `Timeout`, the timespec is borrowed, not copied:
@@ -598,20 +607,23 @@ where
             .offset(offset)
             .mode(flags)
             .build(),
-        UringOpDescriptor::StatxFd(statx_fd, statx_buf) => {
+        UringOpDescriptor::StatxFd => {
             const EMPTY_PATH: &[u8] = b"\0";
             /// Not defined by the libc crate for musl targets. 0 in the
             /// kernel UAPI (`linux/stat.h`): do whatever stat() does.
             const AT_STATX_SYNC_AS_STAT: libc::c_int = 0;
             let flags = AT_STATX_SYNC_AS_STAT | libc::AT_NO_AUTOMOUNT | libc::AT_EMPTY_PATH;
-            opcode::Statx::new(
-                types::Fd(statx_fd),
-                EMPTY_PATH.as_ptr() as *const libc::c_char,
-                statx_buf as *mut types::statx,
-            )
-            .flags(flags)
-            .mask(0x7ff)
-            .build()
+            source_map.peek_source_mut(from_user_data(op.user_data), |src| match &src.source_type {
+                SourceType::Statx(storage) => opcode::Statx::new(
+                    fd,
+                    EMPTY_PATH.as_ptr() as *const libc::c_char,
+                    storage.as_mut_ptr() as *mut types::statx,
+                )
+                .flags(flags)
+                .mask(0x7ff)
+                .build(),
+                _ => unreachable!("Expected Statx source type"),
+            })
         }
         UringOpDescriptor::Timeout(timespec, events) => {
             opcode::Timeout::new(timespec as *const types::Timespec)
@@ -715,7 +727,7 @@ where
                             slot.is_none(),
                             "SockRecvMsg source already has a receive buffer attached"
                         );
-                        let hdr = storage.prepare(buf.as_mut_ptr(), len);
+                        let hdr = unsafe { storage.prepare(buf.as_mut_ptr(), len) };
                         let entry = opcode::RecvMsg::new(fd, hdr).flags(flags as u32).build();
                         *slot = Some(buf);
                         entry
@@ -3628,17 +3640,15 @@ impl Reactor {
     }
 
     pub(crate) fn statx_fd(&self, source: &Source) {
-        let op = match &*source.source_type() {
-            SourceType::Statx(buf) => {
-                let buf = buf.as_ptr();
-                UringOpDescriptor::StatxFd(source.raw(), buf)
-            }
-            _ => panic!("Unexpected source for statx operation"),
-        };
+        assert!(
+            matches!(&*source.source_type(), SourceType::Statx(_)),
+            "Unexpected source for statx operation: {:?}",
+            *source.source_type()
+        );
         queue_request_into_ring(
             &mut *self.ring_for_source(source),
             source,
-            op,
+            UringOpDescriptor::StatxFd,
             &mut self.source_map.borrow_mut(),
         );
     }
@@ -8529,6 +8539,7 @@ mod tests {
                 if let Some(p2) = ptr2 {
                     assert_eq!(sqe_off(&entry), p2.addr() as u64);
                 }
+                let _ = format!("{source:?}");
                 source.add_waiter_single(Waker::noop());
                 drop(source);
                 assert_eq!(unsafe { std::ptr::read(ptr1) }, b'/');
@@ -8546,38 +8557,80 @@ mod tests {
                 assert_eq!(map.borrow().occupied(), 0);
             }
 
-            let statx_buf = unsafe { std::mem::MaybeUninit::<Statx>::zeroed().assume_init() };
             let statx_src = Source::new(
                 IoRequirements::default(),
                 -1,
-                SourceType::Statx(Box::new(RefCell::new(statx_buf))),
+                SourceType::Statx(crate::sys::source::StatxStorage::new()),
                 None,
                 None,
             );
             let statx_ptr = match &*statx_src.source_type() {
-                SourceType::Statx(buf) => buf.as_ptr(),
+                SourceType::Statx(storage) => storage.as_mut_ptr(),
+                _ => unreachable!(),
+            };
+            let mut map = SourceMap::default();
+            queue_request_into_ring(&mut ring, &statx_src, UringOpDescriptor::StatxFd, &mut map);
+            let ops = ring.extract_next_chain(&mut map);
+            let ud = ops[0].user_data;
+            let entry = fill_sqe(&ops[0], |_| None, &mut map);
+            assert_eq!(sqe_off(&entry), statx_ptr.addr() as u64);
+            let _ = format!("{statx_src:?}");
+            statx_src.add_waiter_single(Waker::noop());
+            {
+                let mut inner = statx_src.inner.borrow_mut();
+                if let SourceType::Statx(storage) = &mut inner.source_type {
+                    let _ = storage;
+                }
+            }
+            unsafe {
+                let sqe_statx_ptr = statx_ptr.with_addr(sqe_off(&entry) as usize);
+                std::ptr::addr_of_mut!((*sqe_statx_ptr).stx_size).write(1234);
+            }
+            let _ = format!("{statx_src:?}");
+            let map = Rc::new(RefCell::new(map));
+            process_one_event(
+                Some(synthetic_cqe(ud, 0)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(map.borrow().occupied(), 0);
+            let extracted = statx_src.extract_statx().unwrap();
+            assert_eq!(extracted.stx_size, 1234);
+
+            let dropped_statx_src = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::Statx(crate::sys::source::StatxStorage::new()),
+                None,
+                None,
+            );
+            let dropped_statx_ptr = match &*dropped_statx_src.source_type() {
+                SourceType::Statx(storage) => storage.as_mut_ptr(),
                 _ => unreachable!(),
             };
             let mut map = SourceMap::default();
             queue_request_into_ring(
                 &mut ring,
-                &statx_src,
-                UringOpDescriptor::StatxFd(-1, statx_ptr),
+                &dropped_statx_src,
+                UringOpDescriptor::StatxFd,
                 &mut map,
             );
             let ops = ring.extract_next_chain(&mut map);
             let ud = ops[0].user_data;
             let entry = fill_sqe(&ops[0], |_| None, &mut map);
-            assert_eq!(sqe_off(&entry), statx_ptr.addr() as u64);
-            statx_src.add_waiter_single(Waker::noop());
-            drop(statx_src);
+            assert_eq!(sqe_off(&entry), dropped_statx_ptr.addr() as u64);
+            let _ = format!("{dropped_statx_src:?}");
+            dropped_statx_src.add_waiter_single(Waker::noop());
+            drop(dropped_statx_src);
             unsafe {
-                let sqe_statx_ptr = statx_ptr.with_addr(sqe_off(&entry) as usize);
-                std::ptr::addr_of_mut!((*sqe_statx_ptr).stx_size).write(1234);
+                let sqe_statx_ptr = dropped_statx_ptr.with_addr(sqe_off(&entry) as usize);
+                std::ptr::addr_of_mut!((*sqe_statx_ptr).stx_size).write(5678);
             }
             let map = Rc::new(RefCell::new(map));
             process_one_event(
-                Some(synthetic_cqe(ud, 0)),
+                Some(synthetic_cqe(ud, -libc::ECANCELED)),
                 |_| None,
                 |_, r| r,
                 map.clone(),
@@ -8664,6 +8717,7 @@ mod tests {
                 let ud = ops[0].user_data;
                 let entry = fill_sqe(&ops[0], |_| None, &mut map);
                 assert_eq!(sqe_addr(&entry), ptr.addr() as u64);
+                let _ = format!("{source:?}");
                 source.add_waiter_single(Waker::noop());
                 drop(source);
                 assert_eq!(unsafe { std::ptr::read(ptr) }, expected);
@@ -8699,39 +8753,24 @@ mod tests {
                     ),
                     UringOpDescriptor::ReadFixed(0, 16),
                 ),
-                (
-                    Source::new(
-                        IoRequirements::default(),
-                        -1,
-                        SourceType::SockRecv(None),
-                        None,
-                        None,
-                    ),
-                    UringOpDescriptor::SockRecv(16, 0),
-                ),
-                (
-                    Source::new(
-                        IoRequirements::default(),
-                        -1,
-                        SourceType::SockRecvInto(Some(crate::net::OwnedRxBuf::new(vec![0u8; 16]))),
-                        None,
-                        None,
-                    ),
-                    UringOpDescriptor::SockRecvInto(0),
-                ),
             ] {
                 let mut map = SourceMap::default();
                 queue_request_into_ring(&mut ring, &source, op, &mut map);
                 let ops = ring.extract_next_chain(&mut map);
                 let ud = ops[0].user_data;
-                let entry = fill_sqe(&ops[0], DmaBuffer::new, &mut map);
-                let ptr = match &mut *source.source_type_mut() {
-                    SourceType::Read(_, Some(IoBuffer::DmaSink(b))) => b.as_mut_ptr(),
-                    SourceType::SockRecv(Some(b)) => b.as_mut_ptr(),
-                    SourceType::SockRecvInto(Some(b)) => b.as_mut_ptr(),
-                    other => panic!("unexpected source type: {other:?}"),
-                };
+                let mut allocated_ptr = None;
+                let entry = fill_sqe(
+                    &ops[0],
+                    |size| {
+                        let mut buf = DmaBuffer::new(size)?;
+                        allocated_ptr = Some(buf.as_mut_ptr());
+                        Some(buf)
+                    },
+                    &mut map,
+                );
+                let ptr = allocated_ptr.expect("Read/ReadFixed must invoke buffer_allocation");
                 assert_eq!(sqe_addr(&entry), ptr.addr() as u64);
+                let _ = format!("{source:?}");
                 source.add_waiter_single(Waker::noop());
                 drop(source);
                 unsafe {
@@ -8747,6 +8786,84 @@ mod tests {
                 );
                 assert_eq!(map.borrow().occupied(), 0);
             }
+
+            let sock_recv_src = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::SockRecv(None),
+                None,
+                None,
+            );
+            let mut map = SourceMap::default();
+            queue_request_into_ring(
+                &mut ring,
+                &sock_recv_src,
+                UringOpDescriptor::SockRecv(16, 0),
+                &mut map,
+            );
+            let ops = ring.extract_next_chain(&mut map);
+            let ud = ops[0].user_data;
+            let entry = fill_sqe(&ops[0], |_| None, &mut map);
+            let recv_ptr = match &mut *sock_recv_src.source_type_mut() {
+                SourceType::SockRecv(Some(b)) => b.as_mut_ptr(),
+                other => panic!("unexpected source type: {other:?}"),
+            };
+            assert_eq!(sqe_addr(&entry), recv_ptr.addr() as u64);
+            let _ = format!("{sock_recv_src:?}");
+            sock_recv_src.add_waiter_single(Waker::noop());
+            drop(sock_recv_src);
+            unsafe {
+                std::ptr::write(recv_ptr.with_addr(sqe_addr(&entry) as usize), 0xAB);
+            }
+            let map = Rc::new(RefCell::new(map));
+            process_one_event(
+                Some(synthetic_cqe(ud, 1)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(map.borrow().occupied(), 0);
+
+            let mut rx_buf = crate::net::OwnedRxBuf::new(vec![0u8; 16]);
+            let pre_rx_ptr = rx_buf.as_mut_ptr();
+            let recv_into_src = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::SockRecvInto(Some(rx_buf)),
+                None,
+                None,
+            );
+            let mut map = SourceMap::default();
+            queue_request_into_ring(
+                &mut ring,
+                &recv_into_src,
+                UringOpDescriptor::SockRecvInto(0),
+                &mut map,
+            );
+            let ops = ring.extract_next_chain(&mut map);
+            let ud = ops[0].user_data;
+            let entry = fill_sqe(&ops[0], |_| None, &mut map);
+            assert_eq!(sqe_addr(&entry), pre_rx_ptr.addr() as u64);
+            let _ = format!("{recv_into_src:?}");
+            recv_into_src.add_waiter_single(Waker::noop());
+            unsafe {
+                std::ptr::write(pre_rx_ptr.with_addr(sqe_addr(&entry) as usize), 0xCD);
+            }
+            let _ = format!("{recv_into_src:?}");
+            drop(recv_into_src);
+            unsafe {
+                std::ptr::write(pre_rx_ptr.with_addr(sqe_addr(&entry) as usize).add(1), 0xEF);
+            }
+            let map = Rc::new(RefCell::new(map));
+            process_one_event(
+                Some(synthetic_cqe(ud, 2)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(map.borrow().occupied(), 0);
         }
 
         #[cfg(not(miri))]

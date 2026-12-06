@@ -13,7 +13,6 @@ use crate::{
 use log::debug;
 use std::{
     cell::{Ref, RefCell},
-    convert::TryInto,
     io,
     os::{
         fd::{BorrowedFd, IntoRawFd, OwnedFd},
@@ -620,8 +619,7 @@ impl GlommioFile {
                 Some(self.as_raw_fd()),
             )
         })?;
-        let stype = source.extract_source_type();
-        stype.try_into()
+        source.extract_statx()
     }
 
     pub(crate) async fn file_size(&self) -> Result<u64> {

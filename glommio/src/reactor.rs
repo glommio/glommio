@@ -22,14 +22,14 @@ use io_uring::CompletionStatus;
 use nix::sys::socket::{MsgFlags, SockaddrLike, SockaddrStorage};
 use smallvec::SmallVec;
 
-use crate::sys::source::{ConnectAddr, NativePath, RecvMsgStorage, SendMsgStorage};
+use crate::sys::source::{ConnectAddr, NativePath, RecvMsgStorage, SendMsgStorage, StatxStorage};
 use crate::{
     io::{FileScheduler, IoScheduler, ScheduledSource},
     sys::SockAddrStorage,
     sys::{
         self, blocking::BlockingThreadPool, common_flags, read_flags, DirectIo, DmaBuffer,
         DmaSource, IoBuffer, PollableStatus, SleepNotifier, Source, SourceType, StatsCollection,
-        Statx, MAX_RW_COUNT,
+        MAX_RW_COUNT,
     },
     IoRequirements, IoStats, Latency, TaskQueueHandle,
 };
@@ -876,16 +876,7 @@ impl Reactor {
     }
 
     pub(crate) fn statx(&self, raw: RawFd) -> Source {
-        let statx_buf = unsafe {
-            let statx_buf = mem::MaybeUninit::<Statx>::zeroed();
-            statx_buf.assume_init()
-        };
-
-        let source = self.new_source(
-            raw,
-            SourceType::Statx(Box::new(RefCell::new(statx_buf))),
-            None,
-        );
+        let source = self.new_source(raw, SourceType::Statx(StatxStorage::new()), None);
         self.sys.statx_fd(&source);
         source
     }

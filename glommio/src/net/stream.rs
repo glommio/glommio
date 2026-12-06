@@ -29,9 +29,19 @@ use crate::Result;
 /// reads by handing its memory over in one of these from
 /// [`take_kernel_buffer`](RxBuf::take_kernel_buffer), and gets it back in
 /// [`restore_kernel_buffer`](RxBuf::restore_kernel_buffer).
-#[derive(Debug)]
 pub struct OwnedRxBuf {
     memory: Vec<u8>,
+}
+
+impl std::fmt::Debug for OwnedRxBuf {
+    /// Formats buffer metadata only without reading the backing slice bytes,
+    /// which may be concurrently written by an in-flight `IORING_OP_RECV`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedRxBuf")
+            .field("ptr", &self.memory.as_ptr())
+            .field("len", &self.memory.len())
+            .finish()
+    }
 }
 
 impl OwnedRxBuf {

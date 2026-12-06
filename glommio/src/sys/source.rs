@@ -153,7 +153,7 @@ impl Drop for ConnectAddr {
 struct SendMsgInner {
     hdr: libc::msghdr,
     iov: libc::iovec,
-    addr: libc::sockaddr_storage,
+    addr: MaybeUninit<libc::sockaddr_storage>,
 }
 
 /// Heap-pinned storage for an in-flight `IORING_OP_SENDMSG` submission.
@@ -180,13 +180,16 @@ impl SendMsgStorage {
     ///
     /// # Safety
     ///
-    /// - `libc::msghdr` and `libc::sockaddr_storage` are plain C-ABI structs
-    ///   for which all-zero bytes are valid, so `std::mem::zeroed()` is sound.
+    /// - `libc::msghdr` is a plain C-ABI struct for which all-zero bytes are
+    ///   valid, so `std::mem::zeroed()` is sound; `storage.addr` is
+    ///   `MaybeUninit<libc::sockaddr_storage>` initialized via
+    ///   `MaybeUninit::zeroed()`.
     /// - When `addr_len > 0`, `addr.as_ptr()` is valid for reads of `addr_len`
     ///   bytes by the [`SockaddrLike`](nix::sys::socket::SockaddrLike)
     ///   contract, `storage.addr` is a freshly allocated distinct
-    ///   `libc::sockaddr_storage` whose size is checked to be `>= addr_len`,
-    ///   and copying as `MaybeUninit<u8>` tolerates any padding bytes.
+    ///   `MaybeUninit<libc::sockaddr_storage>` whose size is checked to be
+    ///   `>= addr_len`, and copying as `MaybeUninit<u8>` into `MaybeUninit`
+    ///   storage soundly preserves any uninitialized padding bytes from `addr`.
     /// - `raw` comes directly from `Box::into_raw`, so projecting and writing
     ///   its `hdr` fields and constructing `NonNull::new_unchecked(raw)` are
     ///   sound.
@@ -202,13 +205,13 @@ impl SendMsgStorage {
                 iov_base: buf.as_ptr() as *mut libc::c_void,
                 iov_len: buf.len(),
             },
-            addr: unsafe { std::mem::zeroed() },
+            addr: MaybeUninit::zeroed(),
         });
         if addr_len > 0 {
             unsafe {
                 ptr::copy_nonoverlapping(
                     addr.as_ptr().cast::<MaybeUninit<u8>>(),
-                    (&mut storage.addr as *mut libc::sockaddr_storage).cast::<MaybeUninit<u8>>(),
+                    storage.addr.as_mut_ptr().cast::<MaybeUninit<u8>>(),
                     addr_len as usize,
                 );
             }
@@ -315,27 +318,27 @@ impl RecvMsgStorage {
     ///
     /// # Safety
     ///
-    /// `self.ptr` points to a live, properly aligned `RecvMsgInner` allocation
-    /// not currently in flight in the kernel.
-    pub(crate) fn prepare(&mut self, buf_ptr: *mut u8, buf_len: usize) -> *mut libc::msghdr {
+    /// Must only be called when no `IORING_OP_RECVMSG` SQE referencing this
+    /// [`RecvMsgStorage`] is currently in flight in the kernel, and the caller
+    /// must keep `(buf_ptr, buf_len)` valid for kernel writes until the
+    /// submitted SQE retires.
+    pub(crate) unsafe fn prepare(&mut self, buf_ptr: *mut u8, buf_len: usize) -> *mut libc::msghdr {
         let raw = self.ptr.as_ptr();
-        unsafe {
-            let hdr = ptr::addr_of_mut!((*raw).hdr);
-            let iov = ptr::addr_of_mut!((*raw).iov);
-            let msg_name = ptr::addr_of_mut!((*raw).msg_name);
+        let hdr = ptr::addr_of_mut!((*raw).hdr);
+        let iov = ptr::addr_of_mut!((*raw).iov);
+        let msg_name = ptr::addr_of_mut!((*raw).msg_name);
 
-            ptr::addr_of_mut!((*iov).iov_base).write(buf_ptr.cast::<libc::c_void>());
-            ptr::addr_of_mut!((*iov).iov_len).write(buf_len);
+        ptr::addr_of_mut!((*iov).iov_base).write(buf_ptr.cast::<libc::c_void>());
+        ptr::addr_of_mut!((*iov).iov_len).write(buf_len);
 
-            let msg_namelen =
-                std::mem::size_of::<nix::sys::socket::sockaddr_storage>() as libc::socklen_t;
-            ptr::addr_of_mut!((*hdr).msg_name).write(msg_name.cast::<libc::c_void>());
-            ptr::addr_of_mut!((*hdr).msg_namelen).write(msg_namelen);
-            ptr::addr_of_mut!((*hdr).msg_iov).write(iov);
-            ptr::addr_of_mut!((*hdr).msg_iovlen).write(1);
+        let msg_namelen =
+            std::mem::size_of::<nix::sys::socket::sockaddr_storage>() as libc::socklen_t;
+        ptr::addr_of_mut!((*hdr).msg_name).write(msg_name.cast::<libc::c_void>());
+        ptr::addr_of_mut!((*hdr).msg_namelen).write(msg_namelen);
+        ptr::addr_of_mut!((*hdr).msg_iov).write(iov);
+        ptr::addr_of_mut!((*hdr).msg_iovlen).write(1);
 
-            hdr
-        }
+        hdr
     }
 
     /// Returns the raw `*mut libc::msghdr` pointer without mutating fields,
@@ -442,6 +445,75 @@ impl Drop for EventFdBuffer {
     /// and is never aliased or freed elsewhere. `Reactor` drops all `IoUring`
     /// instances before `eventfd_src` and `source_map`, guaranteeing the
     /// kernel can no longer write through `self.ptr` when this runs.
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// Heap-pinned [`Statx`] output buffer for `IORING_OP_STATX` submissions.
+///
+/// Storing the output buffer behind `NonNull<Statx>` isolates kernel-written
+/// metadata bytes from `RefCell<InnerSource>` borrows and `Debug` formatting
+/// while the `statx` SQE is in flight under Stacked Borrows and Tree Borrows.
+pub(crate) struct StatxStorage {
+    ptr: NonNull<Statx>,
+}
+
+impl StatxStorage {
+    /// Allocates a zero-initialized heap-pinned [`Statx`] buffer.
+    ///
+    /// # Safety
+    ///
+    /// [`Statx`] is a plain C-ABI struct for which all-zero bytes are a valid
+    /// bit pattern, so `MaybeUninit::<Statx>::zeroed().assume_init()` is sound,
+    /// and `Box::into_raw` never returns a null pointer.
+    pub(crate) fn new() -> Self {
+        let statx = unsafe { MaybeUninit::<Statx>::zeroed().assume_init() };
+        let raw = Box::into_raw(Box::new(statx));
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr }
+    }
+
+    /// Returns the raw `*mut Statx` pointer for `IORING_OP_STATX`, derived
+    /// directly from `self.ptr` without forming intermediate references.
+    pub(crate) fn as_mut_ptr(&self) -> *mut Statx {
+        self.ptr.as_ptr()
+    }
+
+    /// Consumes this [`StatxStorage`] and returns the [`Statx`] populated by
+    /// the kernel after the `IORING_OP_STATX` SQE has retired.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called after the `IORING_OP_STATX` SQE has retired from
+    /// the kernel so no concurrent kernel writes to `self.ptr` remain
+    /// possible.
+    pub(crate) unsafe fn into_statx(self) -> Statx {
+        let raw = self.ptr.as_ptr();
+        std::mem::forget(self);
+        *Box::from_raw(raw)
+    }
+}
+
+impl fmt::Debug for StatxStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatxStorage")
+            .field("ptr", &self.ptr)
+            .finish()
+    }
+}
+
+impl Drop for StatxStorage {
+    /// Frees the heap-pinned [`Statx`] owned by this [`StatxStorage`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`StatxStorage::new`] and
+    /// is never aliased or freed elsewhere; [`StatxStorage`] is only dropped
+    /// after its owning [`Source`](super::Source) has retired from the kernel
+    /// (or was cancelled prior to submission, or after ring teardown).
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.ptr.as_ptr()));
@@ -603,7 +675,7 @@ pub(crate) enum SourceType {
     Close,
     LinkRings,
     ForeignNotifier(EventFdBuffer, bool),
-    Statx(Box<RefCell<Statx>>),
+    Statx(StatxStorage),
     Timeout(TimeoutSpec, u32),
     /// A connect operation that optionally owns the connecting socket
     /// descriptor until the kernel retires the SQE, preventing synchronous
@@ -944,19 +1016,6 @@ impl Drop for RecvMultiState {
     }
 }
 
-impl TryFrom<SourceType> for Statx {
-    type Error = GlommioError<()>;
-
-    fn try_from(value: SourceType) -> Result<Self, Self::Error> {
-        match value {
-            SourceType::Statx(buf) => Ok(buf.into_inner()),
-            src => Err(GlommioError::ReactorError(
-                ReactorErrorKind::IncorrectSourceType(format!("{src:?}")),
-            )),
-        }
-    }
-}
-
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum EnqueuedStatus {
     Enqueued,
@@ -1102,6 +1161,41 @@ impl Source {
             SourceType::Read(_, Some(buffer)) => buffer,
             SourceType::Write(_, buffer) => buffer,
             x => panic!("Could not extract buffer. Source: {:?}", x),
+        }
+    }
+
+    /// Extracts the completed [`Statx`] metadata after an `IORING_OP_STATX`
+    /// source has retired successfully.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source is still enqueued in a ring or has not completed
+    /// with `Ok(_)`.
+    ///
+    /// # Safety
+    ///
+    /// Asserting `inner.enqueued.is_none()` and
+    /// `matches!(inner.wakers.result, Some(Ok(_)))` proves the kernel has
+    /// retired the `IORING_OP_STATX` SQE before [`StatxStorage::into_statx`]
+    /// reads and frees the `Statx` buffer.
+    pub(crate) fn extract_statx(self) -> Result<Statx, GlommioError<()>> {
+        let stype = {
+            let mut inner = self.inner.borrow_mut();
+            assert!(
+                inner.enqueued.is_none(),
+                "cannot extract statx while operation is still in flight"
+            );
+            assert!(
+                matches!(inner.wakers.result, Some(Ok(_))),
+                "cannot extract statx from an incomplete or failed statx source"
+            );
+            inner.update_source_type(SourceType::Invalid)
+        };
+        match stype {
+            SourceType::Statx(storage) => Ok(unsafe { storage.into_statx() }),
+            src => Err(GlommioError::ReactorError(
+                ReactorErrorKind::IncorrectSourceType(format!("{src:?}")),
+            )),
         }
     }
 
@@ -1342,7 +1436,7 @@ impl Drop for Source {
 mod tests {
     use super::{
         Arrival, ConnectAddr, EventFdBuffer, PinnedTimespec, RecvMsgStorage, SendMsgStorage,
-        Source, SourceType, TimeoutSpec,
+        Source, SourceType, StatxStorage, TimeoutSpec,
     };
     use crate::{
         sys::{DmaBuffer, ProvidedBuffers, SockAddrStorage},
@@ -1702,6 +1796,32 @@ mod tests {
         let sin6 = unsafe { std::ptr::read(hdr6.msg_name.cast::<libc::sockaddr_in6>()) };
         assert_eq!(i32::from(sin6.sin6_family), libc::AF_INET6);
         assert_eq!(u16::from_be(sin6.sin6_port), 6060);
+
+        let mut buf0 = DmaBuffer::new(8).unwrap();
+        buf0.as_bytes_mut()[..2].copy_from_slice(b"ok");
+        buf0.trim_to_size(2);
+        let source0 = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::SockSendMsg(SendMsgStorage::new(buf0, ())),
+            None,
+            None,
+        );
+        let hdr0_ptr = match &*source0.source_type() {
+            SourceType::SockSendMsg(storage) => storage.as_msghdr_ptr(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+        let _ = format!("{source0:?}");
+        source0.add_waiter_single(std::task::Waker::noop());
+        let hdr0 = unsafe { std::ptr::read(hdr0_ptr) };
+        assert_eq!(hdr0.msg_namelen, 0);
+        assert!(!hdr0.msg_name.is_null());
+        assert_eq!(hdr0.msg_iovlen as usize, 1);
+        let iov0 = unsafe { std::ptr::read(hdr0.msg_iov) };
+        assert_eq!(iov0.iov_len, 2);
+        let payload0 =
+            unsafe { std::slice::from_raw_parts(iov0.iov_base.cast::<u8>(), iov0.iov_len) };
+        assert_eq!(payload0, b"ok");
     }
 
     /// `RecvMsgStorage`'s `msghdr`, `msg_iov`, `iov_base`, and `msg_name`
@@ -1736,7 +1856,7 @@ mod tests {
             let mut buf = DmaBuffer::new(32).unwrap();
             match &mut *source.source_type_mut() {
                 SourceType::SockRecvMsg(slot, storage) => {
-                    let hdr = storage.prepare(buf.as_mut_ptr(), 32);
+                    let hdr = unsafe { storage.prepare(buf.as_mut_ptr(), 32) };
                     *slot = Some(buf);
                     hdr
                 }
@@ -1784,7 +1904,7 @@ mod tests {
 
         let mut empty_storage = RecvMsgStorage::new();
         let mut dummy = DmaBuffer::new(8).unwrap();
-        let empty_hdr = empty_storage.prepare(dummy.as_mut_ptr(), 8);
+        let empty_hdr = unsafe { empty_storage.prepare(dummy.as_mut_ptr(), 8) };
         unsafe {
             std::ptr::addr_of_mut!((*empty_hdr).msg_namelen).write(0);
             let unix_addr: nix::sys::socket::UnixAddr = empty_storage.into_sockaddr().unwrap();
@@ -1849,5 +1969,75 @@ mod tests {
             assert_eq!(source.is_installed(), Some(false));
             assert_eq!(unsafe { std::ptr::read(ptr.cast::<u64>()) }, count);
         }
+    }
+
+    /// `StatxStorage`'s raw pointer survives later `RefCell<InnerSource>`
+    /// mutable borrows, `&mut StatxStorage` retags, and `Debug` formatting
+    /// while the kernel writes metadata, preserves pointer-sized niche
+    /// optimization, and returns the populated `Statx` via `extract_statx`
+    /// once retired.
+    ///
+    /// # Safety
+    ///
+    /// Simulated kernel writes target the heap-pinned `Statx` owned by
+    /// `source` before `extract_statx` consumes it after completion.
+    #[test]
+    fn statx_storage_pointer_survives_inner_source_mutable_borrows() {
+        assert_eq!(
+            std::mem::size_of::<StatxStorage>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<StatxStorage>>(),
+            std::mem::size_of::<usize>()
+        );
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Statx(StatxStorage::new()),
+            None,
+            None,
+        );
+        let statx_ptr = match &*source.source_type() {
+            SourceType::Statx(storage) => storage.as_mut_ptr(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+
+        let _ = format!("{source:?}");
+        source.add_waiter_single(std::task::Waker::noop());
+        {
+            let mut inner = source.inner.borrow_mut();
+            if let SourceType::Statx(storage) = &mut inner.source_type {
+                fn retag_mut<T>(_: &mut T) {}
+                retag_mut(storage);
+            }
+        }
+
+        unsafe {
+            std::ptr::addr_of_mut!((*statx_ptr).stx_size).write(4096);
+            std::ptr::addr_of_mut!((*statx_ptr).stx_ino).write(77);
+        }
+        let _ = format!("{source:?}");
+
+        source.inner.borrow_mut().wakers.result = Some(Ok(0));
+        let statx = source.extract_statx().unwrap();
+        assert_eq!(statx.stx_size, 4096);
+        assert_eq!(statx.stx_ino, 77);
+    }
+
+    /// Calling `extract_statx` on an incomplete `Statx` source must panic
+    /// rather than reading an unretired kernel buffer.
+    #[test]
+    #[should_panic(expected = "cannot extract statx from an incomplete or failed statx source")]
+    fn extract_statx_while_incomplete_panics() {
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Statx(StatxStorage::new()),
+            None,
+            None,
+        );
+        let _ = source.extract_statx();
     }
 }

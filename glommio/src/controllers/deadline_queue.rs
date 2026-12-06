@@ -7,7 +7,7 @@ use crate::{
     channels::local_channel::{self, LocalReceiver, LocalSender},
     controllers::ControllerStatus,
     enclose,
-    sync::wait_queue::{WaitNode, WaitQueue},
+    sync::wait_queue::{wake_each, WaitNode, WaitQueue},
     task, Latency, Shares, SharesManager, TaskQueueHandle,
 };
 use futures_lite::StreamExt;
@@ -215,16 +215,23 @@ impl<T> PinnedDrop for SendTurnWaiter<'_, T> {
         if *this.acquired {
             return;
         }
-        let removed = this.queue.take_entry(*this.id);
-        if this.node.is_woken() {
-            this.queue.release_send_turn();
-        } else if this.node.is_parked() {
+        if this.node.is_parked() {
             let mut gate = this.queue.send_gate.borrow_mut();
             unsafe { gate.waiters.cancel(this.node.as_ref()) };
             drop(gate);
-            drop(this.node.take_waker());
+            let waker = this.node.take_waker();
+            let removed = this.queue.take_entry(*this.id);
+            drop(waker);
+            drop(removed);
+        } else {
+            let handoff = this
+                .node
+                .is_woken()
+                .then(|| scopeguard::guard((), |()| this.queue.release_send_turn()));
+            let removed = this.queue.take_entry(*this.id);
+            drop(handoff);
+            drop(removed);
         }
-        drop(removed);
     }
 }
 
@@ -246,10 +253,11 @@ impl<T> SendTurnGuard<'_, T> {
 
 impl<T> Drop for SendTurnGuard<'_, T> {
     fn drop(&mut self) {
+        let handoff = scopeguard::guard((), |()| self.queue.release_send_turn());
         let removed = (!self.sent)
             .then(|| self.queue.take_entry(self.id))
             .flatten();
-        self.queue.release_send_turn();
+        drop(handoff);
         drop(removed);
     }
 }
@@ -473,8 +481,11 @@ impl<T> InnerQueue<T> {
 
     /// Releases the FIFO send turn, passing ownership directly to the next
     /// queued waiter if one exists so newcomers cannot barge ahead.
+    ///
+    /// Routes waking through [`wake_each`] so a panicking custom waker during
+    /// unwind cannot trigger a double-panic abort.
     fn release_send_turn(&self) {
-        let waker = {
+        let mut waker = {
             let mut gate = self.send_gate.borrow_mut();
             debug_assert!(gate.locked, "release_send_turn called while unlocked");
             if let Some(waker) = gate.waiters.wake_first() {
@@ -484,9 +495,7 @@ impl<T> InnerQueue<T> {
                 None
             }
         };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        wake_each(|| waker.take());
     }
 
     /// Detaches the entry with `id` from `queue` without running the source's
@@ -984,18 +993,88 @@ mod test {
                 queue.queue.queue.borrow().is_empty(),
                 "completed item stayed stuck in InnerQueue.queue"
             );
-            for entry in queue.queue.queue.borrow_mut().iter_mut() {
-                entry.expiration -= Duration::from_secs(100);
-            }
             assert!(
                 queue.queue.shares() < 1000,
-                "stuck entry pinned shares at 1000"
+                "empty queue should not have shares pinned at 1000"
             );
             queue
                 .push_work(Rc::new(Due(Duration::from_secs(1))))
                 .await
                 .expect("queue admission was wedged by a stuck entry");
         });
+    }
+
+    /// Design guard: if a parked `SendTurnWaiter` is dropped while
+    /// `InnerQueue.queue` is borrowed, unlinking the `WaitNode` before
+    /// `take_entry` prevents `WaitNode::drop` from aborting the process.
+    #[test]
+    fn parked_send_turn_waiter_unlinks_before_borrowing_queue_on_drop() {
+        let queue = InnerQueue::<u32>::new(Duration::from_millis(250));
+        let id1 = queue.admit(Rc::new(Due(Duration::from_secs(10)))).unwrap();
+        let id2 = queue.admit(Rc::new(Due(Duration::from_secs(20)))).unwrap();
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut first = Box::pin(queue.acquire_send_turn(id1));
+        let Poll::Ready(mut guard1) = first.as_mut().poll(&mut cx) else {
+            panic!("first caller should acquire uncontended send turn");
+        };
+
+        let mut second = Box::pin(queue.acquire_send_turn(id2));
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _borrow = queue.queue.borrow();
+            drop(second);
+        }));
+        assert!(result.is_err());
+        assert!(queue.send_gate.borrow().waiters.is_empty());
+
+        guard1.mark_sent();
+        drop(guard1);
+        assert!(!queue.send_gate.borrow().locked);
+        queue.complete(id1);
+        let _ = queue.take_entry(id2);
+    }
+
+    /// Design guard: a panicking custom waker woken from `release_send_turn`
+    /// while already unwinding is suppressed by `wake_each` instead of
+    /// triggering a double-panic abort.
+    #[test]
+    fn release_send_turn_suppresses_waker_panic_during_unwind() {
+        struct PanicWaker;
+        impl std::task::Wake for PanicWaker {
+            fn wake(self: std::sync::Arc<Self>) {
+                panic!("waker exploded");
+            }
+        }
+
+        let queue = InnerQueue::<u32>::new(Duration::from_millis(250));
+        let id1 = queue.admit(Rc::new(Due(Duration::from_secs(10)))).unwrap();
+        let id2 = queue.admit(Rc::new(Due(Duration::from_secs(20)))).unwrap();
+
+        let noop = std::task::Waker::noop();
+        let mut cx_noop = Context::from_waker(noop);
+        let mut first = Box::pin(queue.acquire_send_turn(id1));
+        let Poll::Ready(guard1) = first.as_mut().poll(&mut cx_noop) else {
+            panic!("first caller should acquire uncontended send turn");
+        };
+
+        let bad_waker = std::task::Waker::from(std::sync::Arc::new(PanicWaker));
+        let mut cx_bad = Context::from_waker(&bad_waker);
+        let mut second = Box::pin(queue.acquire_send_turn(id2));
+        assert!(second.as_mut().poll(&mut cx_bad).is_pending());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard1;
+            panic!("caller unwind");
+        }));
+        assert!(result.is_err());
+
+        drop(second);
+        assert!(queue.queue.borrow().is_empty());
+        assert!(!queue.send_gate.borrow().locked);
     }
 
     /// Regression test: concurrent `push_work` callers execute in strict FIFO

@@ -210,6 +210,17 @@ impl<'a, T> Future for SendTurnWaiter<'a, T> {
 
 #[pinned_drop]
 impl<T> PinnedDrop for SendTurnWaiter<'_, T> {
+    /// Cancels this waiter if it has not yet acquired the send turn.
+    ///
+    /// # Safety
+    ///
+    /// When `this.node.is_parked()` holds, `self` is pinned (`Pin<&mut Self>`)
+    /// and `node` is structurally pinned (`#[pin]`), so `node`'s address has
+    /// not moved since [`Self::poll`] linked it into
+    /// `this.queue.send_gate.waiters` (the only wait queue `node` is ever
+    /// parked in). Calling `gate.waiters.cancel(this.node.as_ref())` under the
+    /// mutable borrow of `send_gate` unlinks `node` before `SendTurnWaiter`'s
+    /// storage and intrusive link are dropped.
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         if *this.acquired {

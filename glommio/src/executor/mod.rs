@@ -445,25 +445,36 @@ impl TaskQueue {
     /// to query the executor (for example via
     /// [`ExecutorProxy::current_task_queue`] or
     /// [`ExecutorProxy::task_queue_stats`]) without hitting a `BorrowMutError`,
-    /// and leaves the queue unborrowed if a callback panics.
+    /// and leaves the queue unborrowed if a callback panics. Clearing
+    /// `yielded` after dynamic share callbacks return ensures a callback that
+    /// manually polls [`ExecutorProxy::yield_task_queue_now`] cannot end the
+    /// slice before a runnable task is polled.
     fn prepare_to_run(queue: &RefCell<Self>, now: Instant, reactor: &reactor::Reactor) {
         let (io_requirements, dynamic_shares) = {
             let mut queue_ref = queue.borrow_mut();
-            queue_ref.yielded = false;
             let dynamic_shares = match &queue_ref.shares {
-                Shares::Static(_) => None,
+                Shares::Static(_) => {
+                    queue_ref.yielded = false;
+                    None
+                }
                 Shares::Dynamic(bm) => Some((Rc::clone(bm), queue_ref.last_adjustment)),
             };
             (queue_ref.io_requirements, dynamic_shares)
         };
         reactor.inform_io_requirements(io_requirements);
         if let Some((bm, last_adjustment)) = dynamic_shares {
-            if now.saturating_duration_since(last_adjustment) > bm.adjustment_period() {
-                let reciprocal_shares = Shares::Dynamic(bm).reciprocal_shares();
-                let mut queue_ref = queue.borrow_mut();
+            let updated = if now.saturating_duration_since(last_adjustment) > bm.adjustment_period()
+            {
+                Some(Shares::Dynamic(bm).reciprocal_shares())
+            } else {
+                None
+            };
+            let mut queue_ref = queue.borrow_mut();
+            if let Some(reciprocal_shares) = updated {
                 queue_ref.last_adjustment = now;
                 queue_ref.stats.reciprocal_shares = reciprocal_shares;
             }
+            queue_ref.yielded = false;
         }
     }
 
@@ -9559,6 +9570,83 @@ mod test {
         let res = ex.run(async { 7 });
         assert_eq!(res, 7);
         assert!(checks.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// Regression test: a `SharesManager` that manually polls
+    /// `yield_task_queue_now()` inside `adjustment_period()` (even when
+    /// `shares()` is not invoked) or inside `shares()` must not cause the
+    /// slice to end before polling a runnable task.
+    #[test]
+    fn shares_manager_yield_during_adjustment_does_not_skip_slice() {
+        struct YieldingSharesManager {
+            yield_on_period: bool,
+            period_calls: Cell<usize>,
+            shares_calls: Cell<usize>,
+        }
+
+        impl YieldingSharesManager {
+            fn trigger_yield() {
+                let ex = crate::executor();
+                let mut fut = std::pin::pin!(ex.yield_task_queue_now());
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let _ = fut.as_mut().poll(&mut cx);
+            }
+        }
+
+        impl SharesManager for YieldingSharesManager {
+            fn shares(&self) -> usize {
+                self.shares_calls.set(self.shares_calls.get() + 1);
+                if !self.yield_on_period {
+                    Self::trigger_yield();
+                }
+                500
+            }
+
+            fn adjustment_period(&self) -> Duration {
+                self.period_calls.set(self.period_calls.get() + 1);
+                if self.yield_on_period {
+                    Self::trigger_yield();
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::ZERO
+                }
+            }
+        }
+
+        for yield_on_period in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ex = LocalExecutor::default();
+                let manager = Rc::new(YieldingSharesManager {
+                    yield_on_period,
+                    period_calls: Cell::new(0),
+                    shares_calls: Cell::new(0),
+                });
+                let out = ex.run(async {
+                    let tq = crate::executor().create_task_queue(
+                        Shares::Dynamic(manager.clone()),
+                        Latency::NotImportant,
+                        "yielding_shares",
+                    );
+                    let created = Instant::now();
+                    while Instant::now() <= created {
+                        std::hint::spin_loop();
+                    }
+                    let val = crate::spawn_local_into(async { 99 }, tq).unwrap().await;
+                    (val, manager.period_calls.get(), manager.shares_calls.get())
+                });
+                let _ = tx.send(out);
+            });
+            let (val, period_calls, shares_calls) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("queue starved when SharesManager polled yield_task_queue_now()");
+            assert_eq!(val, 99);
+            assert!(period_calls >= 1);
+            if !yield_on_period {
+                assert!(shares_calls >= 1);
+            }
+        }
     }
 
     /// End-to-end guard for issue #269 Bug 4 (livelocks on kernels where a

@@ -118,6 +118,14 @@ pub(crate) struct StallDetector {
     /// handler's `ThreadId` check, and `StallDetector::flush_pending_signals`
     /// always refer to the same thread.
     _not_send: PhantomData<*const ()>,
+    /// Set by `install_trigger` when the trigger thread exits, used in tests
+    /// to assert join completion right at entry to `unregister`.
+    #[cfg(test)]
+    trigger_exited: Arc<AtomicBool>,
+    /// Recorded immediately before `signal_hook::low_level::unregister` in
+    /// `Drop`: true only when `timer_handler` was already taken and joined.
+    #[cfg(test)]
+    joined_at_unregister: Arc<AtomicBool>,
 }
 
 impl StallDetector {
@@ -140,17 +148,24 @@ impl StallDetector {
             .map_err(std::io::Error::from)?,
         );
         let terminated = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let trigger_exited = Arc::new(AtomicBool::new(false));
         let (tx, rx) = crossbeam::channel::bounded(1 << 10);
         let signal_id = StallDetector::install_handler(tx, terminated.clone(), sig)?;
-        let timer_handler =
-            match StallDetector::install_trigger(terminated.clone(), timer.clone(), sig.into()) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    terminated.store(true, Ordering::Release);
-                    signal_hook::low_level::unregister(signal_id);
-                    return Err(err);
-                }
-            };
+        let timer_handler = match StallDetector::install_trigger(
+            terminated.clone(),
+            timer.clone(),
+            sig.into(),
+            #[cfg(test)]
+            trigger_exited.clone(),
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                terminated.store(true, Ordering::Release);
+                signal_hook::low_level::unregister(signal_id);
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             timer,
@@ -161,6 +176,10 @@ impl StallDetector {
             signal_id,
             rx,
             _not_send: PhantomData,
+            #[cfg(test)]
+            trigger_exited,
+            #[cfg(test)]
+            joined_at_unregister: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -197,11 +216,16 @@ impl StallDetector {
         terminated: Arc<AtomicBool>,
         timer: Arc<sys::timerfd::TimerFd>,
         signal: i32,
+        #[cfg(test)] trigger_exited: Arc<AtomicBool>,
     ) -> std::io::Result<JoinHandle<()>> {
         struct SendWrapper(libc::pthread_t);
         unsafe impl Send for SendWrapper {}
         let tid = SendWrapper(nix::sys::pthread::pthread_self());
         thread::Builder::new().spawn(move || {
+            #[cfg(test)]
+            scopeguard::defer! {
+                trigger_exited.store(true, Ordering::Release);
+            }
             let tid = tid;
             while !terminated.load(Ordering::Acquire) && timer.wait().is_ok() {
                 if terminated.load(Ordering::Acquire) {
@@ -274,6 +298,11 @@ impl Drop for StallDetector {
         }
 
         Self::flush_pending_signals();
+        #[cfg(test)]
+        self.joined_at_unregister.store(
+            self.timer_handler.is_none() && self.trigger_exited.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         signal_hook::low_level::unregister(self.signal_id);
     }
 }
@@ -644,6 +673,8 @@ mod test {
     }
 
     rusty_fork_test! {
+        #![rusty_fork(timeout_ms = 60_000)]
+
         /// Thread and descriptor counts are process-wide, so this test forks.
         /// Signal 0 and signals above `SIGRTMAX` make `sigaction` fail.
         #[test]
@@ -737,12 +768,14 @@ mod test {
                 StallDetector::new(0, Box::new(TestHandler::new(nix::libc::SIGUSR1 as u8)))
                     .unwrap();
             let terminated = detector.terminated.clone();
+            let joined_at_unregister = detector.joined_at_unregister.clone();
             let timer = detector.timer.clone();
 
             let watch_ready = Arc::new(AtomicBool::new(false));
             let watch_ready_clone = watch_ready.clone();
             let start_watch_clone = start_watch.clone();
             let release_sigusr2_watch = release_sigusr2.clone();
+            let joined_at_unregister_watch = joined_at_unregister.clone();
             let expected_threads_after_join = threads_before_detector + 1;
             let watcher = thread::spawn(move || {
                 watch_ready_clone.store(true, Ordering::Release);
@@ -754,6 +787,7 @@ mod test {
                 let mut stopped_before_unregister = false;
                 while Instant::now() < deadline {
                     if terminated.load(Ordering::Acquire)
+                        && joined_at_unregister_watch.load(Ordering::Acquire)
                         && threads_and_timerfds().0 == expected_threads_after_join
                     {
                         stopped_before_unregister = true;
@@ -794,6 +828,10 @@ mod test {
             signal_hook::low_level::unregister(sigusr1_id);
             signal_hook::low_level::unregister(sigusr2_id);
 
+            assert!(
+                joined_at_unregister.load(Ordering::Acquire),
+                "StallDetector::drop must complete timer_handler.join() before entering unregister()"
+            );
             assert!(
                 stopped_before_unregister,
                 "StallDetector::drop must set terminated and join timer_handler before \
@@ -911,10 +949,12 @@ mod test {
         #[test]
         fn executor_rapid_stall_and_drop_stress() {
             let before = threads_and_timerfds();
-            let total_detections = Arc::new(AtomicUsize::new(0));
+            let initial_total = Arc::new(AtomicUsize::new(0));
+            let replacement_total = Arc::new(AtomicUsize::new(0));
             let mut handles = Vec::with_capacity(4);
             for worker in 0..4usize {
-                let total_detections = total_detections.clone();
+                let initial_total = initial_total.clone();
+                let replacement_total = replacement_total.clone();
                 handles.push(thread::spawn(move || {
                     for _ in 0..12usize {
                         let initial = FastTestHandler::new(
@@ -942,9 +982,12 @@ mod test {
                             ex.detect_stalls(None).unwrap();
                             crate::executor().yield_task_queue_now().await;
                         });
-                        total_detections.fetch_add(
-                            initial_detections.load(Ordering::Relaxed)
-                                + replacement_detections.load(Ordering::Relaxed),
+                        initial_total.fetch_add(
+                            initial_detections.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        replacement_total.fetch_add(
+                            replacement_detections.load(Ordering::Relaxed),
                             Ordering::Relaxed,
                         );
                     }
@@ -954,8 +997,13 @@ mod test {
                 handle.join().unwrap();
             }
             assert!(
-                total_detections.load(Ordering::Relaxed) > 0,
-                "expected active stall triggers during executor drop stress"
+                initial_total.load(Ordering::Relaxed) > 0,
+                "expected active stall triggers from initial detector during executor drop stress"
+            );
+            assert!(
+                replacement_total.load(Ordering::Relaxed) > 0,
+                "expected active stall triggers from replacement detector during executor drop \
+                 stress"
             );
             assert_threads_and_timerfds_return_to(before);
         }

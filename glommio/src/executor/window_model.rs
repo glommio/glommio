@@ -69,6 +69,9 @@
 //!   behind the least runnable vruntime, the running queue included.
 //! - `WindowPlacement`: a queue activated in a window lands no later than one
 //!   behind the usual place.
+//! - `Livelock`: a round with runnable queues never returns to the reactor
+//!   without polling at least one task, even when `need_preempt` was already
+//!   set before the round or its first slice began.
 //!
 //! # Which rules it mirrors
 //!
@@ -321,6 +324,11 @@ enum Rule {
     /// The current rule with a tie going to the queue that entered the heap
     /// last.
     LastEnteredFirst,
+    /// An earlier design: `run_task_queues` and `run_one_task_queue` checked
+    /// `need_preempt` before polling even a single task in the round, so a
+    /// zero-duration or already-expired preempt timer could livelock without
+    /// making forward progress.
+    PreemptBeforeFirstPoll,
 }
 
 /// How the heap of runnable queues breaks a vruntime tie.
@@ -373,6 +381,9 @@ enum Property {
     /// A queue activated in a window is placed further back than just
     /// behind the usual place, carrying a debt an idle queue would not.
     WindowPlacement,
+    /// `run_task_queues` returned with runnable queues without polling any
+    /// task, which livelocks under an immediately-expiring preempt timer.
+    Livelock,
 }
 
 /// Something reachable that is not a violation but is worth a trace.
@@ -804,6 +815,10 @@ struct State {
     /// `need_preempt`. Its timer wakers run before the drain, its I/O
     /// completions after.
     drained: bool,
+    /// Whether `run_task_queues` has already run a slice in the current round
+    /// (`ran_any` / `ran_in_round`). False before the first slice of a round
+    /// so an already-expired preempt timer cannot livelock before a task runs.
+    round_ran: bool,
     budget: Budget,
     ghost: Ghost,
 }
@@ -1025,6 +1040,7 @@ fn initial(queue_v: &[u8], seeds: &[Seed], inside_run: bool, budget: Budget) -> 
         tied: 0,
         unwind_at: NONE,
         drained: false,
+        round_ran: false,
         budget,
         ghost,
     };
@@ -1044,6 +1060,11 @@ fn canonicalize(s: &mut State, entries: bool) {
         s.least = 0;
         s.last = NONE;
         s.tied = 0;
+    }
+    let in_round = matches!(s.pc, Pc::Round | Pc::SliceStart | Pc::Slice)
+        || (s.pc == Pc::Poll && s.base == Base::Slice);
+    if !in_round {
+        s.round_ran = false;
     }
     let in_react = matches!(
         s.pc,
@@ -1753,6 +1774,7 @@ impl Exec<'_> {
         for t in displaced.into_iter().filter(|t| *t != NONE) {
             self.requeue(t, false);
         }
+        self.s.round_ran = true;
         self.s.pc = Pc::Round;
     }
 
@@ -1832,7 +1854,13 @@ impl Exec<'_> {
     /// leaves to either side.
     fn round_step(&mut self) -> bool {
         let (_, mask) = self.min_candidates();
-        if self.s.preempt {
+        let check_preempt = self.m.rule == Rule::PreemptBeforeFirstPoll || self.s.round_ran;
+        if check_preempt && self.s.preempt {
+            if !self.s.round_ran && mask != 0 {
+                self.fail(Property::Livelock, || {
+                    "run_task_queues returned with runnable queues without polling any task".into()
+                });
+            }
             self.s.pc = Pc::Pass {
                 kind: if mask == 0 {
                     PassKind::Spin
@@ -1965,15 +1993,31 @@ impl Exec<'_> {
 
     /// The run loop of `run_one_task_queue`, between polls.
     fn slice_step(&mut self) {
-        if self.s.preempt {
+        let check_preempt =
+            self.m.rule == Rule::PreemptBeforeFirstPoll || self.s.round_ran || self.s.last != NONE;
+        let q = self.s.cur;
+        if check_preempt && self.s.preempt {
+            if !self.s.round_ran && self.s.last == NONE {
+                self.fail(Property::Livelock, || {
+                    format!("q{q} ended the first slice of a round before polling any task")
+                });
+            }
             self.finish(true, false);
             return;
         }
-        let q = self.s.cur;
         match self.s.queues[q as usize].pop_front() {
             Some(t) => {
                 self.s.last = t;
                 self.on_poll(t, q);
+                if self.s.preempt && !self.s.ghost.open {
+                    let g = &mut self.s.ghost;
+                    g.open = true;
+                    g.p = bit(t);
+                    g.w = 0;
+                    g.pdead = 0;
+                    g.a_v0 = self.s.queues[q as usize].v;
+                    g.a_v1 = g.a_v0;
+                }
                 let kind = if self.s.tasks[t as usize].closed {
                     Kind::Dtor
                 } else {
@@ -1982,7 +2026,7 @@ impl Exec<'_> {
                 self.s.tasks[t as usize].st = St::Running;
                 self.push_frame(t, kind, Base::Slice);
             }
-            None => self.finish(false, false),
+            None => self.finish(self.s.preempt, false),
         }
     }
 
@@ -2057,6 +2101,7 @@ impl Exec<'_> {
             PassKind::React => {
                 self.end_window();
                 self.ghost_close();
+                self.s.round_ran = false;
                 self.s.pc = Pc::Round;
             }
             PassKind::Spin if woke => self.s.pc = loop_top,
@@ -2337,7 +2382,7 @@ impl Model {
     /// that broke ties either way, and they are checked as they ran.
     fn ties(&self) -> Ties {
         match self.rule {
-            Rule::Current => Ties::FirstEntered,
+            Rule::Current | Rule::PreemptBeforeFirstPoll => Ties::FirstEntered,
             Rule::LastEnteredFirst => Ties::LastEntered,
             _ => Ties::EitherWay,
         }
@@ -2847,8 +2892,8 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     ("mod.rs", "fn activation_vruntime(", 0xd7c963cdb438af51),
     ("mod.rs", "fn maybe_activate(", 0x8454b04ddcb9cc66),
     ("mod.rs", "fn push_runnable(", 0x2ae660fc8bfd81a5),
-    ("mod.rs", "fn run_task_queues(", 0x2bb66f39a7fd05ae),
-    ("mod.rs", "fn run_one_task_queue(", 0xf426337dbccdb8f7),
+    ("mod.rs", "fn run_task_queues(", 0x363e25d32b9ddd91),
+    ("mod.rs", "fn run_one_task_queue(", 0x0efca3872abc37df),
     ("mod.rs", "fn finish_task_queue_run(", 0x369084b8815a33ab),
     ("mod.rs", "pub fn run<T>(", 0xe42fa887fcd45e87),
     (
@@ -3833,12 +3878,21 @@ mod tests {
         assert!(unknown.is_empty(), "{report}");
     }
 
-    /// The preempt timer fires after a slice is picked and before its first
-    /// poll: the slice ends having polled nothing, opens no window and is
-    /// charged no step.
+    /// An earlier design checked `need_preempt` before polling even a single
+    /// task in a round, so an immediately-expiring preempt timer returned from
+    /// `run_task_queues` without running any task.
+    #[test]
+    fn finds_livelock_when_preempted_before_first_poll_of_round() {
+        let report = search(Rule::PreemptBeforeFirstPoll, needs(3, 1));
+        trace(&report, Property::Livelock);
+    }
+
+    /// The preempt timer fires after a subsequent slice of a round is picked
+    /// and before its first poll: the slice ends having polled nothing, opens
+    /// no window and is charged no step.
     #[test]
     fn current_rule_preempted_before_first_poll_opens_no_window() {
-        let report = search(Rule::Current, needs(3, 1));
+        let report = search_from(Rule::Current, needs(5, 1), &inits(1, 2));
         assert!(
             report.notes.contains_key(&Note::PreemptedBeforeFirstPoll),
             "{report}"

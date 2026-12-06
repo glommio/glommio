@@ -435,13 +435,46 @@ impl TaskQueue {
         self.yielded
     }
 
-    fn prepare_to_run(&mut self, now: Instant) {
-        self.yielded = false;
-        if let Shares::Dynamic(bm) = &self.shares {
-            if now.saturating_duration_since(self.last_adjustment) > bm.adjustment_period() {
-                self.last_adjustment = now;
-                self.stats.reciprocal_shares = self.shares.reciprocal_shares();
+    /// Prepares `queue` to run a slice at `now`, installing its I/O
+    /// requirements in `reactor` and adjusting dynamic shares without holding
+    /// a `RefCell` borrow on `queue` across user
+    /// [`SharesManager`](crate::SharesManager) callbacks.
+    ///
+    /// Releasing the borrow before invoking `adjustment_period` and `shares`
+    /// allows custom [`SharesManager`](crate::SharesManager) implementations
+    /// to query the executor (for example via
+    /// [`ExecutorProxy::current_task_queue`] or
+    /// [`ExecutorProxy::task_queue_stats`]) without hitting a `BorrowMutError`,
+    /// and leaves the queue unborrowed if a callback panics. Clearing
+    /// `yielded` after dynamic share callbacks return ensures a callback that
+    /// manually polls [`ExecutorProxy::yield_task_queue_now`] cannot end the
+    /// slice before a runnable task is polled.
+    fn prepare_to_run(queue: &RefCell<Self>, now: Instant, reactor: &reactor::Reactor) {
+        let (io_requirements, dynamic_shares) = {
+            let mut queue_ref = queue.borrow_mut();
+            let dynamic_shares = match &queue_ref.shares {
+                Shares::Static(_) => {
+                    queue_ref.yielded = false;
+                    None
+                }
+                Shares::Dynamic(bm) => Some((Rc::clone(bm), queue_ref.last_adjustment)),
+            };
+            (queue_ref.io_requirements, dynamic_shares)
+        };
+        reactor.inform_io_requirements(io_requirements);
+        if let Some((bm, last_adjustment)) = dynamic_shares {
+            let updated = if now.saturating_duration_since(last_adjustment) > bm.adjustment_period()
+            {
+                Some(Shares::Dynamic(bm).reciprocal_shares())
+            } else {
+                None
+            };
+            let mut queue_ref = queue.borrow_mut();
+            if let Some(reciprocal_shares) = updated {
+                queue_ref.last_adjustment = now;
+                queue_ref.stats.reciprocal_shares = reciprocal_shares;
             }
+            queue_ref.yielded = false;
         }
     }
 
@@ -745,9 +778,9 @@ struct ExecutorQueues {
     in_slice: bool,
     /// The index of the queue whose slice is running, while cleanup during
     /// that slice has made another queue the executing one, so that a window
-    /// cleanup opens belongs to the slice that spent the time. It is
-    /// `usize::MAX`, which names no queue, while cleanup runs as the slice is
-    /// set up, with its queue borrowed, and the end of the slice names it.
+    /// cleanup opens belongs to the slice that spent the time. It falls back
+    /// to `usize::MAX`, which names no queue, if the slice's queue is borrowed
+    /// when cleanup enters, and the end of the slice names it.
     slice_owner: Option<usize>,
     /// How many queues ask for each `Latency::Matters` duration, runnable or
     /// idle, so that the preempt timer follows the tightest of them without a
@@ -1287,7 +1320,10 @@ impl LocalExecutorBuilder {
     /// Lower values mean task queues will switch execution more often, which
     /// can help latency but harm throughput. When individual task queues
     /// are present, this value can still be dynamically lowered through the
-    /// [`Latency`] setting.
+    /// [`Latency`] setting. Even when set to [`Duration::ZERO`] (or when the
+    /// timer expires before a round begins), the scheduler still polls at
+    /// least one runnable task per round so execution always makes forward
+    /// progress.
     ///
     /// Default is 100ms.
     ///
@@ -2181,6 +2217,11 @@ impl LocalExecutor {
 
     /// Services task queues until preempted or until none is runnable.
     ///
+    /// At least one slice is entered before `need_preempt` can end the round,
+    /// and that first slice polls at least one task before `need_preempt` can
+    /// break its loop, so a zero-duration or already-expired preempt timer
+    /// cannot livelock the executor without making forward progress.
+    ///
     /// This used to answer whether anything had run, which is a different
     /// question with the same shape: being interrupted before servicing a queue
     /// is not the same as having nothing to run, and the caller parks on the
@@ -2189,18 +2230,20 @@ impl LocalExecutor {
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     fn run_task_queues(&self) -> TaskQueueRun {
         self.context.end_preempted_window();
+        let mut ran_any = false;
         loop {
             self.context.reactor.sys.install_eventfd();
-            if self.need_preempt() {
+            if ran_any && self.need_preempt() {
                 return if self.context.queues.borrow().active_executors.is_empty() {
                     TaskQueueRun::Idle
                 } else {
                     TaskQueueRun::Runnable
                 };
             }
-            if !self.run_one_task_queue() {
+            if !self.run_one_task_queue(ran_any) {
                 return TaskQueueRun::Idle;
             }
+            ran_any = true;
         }
     }
 
@@ -2212,14 +2255,24 @@ impl LocalExecutor {
     ///
     /// The guard that ends the run is armed before anything else runs: a
     /// queue's shares manager and the stall detector are user code, and a
-    /// panic in either must not leave the run marked as under way. The run is
-    /// ended before the stall detector's guard is dropped, since dropping that
-    /// guard reports a stall through user code that can take a while, and the
-    /// queue must not be charged for it. A run that unwinds drops the stall
-    /// guard first.
+    /// panic in either must not leave the run marked as under way. Neither
+    /// callback runs while the queue is borrowed, so either may query the
+    /// executor without hitting a `BorrowMutError`. The run is ended before
+    /// the stall detector's guard is dropped, since dropping that guard
+    /// reports a stall through user code that can take a while, and the queue
+    /// must not be charged for it. A run that unwinds drops the stall guard
+    /// first.
+    ///
+    /// When `ran_in_round` is `false` (this is the first slice of the round),
+    /// `need_preempt` does not cut the loop short before the first task is
+    /// polled, guaranteeing forward progress even under a zero-duration or
+    /// already-expired preempt timer. Clearing `yielded` before the first poll
+    /// likewise prevents any setup callback (`SharesManager` or
+    /// `StallDetectionHandler::threshold`) from ending the slice before a
+    /// runnable task is polled.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn run_one_task_queue(&self) -> bool {
+    fn run_one_task_queue(&self, ran_in_round: bool) -> bool {
         let mut tq = self.context.queues.borrow_mut();
         let candidate = tq.active_executors.pop();
         tq.stats.scheduler_runs += 1;
@@ -2239,41 +2292,41 @@ impl LocalExecutor {
             let preempted = preempted.map(|task| (task, least_vruntime));
             self.finish_task_queue_run(queue, time.elapsed(), tasks_executed, preempted)
         });
-        {
-            let mut queue_ref = run.0.borrow_mut();
-            queue_ref.prepare_to_run(time);
-            self.context
-                .reactor
-                .inform_io_requirements(queue_ref.io_requirements);
-        }
+        TaskQueue::prepare_to_run(&run.0, time, &self.context.reactor);
 
         let detector = self.stall_detector.borrow().clone();
         let _stall_guard = detector.as_ref().map(|x| {
-            let queue = run.0.borrow_mut();
-            x.enter_task_queue(
-                queue.stats.index,
-                queue.name.clone(),
-                time,
-                self.preempt_timer_duration(),
-            )
+            let (index, name) = {
+                let queue = run.0.borrow();
+                (queue.stats.index, queue.name.clone())
+            };
+            x.enter_task_queue(index, name, time, self.preempt_timer_duration())
         });
         let mut last = None;
         loop {
-            if self.need_preempt() {
+            if (ran_in_round || last.is_some()) && self.need_preempt() {
                 run.2 = Some(last);
                 break;
             }
             let mut queue_ref = run.0.borrow_mut();
-            if queue_ref.yielded() {
-                break;
+            if last.is_none() {
+                queue_ref.yielded = false;
             }
+            let runnable = if queue_ref.yielded() {
+                None
+            } else {
+                queue_ref.get_task()
+            };
+            drop(queue_ref);
 
-            if let Some(r) = queue_ref.get_task() {
-                drop(queue_ref);
+            if let Some(r) = runnable {
                 last = Some(r.raw_task.as_ptr().addr());
                 r.run();
                 run.1 += 1;
             } else {
+                if self.need_preempt() {
+                    run.2 = Some(last);
+                }
                 break;
             }
         }
@@ -8582,9 +8635,10 @@ mod test {
     }
 
     /// A window that cleanup opens as a slice is set up, before the slice
-    /// polls any task, holds the task cleanup polled inline, names no queue
-    /// until the slice ends, since the slice's queue is borrowed then, and the
-    /// run that the preempt timer then ends at its first check keeps it.
+    /// polls any task, holds the task cleanup polled inline, names the slice's
+    /// queue directly (since the slice's queue is no longer borrowed during
+    /// the shares callback), and the run that the preempt timer then ends at
+    /// its first check keeps it.
     ///
     /// The shares manager of `dynamic` drops `other`, another executor, as the
     /// slice is set up. A task of `other` owns through `slot` the handle of a
@@ -8660,7 +8714,7 @@ mod test {
             let crossed = Rc::new(Cell::new(false));
             let window = Rc::new(RefCell::new(None));
             let armed = Rc::new(RefCell::new(None));
-            let cleanup = ex.run(enclose! { (crossed, window, armed) async move {
+            let (dynamic, cleanup) = ex.run(enclose! { (crossed, window, armed) async move {
                 let cleanup = crate::executor().create_task_queue(
                     Shares::default(),
                     Latency::NotImportant,
@@ -8688,12 +8742,12 @@ mod test {
                 );
                 *armed.borrow_mut() = Some(other);
                 crate::spawn_local_into(async {}, dynamic).unwrap().await;
-                cleanup.index
+                (dynamic.index, cleanup.index)
             }});
             if !crossed.get() {
                 continue;
             }
-            assert_eq!(window.take(), Some(Some((usize::MAX, vec![cleanup]))));
+            assert_eq!(window.take(), Some(Some((dynamic, vec![cleanup]))));
             return;
         }
         panic!("the preempt timer had always fired before the task cleanup spawned began");
@@ -9362,5 +9416,564 @@ mod test {
     #[test]
     fn completed_io_in_another_queue_runs_ahead_of_a_preempted_queue_whose_timer_came_due() {
         assert_a_woken_task_waits_one_slice(SliceEnd::DueTimer, Wake::Nop, 2);
+    }
+
+    /// Regression test for issue #269 Bug 3: a custom `SharesManager` calling
+    /// `executor().current_task_queue()`, `executor().task_queue_stats(...)`,
+    /// and `executor().all_task_queue_stats(...)` inside both
+    /// `adjustment_period()` and `shares()` must not panic with
+    /// `BorrowMutError`, and the returned dynamic shares must be applied.
+    #[test]
+    fn shares_manager_can_query_executor_during_adjustment() {
+        struct InspectingShares {
+            handle: Cell<Option<TaskQueueHandle>>,
+            period_queries: Cell<usize>,
+            shares_queries: Cell<usize>,
+        }
+
+        impl SharesManager for InspectingShares {
+            fn shares(&self) -> usize {
+                if let Some(handle) = self.handle.get() {
+                    assert_eq!(crate::executor().current_task_queue(), handle);
+                    let stats = crate::executor().task_queue_stats(handle).unwrap();
+                    assert_eq!(stats.index(), handle);
+                    let all = crate::executor().all_task_queue_stats(Vec::new());
+                    assert!(all.iter().any(|s| s.index() == handle));
+                    self.shares_queries.set(self.shares_queries.get() + 1);
+                    500
+                } else {
+                    1000
+                }
+            }
+
+            fn adjustment_period(&self) -> Duration {
+                if let Some(handle) = self.handle.get() {
+                    assert_eq!(crate::executor().current_task_queue(), handle);
+                    let stats = crate::executor().task_queue_stats(handle).unwrap();
+                    assert_eq!(stats.index(), handle);
+                    let all = crate::executor().all_task_queue_stats(Vec::new());
+                    assert!(all.iter().any(|s| s.index() == handle));
+                    self.period_queries.set(self.period_queries.get() + 1);
+                }
+                Duration::ZERO
+            }
+        }
+
+        let manager = Rc::new(InspectingShares {
+            handle: Cell::new(None),
+            period_queries: Cell::new(0),
+            shares_queries: Cell::new(0),
+        });
+
+        let ex = LocalExecutor::default();
+        let (final_shares, period_queries, shares_queries) =
+            ex.run(enclose! { (manager) async move {
+                let tq = crate::executor().create_task_queue(
+                    Shares::Dynamic(manager.clone()),
+                    Latency::NotImportant,
+                    "inspecting",
+                );
+                manager.handle.set(Some(tq));
+                let created = Instant::now();
+                while Instant::now() <= created {
+                    std::hint::spin_loop();
+                }
+                crate::spawn_local_into(async { 1 + 1 }, tq).unwrap().await;
+                let stats = crate::executor().task_queue_stats(tq).unwrap();
+                (
+                    stats.current_shares(),
+                    manager.period_queries.get(),
+                    manager.shares_queries.get(),
+                )
+            }});
+        assert!(
+            period_queries >= 1,
+            "adjustment_period() was never invoked during slice setup"
+        );
+        assert!(
+            shares_queries >= 1,
+            "shares() was never invoked during adjustment"
+        );
+        assert_eq!(final_shares, 500);
+    }
+
+    /// Design guard for issue #269 Bug 3 unwind safety: a panic inside
+    /// `SharesManager::shares()` during slice setup must cleanly end the slice
+    /// without double-panicking and leave the executor usable for subsequent
+    /// runs.
+    #[test]
+    fn shares_manager_panic_in_shares_leaves_executor_clean() {
+        struct PanicsInShares(Rc<Cell<bool>>);
+
+        impl SharesManager for PanicsInShares {
+            fn shares(&self) -> usize {
+                assert!(!self.0.get(), "shares() panicked");
+                1000
+            }
+
+            fn adjustment_period(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        let ex = LocalExecutor::default();
+        let should_panic = Rc::new(Cell::new(false));
+        let manager = Rc::new(PanicsInShares(should_panic.clone()));
+        let tq = ex.create_task_queue(Shares::Dynamic(manager), Latency::NotImportant, "panics");
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ex.run(async {
+                let created = Instant::now();
+                while Instant::now() <= created {
+                    std::hint::spin_loop();
+                }
+                should_panic.set(true);
+                crate::spawn_local_into(async {}, tq).unwrap().await;
+            });
+        }));
+        assert!(outcome.is_err(), "shares() never panicked");
+        {
+            let queues = ex.context.queues.borrow();
+            assert!(!queues.in_slice, "slice left marked running after unwind");
+            assert!(
+                queues.active_executing.is_none(),
+                "queue left marked executing after unwind"
+            );
+        }
+
+        should_panic.set(false);
+        let result = ex.run(async { crate::spawn_local_into(async { 42 }, tq).unwrap().await });
+        assert_eq!(result, 42);
+    }
+
+    /// Regression test for issue #269 Bug 3 (sibling borrow): a custom
+    /// `StallDetectionHandler::threshold` calling `task_queue_stats()` and
+    /// `current_task_queue()` must not panic with `BorrowMutError`.
+    #[test]
+    fn stall_threshold_callback_can_query_task_queue_stats() {
+        #[derive(Debug)]
+        struct InspectingStallHandler(Arc<AtomicUsize>);
+
+        impl stall::StallDetectionHandler for InspectingStallHandler {
+            fn threshold(
+                &self,
+                queue_handle: TaskQueueHandle,
+                _max_expected_runtime: Duration,
+            ) -> Option<Duration> {
+                assert_eq!(crate::executor().current_task_queue(), queue_handle);
+                let stats = crate::executor().task_queue_stats(queue_handle).unwrap();
+                assert_eq!(stats.index(), queue_handle);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let ex = LocalExecutorBuilder::default()
+            .detect_stalls(Some(Box::new(InspectingStallHandler(checks.clone()))))
+            .make()
+            .unwrap();
+        let res = ex.run(async { 7 });
+        assert_eq!(res, 7);
+        assert!(checks.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// Regression test: a `SharesManager` that manually polls
+    /// `yield_task_queue_now()` inside `adjustment_period()` (even when
+    /// `shares()` is not invoked) or inside `shares()` must not cause the
+    /// slice to end before polling a runnable task.
+    #[test]
+    fn shares_manager_yield_during_adjustment_does_not_skip_slice() {
+        struct YieldingSharesManager {
+            yield_on_period: bool,
+            period_calls: Cell<usize>,
+            shares_calls: Cell<usize>,
+        }
+
+        impl YieldingSharesManager {
+            fn trigger_yield() {
+                let ex = crate::executor();
+                let mut fut = std::pin::pin!(ex.yield_task_queue_now());
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let _ = fut.as_mut().poll(&mut cx);
+            }
+        }
+
+        impl SharesManager for YieldingSharesManager {
+            fn shares(&self) -> usize {
+                self.shares_calls.set(self.shares_calls.get() + 1);
+                if !self.yield_on_period {
+                    Self::trigger_yield();
+                }
+                500
+            }
+
+            fn adjustment_period(&self) -> Duration {
+                self.period_calls.set(self.period_calls.get() + 1);
+                if self.yield_on_period {
+                    Self::trigger_yield();
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::ZERO
+                }
+            }
+        }
+
+        for yield_on_period in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ex = LocalExecutor::default();
+                let manager = Rc::new(YieldingSharesManager {
+                    yield_on_period,
+                    period_calls: Cell::new(0),
+                    shares_calls: Cell::new(0),
+                });
+                let out = ex.run(async {
+                    let tq = crate::executor().create_task_queue(
+                        Shares::Dynamic(manager.clone()),
+                        Latency::NotImportant,
+                        "yielding_shares",
+                    );
+                    let created = Instant::now();
+                    while Instant::now() <= created {
+                        std::hint::spin_loop();
+                    }
+                    let val = crate::spawn_local_into(async { 99 }, tq).unwrap().await;
+                    (val, manager.period_calls.get(), manager.shares_calls.get())
+                });
+                let _ = tx.send(out);
+            });
+            let (val, period_calls, shares_calls) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("queue starved when SharesManager polled yield_task_queue_now()");
+            assert_eq!(val, 99);
+            assert!(period_calls >= 1);
+            if !yield_on_period {
+                assert!(shares_calls >= 1);
+            }
+        }
+    }
+
+    /// Regression test: a `StallDetectionHandler::threshold` callback that
+    /// manually polls `yield_task_queue_now()` must not skip polling a
+    /// runnable task or livelock under `preempt_timer(Duration::ZERO)`.
+    #[test]
+    fn stall_threshold_yield_does_not_skip_slice() {
+        #[derive(Debug)]
+        struct YieldingStallHandler(Arc<AtomicUsize>);
+
+        impl stall::StallDetectionHandler for YieldingStallHandler {
+            fn threshold(
+                &self,
+                _queue_handle: TaskQueueHandle,
+                _max_expected_runtime: Duration,
+            ) -> Option<Duration> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let ex = crate::executor();
+                let mut fut = std::pin::pin!(ex.yield_task_queue_now());
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let _ = fut.as_mut().poll(&mut cx);
+                None
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ex = LocalExecutorBuilder::default()
+                .preempt_timer(Duration::ZERO)
+                .detect_stalls(Some(Box::new(YieldingStallHandler(calls.clone()))))
+                .make()
+                .unwrap();
+            let val = ex.run(async {
+                let tq = crate::executor().create_task_queue(
+                    Shares::default(),
+                    Latency::NotImportant,
+                    "stall_yield",
+                );
+                crate::spawn_local_into(async { 123 }, tq).unwrap().await
+            });
+            let _ = tx.send((val, calls.load(Ordering::Relaxed)));
+        });
+        let (val, calls) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queue starved when StallDetectionHandler::threshold polled yield");
+        assert_eq!(val, 123);
+        assert!(calls >= 1);
+    }
+
+    /// End-to-end guard for issue #269 Bug 4 (livelocks on kernels where a
+    /// zero-duration `IORING_OP_TIMEOUT` completes before `run_task_queues`
+    /// checks `need_preempt`): configuring
+    /// `LocalExecutorBuilder::preempt_timer(Duration::ZERO)` must make forward
+    /// progress across yields, competing queues, spawned tasks, and timer
+    /// parks.
+    #[test]
+    fn preempt_timer_zero_makes_forward_progress() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ex = LocalExecutorBuilder::default()
+                .preempt_timer(Duration::ZERO)
+                .make()
+                .unwrap();
+            let out = ex.run(async {
+                let q1 = crate::executor().create_task_queue(
+                    Shares::default(),
+                    Latency::NotImportant,
+                    "q1",
+                );
+                let q2 = crate::executor().create_task_queue(
+                    Shares::default(),
+                    Latency::NotImportant,
+                    "q2",
+                );
+                let t1 = crate::spawn_local_into(
+                    async {
+                        let mut sum = 0usize;
+                        for i in 1..=5 {
+                            crate::yield_if_needed().await;
+                            sum += i;
+                        }
+                        sum
+                    },
+                    q1,
+                )
+                .unwrap();
+                let t2 = crate::spawn_local_into(
+                    async {
+                        let mut sum = 0usize;
+                        for i in 1..=5 {
+                            crate::executor().yield_now().await;
+                            sum += i;
+                        }
+                        sum
+                    },
+                    q2,
+                )
+                .unwrap();
+                let inline = crate::spawn_local(async {
+                    crate::executor().yield_now().await;
+                    10
+                });
+                Timer::new(Duration::from_millis(5)).await;
+                let (a, b) = join(t1, t2).await;
+                a + b + inline.await
+            });
+            let _ = tx.send(out);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(40),
+            "executor livelocked with preempt_timer(Duration::ZERO)"
+        );
+    }
+
+    /// End-to-end guard for issue #269 Bug 4: creating a task queue with
+    /// `Latency::Matters(Duration::ZERO)` must make forward progress across
+    /// queues and timer parks, and removing it restores the default preempt
+    /// timer duration.
+    #[test]
+    fn latency_matters_zero_makes_forward_progress() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ex = LocalExecutorBuilder::default()
+                .preempt_timer(Duration::from_millis(50))
+                .make()
+                .unwrap();
+            let out = ex.run(async {
+                let zero_q = crate::executor().create_task_queue(
+                    Shares::default(),
+                    Latency::Matters(Duration::ZERO),
+                    "zero_latency",
+                );
+                let other_q = crate::executor().create_task_queue(
+                    Shares::default(),
+                    Latency::NotImportant,
+                    "other",
+                );
+                let t_zero = crate::spawn_local_into(
+                    async {
+                        for _ in 0..5 {
+                            crate::yield_if_needed().await;
+                        }
+                        Timer::new(Duration::from_millis(5)).await;
+                        19
+                    },
+                    zero_q,
+                )
+                .unwrap();
+                let t_other = crate::spawn_local_into(
+                    async {
+                        for _ in 0..5 {
+                            crate::executor().yield_now().await;
+                        }
+                        23
+                    },
+                    other_q,
+                )
+                .unwrap();
+                let (a, b) = join(t_zero, t_other).await;
+                crate::executor().remove_task_queue(zero_q).unwrap();
+                crate::executor().remove_task_queue(other_q).unwrap();
+                a + b
+            });
+            assert_eq!(ex.preempt_timer_duration(), Duration::from_millis(50));
+            let _ = tx.send(out);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(42),
+            "executor livelocked with Latency::Matters(Duration::ZERO)"
+        );
+    }
+
+    /// End-to-end guard for issue #269 Bug 4: a 1-nanosecond preempt timer
+    /// (which can expire before the first poll under `io_uring_enter` overhead
+    /// or load) must also make forward progress instead of livelocking.
+    #[test]
+    fn preempt_timer_one_nanosecond_makes_forward_progress() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ex = LocalExecutorBuilder::default()
+                .preempt_timer(Duration::from_nanos(1))
+                .make()
+                .unwrap();
+            let out = ex.run(async {
+                let mut count = 0usize;
+                for _ in 0..10 {
+                    crate::yield_if_needed().await;
+                    count += 1;
+                }
+                count
+            });
+            let _ = tx.send(out);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(10),
+            "executor livelocked with preempt_timer(Duration::from_nanos(1))"
+        );
+    }
+
+    /// End-to-end guard for issue #269 Bug 4: `LocalExecutorPoolBuilder` with
+    /// `preempt_timer(Duration::ZERO)` must make forward progress on every
+    /// shard.
+    #[test]
+    fn pool_builder_preempt_timer_zero_makes_forward_progress() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let results: Vec<usize> = LocalExecutorPoolBuilder::new(PoolPlacement::Unbound(2))
+                .preempt_timer(Duration::ZERO)
+                .on_all_shards(|| async {
+                    for _ in 0..5 {
+                        crate::yield_if_needed().await;
+                    }
+                    1
+                })
+                .unwrap()
+                .join_all()
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            let _ = tx.send(results);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(vec![1, 1]),
+            "pool executor livelocked with preempt_timer(Duration::ZERO)"
+        );
+    }
+
+    /// Deterministic regression test for issue #269 Bug 4: when
+    /// `need_preempt()` is already true before `run_task_queues()` begins (as
+    /// happens with `preempt_timer(Duration::ZERO)` or tiny durations once the
+    /// armed timeout completes before the run loop checks it), the round must
+    /// still poll at least one runnable task instead of returning with zero
+    /// progress.
+    #[test]
+    fn run_task_queues_makes_progress_when_need_preempt_is_already_set() {
+        let ex = LocalExecutorBuilder::default()
+            .preempt_timer(Duration::ZERO)
+            .make()
+            .unwrap();
+        let ran = Rc::new(Cell::new(false));
+        let task = ex
+            .context
+            .spawn_into(
+                enclose! { (ran) async move {
+                    ran.set(true);
+                }},
+                TaskQueueHandle::default(),
+            )
+            .unwrap();
+        assert!(!ran.get(), "spawn_into must not poll inline");
+        let outcome = ex.context.enter(|| {
+            ex.context
+                .reactor
+                .react(|| Some(ex.preempt_timer_duration()), false)
+                .unwrap();
+            let start = Instant::now();
+            while !ex.need_preempt() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "Duration::ZERO preempt timer never fired"
+                );
+                std::hint::spin_loop();
+            }
+            ex.run_task_queues()
+        });
+        assert!(
+            ran.get(),
+            "run_task_queues returned {outcome:?} without polling any task while need_preempt() was set"
+        );
+        ex.run(task);
+    }
+
+    /// Deterministic regression test for issue #269 Bug 4 inside `ex.run()`:
+    /// when the `Duration::ZERO` (or `Latency::Matters(Duration::ZERO)`)
+    /// preempt timer has already fired before the slice's first poll,
+    /// `LocalExecutor::run` must still make forward progress instead of
+    /// livelocking.
+    #[test]
+    fn run_does_not_livelock_when_preempt_fires_before_first_poll() {
+        struct WaitsUntilPreempt;
+
+        impl SharesManager for WaitsUntilPreempt {
+            fn shares(&self) -> usize {
+                1000
+            }
+
+            fn adjustment_period(&self) -> Duration {
+                let start = Instant::now();
+                while !crate::executor().need_preempt() && start.elapsed() < Duration::from_secs(1)
+                {
+                    std::hint::spin_loop();
+                }
+                Duration::from_secs(60)
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ex = LocalExecutorBuilder::default()
+                .preempt_timer(Duration::ZERO)
+                .make()
+                .unwrap();
+            let tq = ex.create_task_queue(
+                Shares::Dynamic(Rc::new(WaitsUntilPreempt)),
+                Latency::Matters(Duration::ZERO),
+                "zero_preempt",
+            );
+            let task = ex.context.spawn_into(async { 99 }, tq).unwrap();
+            let out = ex.run(task);
+            let _ = tx.send(out);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Ok(99),
+            "LocalExecutor::run livelocked when need_preempt() fired before the first poll"
+        );
     }
 }

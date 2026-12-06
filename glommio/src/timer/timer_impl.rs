@@ -53,18 +53,34 @@ impl Inner {
     ///
     /// Reuses `now` when the caller already read the clock so an empty wheel
     /// catches up in O(1) without a second clock read.
-    fn reset(&mut self, now: Option<Instant>, when: Option<Instant>) {
-        let mut waker = self.parked.take();
-        if let Some(id) = self.id.take() {
-            waker = self.reactor.upgrade().unwrap().remove_timer(id).or(waker);
+    ///
+    /// If the reactor has already been dropped, updates `self.when`, clears
+    /// any prior registration handle, and returns any previously parked waker
+    /// for the caller to drop after releasing any surrounding `RefCell` borrow.
+    fn reset(&mut self, now: Option<Instant>, when: Option<Instant>) -> Option<Waker> {
+        let waker = self.parked.take();
+        let id = self.id.take();
+        self.when = when;
+
+        if id.is_none() && waker.is_none() {
+            return None;
         }
 
-        self.when = when;
+        let Some(reactor) = self.reactor.upgrade() else {
+            return waker;
+        };
+
+        let waker = match id {
+            Some(id) => {
+                debug_assert!(waker.is_none());
+                reactor.remove_timer(id).or(waker)
+            }
+            None => waker,
+        };
 
         if let Some(waker) = waker {
             match self.when {
                 Some(when) => {
-                    let reactor = self.reactor.upgrade().unwrap();
                     self.id = Some(match now {
                         Some(now) => reactor.insert_timer_at(now, when, waker),
                         None => reactor.insert_timer(when, waker),
@@ -73,6 +89,8 @@ impl Inner {
                 None => self.parked = Some(waker),
             }
         }
+
+        None
     }
 
     /// Detaches any parked or registered waker without dropping it so callers
@@ -88,9 +106,22 @@ impl Inner {
 
     /// Polls this timer, returning any removed or displaced waker for the
     /// caller to drop after releasing any surrounding `RefCell` borrow.
+    ///
+    /// If the reactor has already been dropped:
+    /// * a finite deadline that has already passed (`Instant::now() >= when`)
+    ///   clears any stale registration handle and resolves to
+    ///   `Poll::Ready(when)`;
+    /// * an unexpired finite deadline clears any stale registration handle and
+    ///   returns `Poll::Pending`;
+    /// * an infinite deadline (`None`) releases any previously parked waker
+    ///   without retaining `cx.waker()` and returns `Poll::Pending`.
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> (Poll<Instant>, Option<Waker>) {
         let Some(when) = self.when else {
-            let replaced = self.parked.replace(cx.waker().clone());
+            let replaced = if self.reactor.strong_count() > 0 {
+                self.parked.replace(cx.waker().clone())
+            } else {
+                self.parked.take()
+            };
             return (Poll::Pending, replaced);
         };
         let now = Instant::now();
@@ -98,10 +129,13 @@ impl Inner {
             let removed = self
                 .id
                 .take()
-                .and_then(|id| self.reactor.upgrade().unwrap().remove_timer(id));
+                .and_then(|id| self.reactor.upgrade()?.remove_timer(id));
             (Poll::Ready(when), removed)
         } else {
-            let reactor = self.reactor.upgrade().unwrap();
+            let Some(reactor) = self.reactor.upgrade() else {
+                self.id = None;
+                return (Poll::Pending, None);
+            };
             if let Some(id) = self.id.take() {
                 if let Some(displaced) = reactor.update_timer_waker(id, cx.waker()) {
                     self.id = Some(id);
@@ -164,6 +198,20 @@ impl Future for SharedTimer {
 ///
 /// If you want timeout-like semantics where a future has to complete within a given deadline, consider using
 /// [crate::timer::timeout].
+///
+/// # Executor lifetime
+///
+/// A `Timer` is bound to the [`LocalExecutor`](crate::LocalExecutor) on which it
+/// was created. If that executor (and its reactor) has already been dropped:
+/// * polling a `Timer` whose [`deadline`](Timer::deadline) has already passed
+///   (`Instant::now() >= deadline`) still resolves to `Poll::Ready(deadline)`
+///   without panicking;
+/// * polling a `Timer` whose deadline is still in the future or `None` returns
+///   `Poll::Pending` without panicking, and the dropped reactor will never wake
+///   it automatically;
+/// * calling [`reset`](Timer::reset) or [`reset_at`](Timer::reset_at) updates
+///   [`deadline`](Timer::deadline) and clears any prior registration or parked
+///   waker without panicking.
 ///
 /// # Examples
 ///
@@ -266,6 +314,11 @@ impl Timer {
     /// because [`reset()`][`Timer::reset()`] does not remove the waker
     /// associated with the task that is polling the timer.
     ///
+    /// If the owning [`LocalExecutor`](crate::LocalExecutor) has already been
+    /// dropped, this updates [`deadline`](Timer::deadline) and clears any prior
+    /// registration or parked waker without panicking, though the dropped
+    /// reactor can no longer wake the timer.
+    ///
     /// # Examples
     ///
     /// ```
@@ -281,7 +334,8 @@ impl Timer {
     /// ```
     pub fn reset(&mut self, dur: Duration) {
         let now = Instant::now();
-        self.inner.reset(Some(now), now.checked_add(dur));
+        let dropped = self.inner.reset(Some(now), now.checked_add(dur));
+        drop(dropped);
     }
 
     /// Resets the timer to expire at the given instant.
@@ -289,6 +343,11 @@ impl Timer {
     /// Like [`reset()`][`Timer::reset()`], this keeps the waker of the task
     /// polling the timer. An instant already in the past expires the timer
     /// at its next poll.
+    ///
+    /// If the owning [`LocalExecutor`](crate::LocalExecutor) has already been
+    /// dropped, this updates [`deadline`](Timer::deadline) and clears any prior
+    /// registration or parked waker without panicking, though the dropped
+    /// reactor can no longer wake the timer.
     ///
     /// # Examples
     ///
@@ -305,7 +364,8 @@ impl Timer {
     /// });
     /// ```
     pub fn reset_at(&mut self, when: Instant) {
-        self.inner.reset(None, Some(when));
+        let dropped = self.inner.reset(None, Some(when));
+        drop(dropped);
     }
 }
 
@@ -353,6 +413,16 @@ impl Future for Timer {
 /// handle.join().unwrap();
 /// ```
 ///
+/// # Executor lifetime
+///
+/// If the owning [`LocalExecutor`](crate::LocalExecutor) is dropped while a
+/// `TimerActionOnce` handle is still alive, its background task is shut down:
+/// [`destroy`](TimerActionOnce::destroy), [`cancel`](TimerActionOnce::cancel),
+/// [`rearm_in`](TimerActionOnce::rearm_in), and
+/// [`rearm_at`](TimerActionOnce::rearm_at) do not panic, and
+/// [`join`](TimerActionOnce::join) resolves to `None` (or `Some(value)` if the
+/// action had already completed before shutdown).
+///
 /// [`Timer`]: struct.Timer.html
 #[derive(Debug)]
 pub struct TimerActionOnce<T> {
@@ -364,6 +434,15 @@ pub struct TimerActionOnce<T> {
 /// The [`TimerActionRepeat`] struct provides an ergonomic way to fire a
 /// repeated action at specified intervals, without having to fire new
 /// [`TimerActionOnce`] events
+///
+/// # Executor lifetime
+///
+/// If the owning [`LocalExecutor`](crate::LocalExecutor) is dropped while a
+/// `TimerActionRepeat` handle is still alive, its background task is shut down:
+/// [`destroy`](TimerActionRepeat::destroy) and
+/// [`cancel`](TimerActionRepeat::cancel) do not panic, and
+/// [`join`](TimerActionRepeat::join) resolves to `None` (or `Some(())` if the
+/// repeat action had already finished before shutdown).
 ///
 /// [`TimerActionOnce`]: struct.TimerActionOnce.html
 #[derive(Debug)]
@@ -653,6 +732,10 @@ impl<T: 'static> TimerActionOnce<T> {
     /// Rearm a [`TimerActionOnce`], so it fires in the specified [`Duration`]
     /// from now
     ///
+    /// If the owning [`LocalExecutor`](crate::LocalExecutor) has already been
+    /// dropped, this updates the stored deadline without panicking; the
+    /// action's task has already been shut down and will not execute.
+    ///
     /// # Examples
     ///
     /// ```
@@ -675,10 +758,16 @@ impl<T: 'static> TimerActionOnce<T> {
     pub fn rearm_in(&self, dur: Duration) {
         let now = Instant::now();
         let mut inner = self.inner.borrow_mut();
-        inner.reset(Some(now), now.checked_add(dur));
+        let dropped = inner.reset(Some(now), now.checked_add(dur));
+        drop(inner);
+        drop(dropped);
     }
 
     /// Rearm a [`TimerActionOnce`], so it fires at the specified [`Instant`]
+    ///
+    /// If the owning [`LocalExecutor`](crate::LocalExecutor) has already been
+    /// dropped, this updates the stored deadline without panicking; the
+    /// action's task has already been shut down and will not execute.
     ///
     /// # Examples
     ///
@@ -699,7 +788,10 @@ impl<T: 'static> TimerActionOnce<T> {
     /// [`TimerActionOnce`]: struct.TimerActionOnce.html
     /// [`Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html
     pub fn rearm_at(&self, when: Instant) {
-        self.inner.borrow_mut().reset(None, Some(when));
+        let mut inner = self.inner.borrow_mut();
+        let dropped = inner.reset(None, Some(when));
+        drop(inner);
+        drop(dropped);
     }
 }
 
@@ -1768,5 +1860,347 @@ mod test {
                 .await;
             }
         });
+    }
+
+    /// Regression test: polling an unexpired `Timer` (either unpolled or
+    /// previously registered) after its `LocalExecutor` has been dropped must
+    /// return `Poll::Pending` without panicking or self-waking, including when
+    /// another `LocalExecutor` is later running on the same thread.
+    #[test]
+    fn polling_an_unexpired_timer_after_executor_drop_stays_pending_without_panicking() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (mut unpolled, mut armed) = ex.run(async {
+            let unpolled = Timer::new(Duration::from_secs(60));
+            let mut armed = Timer::new(Duration::from_secs(60));
+            let (_, waker) = counting_waker();
+            assert!(Pin::new(&mut armed)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+            assert!(armed.inner.id.is_some());
+            (unpolled, armed)
+        });
+        drop(ex);
+
+        let (count, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut unpolled).poll(&mut cx).is_pending());
+        assert!(unpolled.inner.id.is_none());
+        assert!(Pin::new(&mut armed).poll(&mut cx).is_pending());
+        assert!(armed.inner.id.is_none());
+        assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let ex2 = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        ex2.run(async move {
+            assert!(Pin::new(&mut armed).poll(&mut cx).is_pending());
+            assert!(armed.inner.id.is_none());
+        });
+        assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// Regression test: polling a previously registered `Timer` whose deadline
+    /// has already passed after its `LocalExecutor` has been dropped must
+    /// resolve to `Poll::Ready(deadline)` without panicking, matching an
+    /// unpolled expired timer.
+    #[test]
+    fn polling_an_expired_armed_timer_after_executor_drop_resolves_to_deadline() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (mut armed, when, mut unpolled_past, past) = ex.run(async {
+            let when = Instant::now() + Duration::from_millis(5);
+            let mut armed = Timer::at(when);
+            let (_, waker) = counting_waker();
+            assert!(Pin::new(&mut armed)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+            assert!(armed.inner.id.is_some());
+            let past = Instant::now() - Duration::from_millis(5);
+            let unpolled_past = Timer::at(past);
+            (armed, when, unpolled_past, past)
+        });
+        drop(ex);
+
+        while Instant::now() < when {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (_, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(Pin::new(&mut armed).poll(&mut cx), Poll::Ready(when));
+        assert!(armed.inner.id.is_none());
+        assert_eq!(
+            Pin::new(&mut unpolled_past).poll(&mut cx),
+            Poll::Ready(past)
+        );
+    }
+
+    /// Regression test: calling `reset` or `reset_at` on a previously
+    /// registered `Timer` after its `LocalExecutor` has been dropped must
+    /// clear the stale registration and update the deadline without panicking.
+    #[test]
+    fn resetting_an_armed_timer_after_executor_drop_updates_deadline_without_panicking() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (mut to_future, mut to_past, mut to_forever) = ex.run(async {
+            let (_, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut arm = || {
+                let mut t = Timer::new(Duration::from_secs(60));
+                assert!(Pin::new(&mut t).poll(&mut cx).is_pending());
+                assert!(t.inner.id.is_some());
+                t
+            };
+            (arm(), arm(), arm())
+        });
+        drop(ex);
+
+        let (_, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let before = Instant::now();
+        to_future.reset(Duration::from_secs(30));
+        assert!(to_future.inner.id.is_none());
+        assert!(to_future
+            .deadline()
+            .is_some_and(|d| d >= before + Duration::from_secs(30)));
+        assert!(Pin::new(&mut to_future).poll(&mut cx).is_pending());
+
+        let past = Instant::now() - Duration::from_secs(1);
+        to_past.reset_at(past);
+        assert!(to_past.inner.id.is_none());
+        assert_eq!(to_past.deadline(), Some(past));
+        assert_eq!(Pin::new(&mut to_past).poll(&mut cx), Poll::Ready(past));
+
+        to_forever.reset(Duration::MAX);
+        assert!(to_forever.inner.id.is_none());
+        assert_eq!(to_forever.deadline(), None);
+        assert!(Pin::new(&mut to_forever).poll(&mut cx).is_pending());
+    }
+
+    /// Regression test: resetting a parked `Duration::MAX` `Timer` after its
+    /// `LocalExecutor` has been dropped must update its deadline and release
+    /// the parked waker without panicking.
+    #[test]
+    fn resetting_a_parked_forever_timer_after_executor_drop_releases_waker_without_panicking() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (mut to_future, count_future, mut to_past, count_past, mut to_forever, count_forever) =
+            ex.run(async {
+                let park = || {
+                    let mut t = Timer::new(Duration::MAX);
+                    let (count, waker) = counting_waker();
+                    assert!(Pin::new(&mut t)
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending());
+                    drop(waker);
+                    assert_eq!(std::sync::Arc::strong_count(&count), 2);
+                    assert!(t.inner.parked.is_some());
+                    (t, count)
+                };
+                let (t1, c1) = park();
+                let (t2, c2) = park();
+                let (t3, c3) = park();
+                (t1, c1, t2, c2, t3, c3)
+            });
+        drop(ex);
+
+        to_future.reset(Duration::from_secs(30));
+        assert!(to_future.inner.id.is_none());
+        assert!(to_future.inner.parked.is_none());
+        assert!(to_future.deadline().is_some());
+        assert_eq!(std::sync::Arc::strong_count(&count_future), 1);
+
+        let past = Instant::now() - Duration::from_secs(1);
+        to_past.reset_at(past);
+        assert!(to_past.inner.id.is_none());
+        assert!(to_past.inner.parked.is_none());
+        assert_eq!(to_past.deadline(), Some(past));
+        assert_eq!(std::sync::Arc::strong_count(&count_past), 1);
+        let (_, waker) = counting_waker();
+        assert_eq!(
+            Pin::new(&mut to_past).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(past)
+        );
+
+        to_forever.reset(Duration::MAX);
+        assert!(to_forever.inner.id.is_none());
+        assert!(to_forever.inner.parked.is_none());
+        assert_eq!(to_forever.deadline(), None);
+        assert_eq!(std::sync::Arc::strong_count(&count_forever), 1);
+    }
+
+    /// Polling a `Duration::MAX` `Timer` after its `LocalExecutor` has been
+    /// dropped stays pending, releases any stale parked waker, and does not
+    /// retain the new waker.
+    #[test]
+    fn polling_a_parked_forever_timer_after_executor_drop_releases_waker_and_stays_pending() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (mut timer, old_count) = ex.run(async {
+            let mut t = Timer::new(Duration::MAX);
+            let (count, waker) = counting_waker();
+            assert!(Pin::new(&mut t)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+            drop(waker);
+            assert_eq!(std::sync::Arc::strong_count(&count), 2);
+            (t, count)
+        });
+        drop(ex);
+
+        let (new_count, new_waker) = counting_waker();
+        assert!(Pin::new(&mut timer)
+            .poll(&mut Context::from_waker(&new_waker))
+            .is_pending());
+        drop(new_waker);
+        assert!(timer.inner.parked.is_none());
+        assert_eq!(std::sync::Arc::strong_count(&old_count), 1);
+        assert_eq!(std::sync::Arc::strong_count(&new_count), 1);
+    }
+
+    /// Regression test: `SharedTimer::poll`, `TimerActionOnce::rearm_in`, and
+    /// `TimerActionOnce::rearm_at` must drop any displaced parked waker outside
+    /// their `RefCell` borrow after the executor has been dropped.
+    #[test]
+    fn shared_timer_and_rearm_drop_parked_waker_outside_borrow_after_executor_drop() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (mut shared, action) = ex.run(async {
+            let mut shared = SharedTimer::new(None);
+            let hook = futures::task::waker(std::sync::Arc::new(BorrowOnDrop));
+            assert!(Pin::new(&mut shared)
+                .poll(&mut Context::from_waker(&hook))
+                .is_pending());
+            drop(hook);
+            let action = TimerActionOnce::do_in(Duration::MAX, async {});
+            (shared, action)
+        });
+        drop(ex);
+
+        HOOK_BORROWED.with(|cell| cell.set(None));
+        HOOKED.with(|hooked| *hooked.borrow_mut() = Some(shared.inner.clone()));
+        let (_, waker) = counting_waker();
+        assert!(Pin::new(&mut shared)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        HOOKED.with(|hooked| hooked.borrow_mut().take());
+        assert_eq!(HOOK_BORROWED.with(Cell::get), Some(true));
+        assert!(shared.inner.borrow().parked.is_none());
+
+        HOOK_BORROWED.with(|cell| cell.set(None));
+        HOOKED.with(|hooked| *hooked.borrow_mut() = Some(action.inner.clone()));
+        action.inner.borrow_mut().parked =
+            Some(futures::task::waker(std::sync::Arc::new(BorrowOnDrop)));
+        action.rearm_in(Duration::from_secs(10));
+        HOOKED.with(|hooked| hooked.borrow_mut().take());
+        assert_eq!(HOOK_BORROWED.with(Cell::get), Some(true));
+        assert!(action.inner.borrow().parked.is_none());
+
+        HOOK_BORROWED.with(|cell| cell.set(None));
+        HOOKED.with(|hooked| *hooked.borrow_mut() = Some(action.inner.clone()));
+        action.inner.borrow_mut().parked =
+            Some(futures::task::waker(std::sync::Arc::new(BorrowOnDrop)));
+        let when = Instant::now() + Duration::from_secs(5);
+        action.rearm_at(when);
+        HOOKED.with(|hooked| hooked.borrow_mut().take());
+        assert_eq!(HOOK_BORROWED.with(Cell::get), Some(true));
+        assert!(action.inner.borrow().parked.is_none());
+        assert_eq!(action.inner.borrow().when, Some(when));
+    }
+
+    /// Design guard verifying consistent panic-free behavior across
+    /// `TimerActionOnce` and `TimerActionRepeat` handles stored past their
+    /// `LocalExecutor`'s drop.
+    #[test]
+    fn timer_action_once_and_repeat_operations_after_executor_drop_do_not_panic() {
+        let ex = LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let (
+            pending_once,
+            forever_once,
+            completed_once,
+            cancel_once,
+            active_repeat,
+            completed_repeat,
+            cancel_repeat,
+        ) = ex.run(async {
+            let pending_once = TimerActionOnce::do_in(Duration::from_secs(60), async { 1usize });
+            let forever_once = TimerActionOnce::do_in(Duration::MAX, async { 2usize });
+            let completed_once = TimerActionOnce::do_in(Duration::ZERO, async { 3usize });
+            let cancel_once = TimerActionOnce::do_in(Duration::from_secs(60), async { 4usize });
+            let active_repeat =
+                TimerActionRepeat::repeat(|| async { Some(Duration::from_secs(60)) });
+            let completed_repeat = TimerActionRepeat::repeat(|| async { None });
+            let cancel_repeat =
+                TimerActionRepeat::repeat(|| async { Some(Duration::from_secs(60)) });
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pending_once.inner.borrow().id.is_none()
+                || forever_once.inner.borrow().parked.is_none()
+                || !completed_once.handle.is_finished()
+                || !completed_repeat.handle.is_finished()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for timer actions to reach initial states"
+                );
+                crate::executor().yield_now().await;
+            }
+
+            (
+                pending_once,
+                forever_once,
+                completed_once,
+                cancel_once,
+                active_repeat,
+                completed_repeat,
+                cancel_repeat,
+            )
+        });
+        drop(ex);
+
+        let (_, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let past = Instant::now() - Duration::from_secs(1);
+        pending_once.rearm_in(Duration::from_secs(5));
+        pending_once.rearm_at(past);
+        assert_eq!(pending_once.inner.borrow().when, Some(past));
+        pending_once.destroy();
+        let mut join = Box::pin(pending_once.join());
+        assert_eq!(join.as_mut().poll(&mut cx), Poll::Ready(None));
+
+        forever_once.rearm_in(Duration::from_secs(5));
+        forever_once.destroy();
+        let mut join = Box::pin(forever_once.join());
+        assert_eq!(join.as_mut().poll(&mut cx), Poll::Ready(None));
+
+        completed_once.rearm_in(Duration::from_secs(5));
+        completed_once.destroy();
+        let mut join = Box::pin(completed_once.join());
+        assert_eq!(join.as_mut().poll(&mut cx), Poll::Ready(Some(3)));
+
+        let mut cancel = Box::pin(cancel_once.cancel());
+        assert_eq!(cancel.as_mut().poll(&mut cx), Poll::Ready(()));
+
+        active_repeat.destroy();
+        let mut join = Box::pin(active_repeat.join());
+        assert_eq!(join.as_mut().poll(&mut cx), Poll::Ready(None));
+
+        completed_repeat.destroy();
+        let mut join = Box::pin(completed_repeat.join());
+        assert_eq!(join.as_mut().poll(&mut cx), Poll::Ready(Some(())));
+
+        let mut cancel = Box::pin(cancel_repeat.cancel());
+        assert_eq!(cancel.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 }

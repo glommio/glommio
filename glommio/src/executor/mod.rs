@@ -2266,7 +2266,10 @@ impl LocalExecutor {
     /// When `ran_in_round` is `false` (this is the first slice of the round),
     /// `need_preempt` does not cut the loop short before the first task is
     /// polled, guaranteeing forward progress even under a zero-duration or
-    /// already-expired preempt timer.
+    /// already-expired preempt timer. Clearing `yielded` before the first poll
+    /// likewise prevents any setup callback (`SharesManager` or
+    /// `StallDetectionHandler::threshold`) from ending the slice before a
+    /// runnable task is polled.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     fn run_one_task_queue(&self, ran_in_round: bool) -> bool {
@@ -2306,6 +2309,9 @@ impl LocalExecutor {
                 break;
             }
             let mut queue_ref = run.0.borrow_mut();
+            if last.is_none() {
+                queue_ref.yielded = false;
+            }
             let runnable = if queue_ref.yielded() {
                 None
             } else {
@@ -9647,6 +9653,55 @@ mod test {
                 assert!(shares_calls >= 1);
             }
         }
+    }
+
+    /// Regression test: a `StallDetectionHandler::threshold` callback that
+    /// manually polls `yield_task_queue_now()` must not skip polling a
+    /// runnable task or livelock under `preempt_timer(Duration::ZERO)`.
+    #[test]
+    fn stall_threshold_yield_does_not_skip_slice() {
+        #[derive(Debug)]
+        struct YieldingStallHandler(Arc<AtomicUsize>);
+
+        impl stall::StallDetectionHandler for YieldingStallHandler {
+            fn threshold(
+                &self,
+                _queue_handle: TaskQueueHandle,
+                _max_expected_runtime: Duration,
+            ) -> Option<Duration> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let ex = crate::executor();
+                let mut fut = std::pin::pin!(ex.yield_task_queue_now());
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let _ = fut.as_mut().poll(&mut cx);
+                None
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ex = LocalExecutorBuilder::default()
+                .preempt_timer(Duration::ZERO)
+                .detect_stalls(Some(Box::new(YieldingStallHandler(calls.clone()))))
+                .make()
+                .unwrap();
+            let val = ex.run(async {
+                let tq = crate::executor().create_task_queue(
+                    Shares::default(),
+                    Latency::NotImportant,
+                    "stall_yield",
+                );
+                crate::spawn_local_into(async { 123 }, tq).unwrap().await
+            });
+            let _ = tx.send((val, calls.load(Ordering::Relaxed)));
+        });
+        let (val, calls) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queue starved when StallDetectionHandler::threshold polled yield");
+        assert_eq!(val, 123);
+        assert!(calls >= 1);
     }
 
     /// End-to-end guard for issue #269 Bug 4 (livelocks on kernels where a

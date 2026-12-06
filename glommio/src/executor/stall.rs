@@ -8,6 +8,7 @@ use crate::executor::TaskQueueHandle;
 use nix::sys;
 use std::{
     fmt,
+    marker::PhantomData,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -113,6 +114,10 @@ pub(crate) struct StallDetector {
     /// We don't use `signal_hook::low_level::channel` as backtraces have too
     /// many elements.
     rx: crossbeam::channel::Receiver<backtrace::BacktraceFrame>,
+    /// Pins this detector to the creating thread so `pthread_kill`, the signal
+    /// handler's `ThreadId` check, and `StallDetector::flush_pending_signals`
+    /// always refer to the same thread.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl StallDetector {
@@ -155,6 +160,7 @@ impl StallDetector {
             terminated,
             signal_id,
             rx,
+            _not_send: PhantomData,
         })
     }
 

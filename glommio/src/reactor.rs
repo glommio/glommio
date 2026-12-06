@@ -22,7 +22,7 @@ use io_uring::CompletionStatus;
 use nix::sys::socket::{MsgFlags, SockaddrLike, SockaddrStorage};
 use smallvec::SmallVec;
 
-use crate::sys::source::{ConnectAddr, NativePath};
+use crate::sys::source::{ConnectAddr, NativePath, RecvMsgStorage, SendMsgStorage};
 use crate::{
     io::{FileScheduler, IoScheduler, ScheduledSource},
     sys::SockAddrStorage,
@@ -523,7 +523,6 @@ impl Reactor {
         Ok(source)
     }
 
-    #[allow(no_comments_allowed)]
     pub(crate) fn rushed_sendmsg(
         &self,
         fd: RawFd,
@@ -531,16 +530,11 @@ impl Reactor {
         addr: impl nix::sys::socket::SockaddrLike,
         timeout: Option<Duration>,
     ) -> io::Result<Source> {
-        let iov = libc::iovec {
-            iov_base: buf.as_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-        // Note that the iov and addresses we have above are stack addresses. We will
-        // leave it blank and the `io_uring` callee will fill that up
-        let hdr = unsafe { std::mem::zeroed::<libc::msghdr>() };
-
-        let addr = unsafe { SockaddrStorage::from_raw(addr.as_ptr(), Some(addr.len())) }.unwrap();
-        let source = self.new_source(fd, SourceType::SockSendMsg(buf, iov, hdr, addr), None);
+        let source = self.new_source(
+            fd,
+            SourceType::SockSendMsg(SendMsgStorage::new(buf, addr)),
+            None,
+        );
         if let Some(timeout) = timeout {
             source.set_timeout(timeout);
         }
@@ -557,19 +551,9 @@ impl Reactor {
         flags: MsgFlags,
         timeout: Option<Duration>,
     ) -> io::Result<Source> {
-        let hdr = unsafe { std::mem::zeroed::<libc::msghdr>() };
-        let iov = libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        };
         let source = self.new_source(
             fd,
-            SourceType::SockRecvMsg(
-                None,
-                iov,
-                hdr,
-                std::mem::MaybeUninit::<nix::sys::socket::sockaddr_storage>::uninit(),
-            ),
+            SourceType::SockRecvMsg(None, RecvMsgStorage::new()),
             None,
         );
         if let Some(timeout) = timeout {

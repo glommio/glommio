@@ -67,7 +67,6 @@ impl Drop for SysAlloc {
 pub(crate) enum BufferStorage {
     Sys(SysAlloc),
     Uring(UringBuffer),
-    EventFd(*mut u8),
     ReadResult(ReadResult),
 }
 
@@ -76,7 +75,6 @@ impl BufferStorage {
         match self {
             BufferStorage::Sys(x) => x.as_ptr(),
             BufferStorage::Uring(x) => x.as_ptr(),
-            BufferStorage::EventFd(x) => *x as *const u8,
             BufferStorage::ReadResult(x) => x.as_ptr(),
         }
     }
@@ -85,7 +83,6 @@ impl BufferStorage {
         match self {
             BufferStorage::Sys(x) => x.as_mut_ptr(),
             BufferStorage::Uring(x) => x.as_mut_ptr(),
-            BufferStorage::EventFd(x) => *x,
             BufferStorage::ReadResult(_) => {
                 unreachable!("DmaBuffer::make_owned replaces ReadResult storage before any write")
             }

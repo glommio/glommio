@@ -12,6 +12,7 @@ use std::{
     mem::{ManuallyDrop, MaybeUninit},
     net::{Shutdown, TcpStream},
     os::unix::io::{AsRawFd, FromRawFd, RawFd},
+    ptr::{self, NonNull},
     rc::Rc,
     sync::{atomic::Ordering, Arc, RwLock},
     task::Waker,
@@ -546,36 +547,88 @@ pub struct StatxTimestamp {
     pub __statx_timestamp_pad1: [i32; 1],
 }
 
-/// Uninitialised storage for a peer address, filled in by `accept`.
-pub struct SockAddrStorage {
-    storage: std::mem::MaybeUninit<nix::sys::socket::sockaddr_storage>,
+/// Heap-resident buffer holding the peer address and address-length output
+/// fields written by `IORING_OP_ACCEPT`.
+#[repr(C)]
+struct AcceptAddrBuf {
+    storage: MaybeUninit<nix::sys::socket::sockaddr_storage>,
     len: libc::socklen_t,
+}
+
+/// Heap-pinned uninitialised storage for a peer address filled in by
+/// `IORING_OP_ACCEPT`.
+///
+/// Storing the output buffer behind `NonNull<AcceptAddrBuf>` isolates the
+/// kernel-written bytes from `RefCell<InnerSource>` borrows, preventing
+/// Stacked Borrows and Tree Borrows invalidation when `InnerSource` is
+/// borrowed mutably for waker registration, cancellation, or completion while
+/// the accept SQE is in flight.
+pub struct SockAddrStorage {
+    ptr: NonNull<AcceptAddrBuf>,
 }
 
 impl fmt::Debug for SockAddrStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SockAddrStorage")
-            .field("len", &self.len)
+            .field("ptr", &self.ptr)
             .finish()
     }
 }
 
 impl SockAddrStorage {
+    /// Allocates a heap-pinned output buffer initialized with the maximum
+    /// `sockaddr_storage` capacity.
+    ///
+    /// # Safety
+    ///
+    /// `Box::into_raw` never returns a null pointer, so
+    /// `NonNull::new_unchecked` is sound.
     pub fn uninit() -> Self {
-        SockAddrStorage {
-            storage: std::mem::MaybeUninit::uninit(),
+        let raw = Box::into_raw(Box::new(AcceptAddrBuf {
+            storage: MaybeUninit::uninit(),
             len: std::mem::size_of::<nix::sys::socket::sockaddr_storage>() as libc::socklen_t,
-        }
+        }));
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        SockAddrStorage { ptr }
     }
 
-    /// Address and length pointers for handing to the kernel. It writes both,
-    /// so they must stay valid until the completion is reaped -- which the
-    /// `Source` owning this storage is what guarantees.
-    pub(crate) fn as_raw_parts(&mut self) -> (*mut libc::sockaddr, *mut libc::socklen_t) {
-        (
-            self.storage.as_mut_ptr() as *mut libc::sockaddr,
-            &mut self.len as *mut libc::socklen_t,
-        )
+    /// Address and length pointers for handing to the kernel.
+    ///
+    /// Both pointers are projected directly from `self.ptr` via
+    /// `ptr::addr_of_mut!` without forming intermediate Rust references to
+    /// `AcceptAddrBuf`, so subsequent `&InnerSource` or `&mut InnerSource`
+    /// borrows do not retag or invalidate them while the kernel writes both
+    /// fields. The owning [`Source`] (retained in `SourceMap` until CQE
+    /// retirement or ring teardown) guarantees the allocation stays live.
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` points to a live, properly aligned `AcceptAddrBuf` heap
+    /// allocation owned exclusively by `self` until `Drop`.
+    pub(crate) fn as_raw_parts(&self) -> (*mut libc::sockaddr, *mut libc::socklen_t) {
+        let base = self.ptr.as_ptr();
+        unsafe {
+            (
+                ptr::addr_of_mut!((*base).storage).cast::<libc::sockaddr>(),
+                ptr::addr_of_mut!((*base).len),
+            )
+        }
+    }
+}
+
+impl Drop for SockAddrStorage {
+    /// Frees the heap-pinned `AcceptAddrBuf` owned by this [`SockAddrStorage`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`SockAddrStorage::uninit`]
+    /// and is never aliased or freed elsewhere; [`SockAddrStorage`] is only
+    /// dropped after its owning [`Source`] has retired from the kernel (or was
+    /// cancelled prior to submission, or after ring teardown closed the ring).
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
     }
 }
 

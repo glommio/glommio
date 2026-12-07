@@ -305,8 +305,13 @@ impl<I: MonotonicInstant> ReactorTimers<I> {
         self.wheel.process_at(now, &mut self.expired, wakers);
     }
 
-    /// When the earliest timer registered from a `Latency::Matters` queue is
-    /// due, or `None` when there is none.
+    /// A conservative wake-up time for the earliest timer registered from a
+    /// `Latency::Matters` queue, or `None` when there is none.
+    ///
+    /// This bound is guaranteed to be at or before the earliest live latency
+    /// timer's deadline, but may precede the registered deadline (for example
+    /// returning a coarse wheel bucket bound after a cache refresh) and can
+    /// therefore change when the cache refreshes.
     ///
     /// Recomputes lazily once after the earliest tracked latency timer is
     /// withdrawn so a cancelled deadline never pins the bound or triggers a
@@ -317,8 +322,11 @@ impl<I: MonotonicInstant> ReactorTimers<I> {
             .and_then(TrackedWheel::next_expiry)
     }
 
-    /// When the next armed timer (plain or latency) is due, or `None` when
-    /// none are armed.
+    /// A conservative wake-up time for the next armed timer (plain or latency),
+    /// or `None` when none are armed.
+    ///
+    /// Guaranteed to be at or before the earliest live deadline; may precede
+    /// the registered deadline when backed by a coarse wheel bucket bound.
     ///
     /// Called lazily only when the reactor is about to sleep, so busy passes
     /// never pay for querying the plain wheel.
@@ -677,5 +685,32 @@ mod tests {
             "empty wheel did not catch up on insert_at"
         );
         assert!(timers.remove(after_idle).is_some());
+    }
+
+    /// Guards against refreshing the cached bound to the wheel cursor after
+    /// cancelling the earliest already-expired timer, which would exceed the
+    /// surviving pending timer's deadline.
+    #[test]
+    fn cancelling_earliest_expired_timer_keeps_bound_at_or_before_surviving_deadline() {
+        let start = NanosInstant::ZERO;
+        let mut timers = ReactorTimers::starting_at(start);
+        let mut wakers = Vec::new();
+        let now = add(start, Duration::from_millis(500));
+
+        timers.process_timers_at(now, &mut wakers);
+
+        let d100 = add(start, Duration::from_millis(100));
+        let d200 = add(start, Duration::from_millis(200));
+        let first = timers.insert_at(now, d100, dummy_waker(), false);
+        let _second = timers.insert_at(now, d200, dummy_waker(), false);
+        assert!(timers.remove(first).is_some());
+
+        let next = timers
+            .next_expiry()
+            .expect("surviving expired timer must be reported");
+        assert!(
+            next <= d200,
+            "refreshed bound {next:?} must not exceed surviving pending deadline {d200:?}"
+        );
     }
 }

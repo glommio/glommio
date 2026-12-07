@@ -13,7 +13,7 @@ use core::{
     future::Future,
     ops::{Deref, DerefMut},
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use pin_project::{pin_project, pinned_drop};
 
@@ -83,29 +83,54 @@ impl<T> Future for Waiter<'_, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let mut rw = this.rw.state.borrow_mut();
         let pinned_node = this.node.as_ref();
+        let mut prepared: Option<Waker> = None;
 
-        let was_woken = pinned_node.take_woken();
-        let granted = match pinned_node.tag() {
-            WaiterKind::Writer => rw.try_write()?,
-            WaiterKind::Reader => rw.try_read()?,
-        };
-        if granted {
-            Self::remove_from_waiting_queue(pinned_node, &mut rw);
-            return Poll::Ready(Ok(()));
+        loop {
+            let mut rw = this.rw.state.borrow_mut();
+            let attempt = match pinned_node.tag() {
+                WaiterKind::Writer => rw.try_write(),
+                WaiterKind::Reader => rw.try_read(),
+            };
+            match attempt {
+                Err(err) => {
+                    pinned_node.take_woken();
+                    Self::remove_from_waiting_queue(pinned_node, &mut rw);
+                    drop(rw);
+                    drop(prepared);
+                    return Poll::Ready(Err(err));
+                }
+                Ok(true) => {
+                    pinned_node.take_woken();
+                    Self::remove_from_waiting_queue(pinned_node, &mut rw);
+                    drop(rw);
+                    drop(prepared);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(false) => {
+                    if let Some(waker) = prepared.take() {
+                        let was_woken = pinned_node.take_woken();
+                        let displaced = rw.waiters_queue.park_with(pinned_node, waker);
+                        if was_woken {
+                            let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
+                            drop(rw);
+                            drop(displaced);
+                            wake_all(wakers);
+                        } else {
+                            drop(rw);
+                            drop(displaced);
+                        }
+                        return Poll::Pending;
+                    }
+                    if pinned_node.is_parked() && pinned_node.will_wake(cx.waker()) {
+                        debug_assert!(!pinned_node.is_woken());
+                        return Poll::Pending;
+                    }
+                    drop(rw);
+                    prepared = Some(cx.waker().clone());
+                }
+            }
         }
-        let displaced = rw.waiters_queue.park(pinned_node, cx.waker());
-        if was_woken {
-            let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
-            drop(rw);
-            drop(displaced);
-            wake_all(wakers);
-        } else {
-            drop(rw);
-            drop(displaced);
-        }
-        Poll::Pending
     }
 }
 
@@ -365,17 +390,25 @@ impl<T> RwLock<T> {
     }
 
     /// Consumes this lock, returning the underlying data.
-    pub fn into_inner(self) -> LockResult<T> {
-        let state = self.state.borrow();
+    ///
+    /// Taking `self` by value statically excludes any live guard or waiter,
+    /// including guards that were leaked with [`core::mem::forget`], so this
+    /// clears any retained lock count without panicking.
+    pub fn into_inner(mut self) -> LockResult<T> {
+        let state = self.state.get_mut();
         if state.closed {
             return Err(LockError::Closed);
         }
+        state.readers = 0;
+        state.writers = 0;
+        state.closed = true;
+        debug_assert!(state.waiters_queue.is_empty());
 
-        drop(state);
-
-        self.close().unwrap();
-
-        let value = self.value.borrow_mut().take().unwrap();
+        let value = self
+            .value
+            .get_mut()
+            .take()
+            .expect("value is present until into_inner consumes it");
         Ok(value)
     }
 
@@ -437,10 +470,15 @@ impl<T: Default> Default for RwLock<T> {
 }
 
 impl<T> Drop for RwLock<T> {
-    /// Closes the lock on drop; lifetimes guarantee no guard outlives `&self`.
+    /// Marks the lock closed on drop without panicking if a guard was leaked
+    /// via [`core::mem::forget`]; `&mut self` statically guarantees no guard or
+    /// waiter can access the lock afterward.
     fn drop(&mut self) {
-        self.close().unwrap();
-        assert!(self.state.borrow().waiters_queue.is_empty());
+        let state = self.state.get_mut();
+        state.readers = 0;
+        state.writers = 0;
+        state.closed = true;
+        assert!(state.waiters_queue.is_empty());
     }
 }
 
@@ -462,5 +500,29 @@ mod tests {
         }
         drop(guard);
         assert_eq!(*rw.try_write().unwrap(), 2);
+    }
+
+    /// Safe code can `mem::forget` a guard and then consume or drop the lock.
+    /// Neither `into_inner` nor `Drop` may panic or abort, while `close(&self)`
+    /// continues to refuse while a guard is still held.
+    #[test]
+    fn forgotten_guards_do_not_panic_on_into_inner_or_drop() {
+        let rw = RwLock::new(42);
+        let read_guard = rw.try_read().unwrap();
+        assert!(matches!(rw.close(), Err(LockError::CanNotBeClosed(_))));
+        core::mem::forget(read_guard);
+        assert!(matches!(rw.close(), Err(LockError::CanNotBeClosed(_))));
+        assert_eq!(rw.into_inner().unwrap(), 42);
+
+        let rw = RwLock::new(99);
+        let write_guard = rw.try_write().unwrap();
+        assert!(matches!(rw.close(), Err(LockError::CanNotBeClosed(_))));
+        core::mem::forget(write_guard);
+        assert_eq!(rw.into_inner().unwrap(), 99);
+
+        let rw = RwLock::new(7);
+        let leaked = rw.try_write().unwrap();
+        core::mem::forget(leaked);
+        drop(rw);
     }
 }

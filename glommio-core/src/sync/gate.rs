@@ -12,7 +12,7 @@ use core::{
     cell::{Cell, RefCell},
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use pin_project_lite::pin_project;
 
@@ -187,21 +187,32 @@ impl Future for CloseFuture {
             CloseFutureState::ImmediateOk => Poll::Ready(Ok(())),
             CloseFutureState::AlreadyClosed => Poll::Ready(Err(GateError::Closed)),
             CloseFutureState::Waiting(gate) => {
-                let mut state = gate.state.borrow_mut();
-                match &mut *state {
-                    State::Closing(waiters) => {
-                        let displaced = waiters.park(node, cx.waker());
-                        drop(state);
-                        drop(displaced);
-                        Poll::Pending
+                let mut prepared: Option<Waker> = None;
+                loop {
+                    let mut state = gate.state.borrow_mut();
+                    match &mut *state {
+                        State::Closing(waiters) => {
+                            if let Some(waker) = prepared.take() {
+                                let displaced = waiters.park_with(node, waker);
+                                drop(state);
+                                drop(displaced);
+                                return Poll::Pending;
+                            }
+                            if node.is_parked() && node.will_wake(cx.waker()) {
+                                return Poll::Pending;
+                            }
+                            drop(state);
+                            prepared = Some(cx.waker().clone());
+                        }
+                        State::Closed => {
+                            debug_assert!(!node.is_parked());
+                            drop(state);
+                            drop(prepared);
+                            *this.state = CloseFutureState::ImmediateOk;
+                            return Poll::Ready(Ok(()));
+                        }
+                        State::Open => unreachable!("a closing gate never reopens"),
                     }
-                    State::Closed => {
-                        debug_assert!(!node.is_parked());
-                        drop(state);
-                        *this.state = CloseFutureState::ImmediateOk;
-                        Poll::Ready(Ok(()))
-                    }
-                    State::Open => unreachable!("a closing gate never reopens"),
                 }
             }
         }
@@ -311,6 +322,106 @@ mod tests {
         drop(pass);
         assert!(matches!(
             closing.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    /// Guards against a custom `Waker::clone` dropping the last `Pass` while a
+    /// close future is parking. Cloning outside the `RefCell` borrow lets
+    /// `leave()` close the gate cleanly and lets `CloseFuture::poll` complete
+    /// immediately on re-check.
+    ///
+    /// # Safety
+    ///
+    /// The custom `RawWakerVTable` only operates on a null data pointer and
+    /// thread-local `RefCell` state, never dereferencing the raw pointer.
+    #[test]
+    fn waker_clone_dropping_last_pass_completes_close_future() {
+        use core::task::{RawWaker, RawWakerVTable};
+
+        std::thread_local! {
+            static HELD_PASS: RefCell<Option<Pass>> = const { RefCell::new(None) };
+        }
+
+        fn raw_clone(_: *const ()) -> RawWaker {
+            HELD_PASS.with(|slot| drop(slot.borrow_mut().take()));
+            RawWaker::new(core::ptr::null(), &VTABLE)
+        }
+        fn raw_noop(_: *const ()) {}
+
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(raw_clone, raw_noop, raw_noop, raw_noop);
+
+        let gate = Gate::new();
+        let pass = gate.enter().unwrap();
+        let mut closing = Box::pin(gate.close());
+
+        HELD_PASS.with(|slot| *slot.borrow_mut() = Some(pass));
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            closing.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(gate.is_closed());
+    }
+
+    /// Guards against a panicking closer waker stranding a second waiting
+    /// closer in both `std` and `no_std` unwind builds.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn panicking_closer_waker_still_wakes_second_closer() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use std::{
+            panic::{self, AssertUnwindSafe},
+            task::Wake,
+        };
+
+        struct PanickingWaker;
+        impl Wake for PanickingWaker {
+            fn wake(self: Arc<Self>) {
+                panic!("closer waker panicked");
+            }
+        }
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let gate = Gate::new();
+        let pass = gate.enter().unwrap();
+        let mut first = Box::pin(gate.close());
+        let mut second = Box::pin(gate.close());
+
+        let panics = Waker::from(Arc::new(PanickingWaker));
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let second_waker = Waker::from(flag.clone());
+
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&panics))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+
+        let res = panic::catch_unwind(AssertUnwindSafe(|| drop(pass)));
+        assert!(res.is_err());
+        assert!(gate.is_closed());
+        assert!(
+            flag.0.load(Ordering::Relaxed),
+            "second closer must still be woken after first closer waker panics"
+        );
+        assert!(matches!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&second_waker)),
             Poll::Ready(Ok(()))
         ));
     }

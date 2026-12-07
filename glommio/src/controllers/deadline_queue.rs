@@ -20,7 +20,7 @@ use std::{
     io,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -105,35 +105,50 @@ impl<'a, T> Future for SendTurnWaiter<'a, T> {
         let this = self.project();
         debug_assert!(!*this.acquired, "SendTurnWaiter polled after completion");
         let node = this.node.as_ref();
-        let mut gate = this.queue.send_gate.borrow_mut();
 
-        if node.take_woken() {
-            debug_assert!(gate.locked, "direct handoff must keep send gate locked");
-            debug_assert!(!node.is_parked());
-            *this.acquired = true;
-            return Poll::Ready(SendTurnGuard {
-                queue: this.queue,
-                id: *this.id,
-                sent: false,
-            });
+        let mut prepared: Option<Waker> = None;
+        loop {
+            let mut gate = this.queue.send_gate.borrow_mut();
+
+            if node.take_woken() {
+                debug_assert!(gate.locked, "direct handoff must keep send gate locked");
+                debug_assert!(!node.is_parked());
+                *this.acquired = true;
+                drop(gate);
+                drop(prepared);
+                return Poll::Ready(SendTurnGuard {
+                    queue: this.queue,
+                    id: *this.id,
+                    sent: false,
+                });
+            }
+
+            if !gate.locked {
+                debug_assert!(gate.waiters.is_empty());
+                debug_assert!(!node.is_parked());
+                gate.locked = true;
+                *this.acquired = true;
+                drop(gate);
+                drop(prepared);
+                return Poll::Ready(SendTurnGuard {
+                    queue: this.queue,
+                    id: *this.id,
+                    sent: false,
+                });
+            }
+
+            if let Some(waker) = prepared.take() {
+                let displaced = gate.waiters.park_with(node, waker);
+                drop(gate);
+                drop(displaced);
+                return Poll::Pending;
+            }
+            if node.is_parked() && node.will_wake(cx.waker()) {
+                return Poll::Pending;
+            }
+            drop(gate);
+            prepared = Some(cx.waker().clone());
         }
-
-        if !gate.locked {
-            debug_assert!(gate.waiters.is_empty());
-            debug_assert!(!node.is_parked());
-            gate.locked = true;
-            *this.acquired = true;
-            return Poll::Ready(SendTurnGuard {
-                queue: this.queue,
-                id: *this.id,
-                sent: false,
-            });
-        }
-
-        let displaced = gate.waiters.park(node, cx.waker());
-        drop(gate);
-        drop(displaced);
-        Poll::Pending
     }
 }
 

@@ -432,7 +432,17 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
     /// early rather than exact.
     pub fn next_expiry(&self) -> Option<I> {
         if !self.expired.is_empty() {
-            return Some(self.current_time());
+            let earliest_expired = self
+                .expired
+                .iter()
+                .filter_map(|index| self.slab.id_at(*index))
+                .filter_map(|key| self.slab.get(key))
+                .map(|entry| entry.expires_at)
+                .min();
+            return Some(match earliest_expired {
+                Some(earliest) => earliest.min(self.current_time()),
+                None => self.current_time(),
+            });
         }
 
         let from_levels = (0..self.levels.len())

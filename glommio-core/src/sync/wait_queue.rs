@@ -73,10 +73,44 @@ pub fn wake_each(mut next: impl FnMut() -> Option<Waker>) {
 
 /// Wakes every waker produced by `next`, in order, once the caller no longer
 /// borrows the state its queue lives in.
+///
+/// On `panic = "abort"` targets (typical bare-metal builds), each waker is
+/// invoked directly in order. On `panic = "unwind"` builds without `std`, a
+/// drop guard drains and wakes every remaining waker if a waker panics so no
+/// already-dequeued waiter is stranded (if a second waker also panics while
+/// already unwinding, Rust performs a standard double-panic abort).
 #[cfg(not(feature = "std"))]
-pub fn wake_each(mut next: impl FnMut() -> Option<Waker>) {
-    while let Some(waker) = next() {
-        waker.wake();
+pub fn wake_each(next: impl FnMut() -> Option<Waker>) {
+    #[cfg(panic = "unwind")]
+    {
+        struct DrainOnUnwind<F: FnMut() -> Option<Waker>> {
+            next: F,
+            done: bool,
+        }
+
+        impl<F: FnMut() -> Option<Waker>> Drop for DrainOnUnwind<F> {
+            fn drop(&mut self) {
+                if !self.done {
+                    while let Some(waker) = (self.next)() {
+                        waker.wake();
+                    }
+                }
+            }
+        }
+
+        let mut guard = DrainOnUnwind { next, done: false };
+        while let Some(waker) = (guard.next)() {
+            waker.wake();
+        }
+        guard.done = true;
+    }
+
+    #[cfg(not(panic = "unwind"))]
+    {
+        let mut next = next;
+        while let Some(waker) = next() {
+            waker.wake();
+        }
     }
 }
 
@@ -153,16 +187,27 @@ impl<T> WaitNode<T> {
         self.woken.get()
     }
 
+    /// Whether this node already holds a waker equivalent to `waker` (via
+    /// [`Waker::will_wake`]).
+    ///
+    /// Checking `node.is_parked() && node.will_wake(waker)` lets callers skip
+    /// cloning `waker` on spurious re-polls without invoking any user waker
+    /// callbacks while holding a `RefCell` borrow.
+    #[inline]
+    pub fn will_wake(&self, waker: &Waker) -> bool {
+        let old = self.waker.take();
+        let same = matches!(&old, Some(old) if old.will_wake(waker));
+        self.waker.set(old);
+        same
+    }
+
     /// Takes `waker` in place of the one a waiting node holds, unless that
     /// one wakes the same task already. The node holds a waker throughout:
     /// the old one goes only once the new one is cloned, so a clone that
     /// panics leaves the node as it was.
     #[inline(never)]
     fn keep_waiting(&self, waker: &Waker) -> Option<Waker> {
-        let old = self.waker.take();
-        let same = matches!(&old, Some(old) if old.will_wake(waker));
-        self.waker.set(old);
-        if same {
+        if self.will_wake(waker) {
             return None;
         }
         let waker = waker.clone();
@@ -244,12 +289,47 @@ impl<T> WaitQueue<T> {
         self.list.iter().map(|node| &node.tag)
     }
 
+    /// Makes `node` wait at the back of the queue using a pre-cloned `waker`.
+    ///
+    /// Unlike [`Self::park`], this never invokes [`Waker::clone`], so callers
+    /// that store the queue inside a `RefCell` can clone `waker` outside the
+    /// borrow, re-check their state, and register the waker without risking
+    /// re-entrancy panics from custom wakers.
+    ///
+    /// If `node` is already parked, it keeps its queue position and replaces
+    /// its stored waker, returning the displaced waker to be dropped once the
+    /// state is no longer borrowed.
+    ///
+    /// # Safety
+    ///
+    /// Internally converts `Pin<&WaitNode<T>>` into an `UnsafeRef<WaitNode<T>>`.
+    /// This is sound because `node` is pinned for its lifetime, `WaitNode::drop`
+    /// aborts if dropped while still linked, and `!Send` confines `WaitNode` to
+    /// the queue's executor thread.
+    #[must_use = "drop the displaced waker once the state is no longer borrowed"]
+    pub fn park_with(&mut self, node: Pin<&WaitNode<T>>, waker: Waker) -> Option<Waker> {
+        let node = node.get_ref();
+        debug_assert!(!node.woken.get(), "a woken node parked again unasked");
+        if node.link.is_linked() {
+            return node.waker.replace(Some(waker));
+        }
+        debug_assert!(node.holds_no_waker(), "a node parked over a stale waker");
+        node.waker.set(Some(waker));
+        self.list
+            .push_back(unsafe { UnsafeRef::from_raw(node as *const WaitNode<T>) });
+        None
+    }
+
     /// Makes `node` wait at the back of the queue, to be woken through
     /// `waker`. A node already waiting keeps its place and takes the waker.
     /// A waiting node hands back the waker it held before, if `waker`
     /// displaced it, for the caller to drop. A node that is not waiting holds
     /// none: one that left a queue unwoken gives its waker up through
     /// [`WaitNode::take_waker`] before it waits again.
+    ///
+    /// Callers that hold a `RefCell` borrow around this queue should prefer
+    /// checking `node.is_parked() && node.will_wake(waker)`, cloning `waker`
+    /// outside the borrow, and calling [`Self::park_with`].
     ///
     /// A node that was woken says so, through [`WaitNode::take_woken`],
     /// before it waits again.
@@ -262,16 +342,12 @@ impl<T> WaitQueue<T> {
     /// the queue's executor thread.
     #[must_use = "drop the displaced waker once the state is no longer borrowed"]
     pub fn park(&mut self, node: Pin<&WaitNode<T>>, waker: &Waker) -> Option<Waker> {
-        let node = node.get_ref();
-        debug_assert!(!node.woken.get(), "a woken node parked again unasked");
-        if node.link.is_linked() {
-            return node.keep_waiting(waker);
+        let node_ref = node.get_ref();
+        debug_assert!(!node_ref.woken.get(), "a woken node parked again unasked");
+        if node_ref.link.is_linked() {
+            return node_ref.keep_waiting(waker);
         }
-        debug_assert!(node.holds_no_waker(), "a node parked over a stale waker");
-        node.waker.set(Some(waker.clone()));
-        self.list
-            .push_back(unsafe { UnsafeRef::from_raw(node as *const WaitNode<T>) });
-        None
+        self.park_with(node, waker.clone())
     }
 
     /// Takes `node` out of the queue if it is waiting, and says whether it
@@ -730,6 +806,47 @@ mod test {
                 .unwrap_or("");
             assert_eq!(msg, "outer panic");
             assert_eq!(woken(&after), 1);
+        }
+    }
+
+    #[cfg(all(not(feature = "std"), panic = "unwind"))]
+    mod no_std_unwind_tests {
+        use super::*;
+        use std::panic::{self, AssertUnwindSafe};
+
+        struct Panics(&'static str);
+
+        impl Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("{}", self.0);
+            }
+        }
+
+        /// Verifies that in a `no_std` build compiled with `panic = "unwind"`,
+        /// a panicking waker still dispatches every remaining waiter via the
+        /// unwind drop guard before propagating its panic.
+        #[test]
+        fn wake_all_wakes_remaining_waiters_without_std_when_first_panics() {
+            let (first, first_waker) = counter();
+            let (second, second_waker) = counter();
+            let mut wakers = Wakers::new();
+            wakers.push(first_waker);
+            wakers.push(Waker::from(Arc::new(Panics("no_std panic"))));
+            wakers.push(second_waker);
+
+            let err = panic::catch_unwind(AssertUnwindSafe(|| wake_all(wakers)))
+                .expect_err("the panicking waker must propagate");
+            let msg = err
+                .downcast_ref::<&'static str>()
+                .copied()
+                .or_else(|| {
+                    err.downcast_ref::<alloc::string::String>()
+                        .map(|s| s.as_str())
+                })
+                .unwrap_or("");
+            assert_eq!(msg, "no_std panic");
+            assert_eq!(woken(&first), 1);
+            assert_eq!(woken(&second), 1);
         }
     }
 }

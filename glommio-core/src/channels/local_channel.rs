@@ -80,40 +80,50 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let pinned_node = this.node.as_ref();
+        let mut prepared: Option<Waker> = None;
 
-        pinned_node.take_woken();
-        let result = (this.poll_fn)();
-        match result {
-            PollResult::Pending => {
-                drop(register_into_waiting_queue(
-                    pinned_node,
-                    &this.channel.state,
-                    cx.waker(),
-                ));
-                Poll::Pending
-            }
-            PollResult::Ready(result) => {
-                remove_from_the_waiting_queue(pinned_node, &this.channel.state);
-                Poll::Ready(result)
+        loop {
+            match (this.poll_fn)() {
+                PollResult::Pending => {
+                    if let Some(waker) = prepared.take() {
+                        pinned_node.take_woken();
+                        let displaced =
+                            register_into_waiting_queue(pinned_node, &this.channel.state, waker);
+                        drop(displaced);
+                        return Poll::Pending;
+                    }
+                    if pinned_node.is_parked() && pinned_node.will_wake(cx.waker()) {
+                        debug_assert!(!pinned_node.is_woken());
+                        return Poll::Pending;
+                    }
+                    prepared = Some(cx.waker().clone());
+                }
+                PollResult::Ready(result) => {
+                    pinned_node.take_woken();
+                    remove_from_the_waiting_queue(pinned_node, &this.channel.state);
+                    drop(prepared);
+                    return Poll::Ready(result);
+                }
             }
         }
     }
 }
 
-/// Parks a waiter in the queue of its kind. The waker it held before, if
-/// any, comes back to be dropped once the state is no longer borrowed.
+/// Parks a waiter in the queue of its kind using a pre-cloned waker. The waker
+/// it held before, if any, comes back to be dropped once the state is no longer
+/// borrowed.
 #[must_use = "drop the displaced waker once the state is no longer borrowed"]
 fn register_into_waiting_queue<T>(
     node: Pin<&WaiterNode>,
     state: &RefCell<State<T>>,
-    waker: &Waker,
+    waker: Waker,
 ) -> Option<Waker> {
     state
         .borrow_mut()
         .waiters(*node.tag())
         .as_mut()
         .expect("There should be an active instance of that part of the channel")
-        .park(node, waker)
+        .park_with(node, waker)
 }
 
 /// Takes a waiter that is still waiting out of its queue, and leaves the
@@ -392,32 +402,43 @@ impl<T> Stream for ChannelStream<'_, T> {
 
     #[inline]
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.node.take_woken();
-        let result = self.channel.state.borrow_mut().recv_one();
-
         let this = self.get_mut();
+        let mut prepared: Option<Waker> = None;
 
-        match result {
-            PollResult::Pending => {
-                drop(register_into_waiting_queue(
-                    this.node.as_ref(),
-                    &this.channel.state,
-                    cx.waker(),
-                ));
-
-                Poll::Pending
-            }
-            PollResult::Ready(result) => {
-                remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
-                let _stale = this.node.take_waker();
-
-                Poll::Ready(result.map(|(ret, mw)| {
-                    if let Some(waker) = mw {
-                        waker.wake();
+        loop {
+            let result = this.channel.state.borrow_mut().recv_one();
+            match result {
+                PollResult::Pending => {
+                    if let Some(waker) = prepared.take() {
+                        this.node.take_woken();
+                        let displaced = register_into_waiting_queue(
+                            this.node.as_ref(),
+                            &this.channel.state,
+                            waker,
+                        );
+                        drop(displaced);
+                        return Poll::Pending;
                     }
+                    if this.node.is_parked() && this.node.will_wake(cx.waker()) {
+                        debug_assert!(!this.node.is_woken());
+                        return Poll::Pending;
+                    }
+                    prepared = Some(cx.waker().clone());
+                }
+                PollResult::Ready(result) => {
+                    this.node.take_woken();
+                    remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
+                    let _stale = this.node.take_waker();
+                    drop(prepared);
 
-                    ret
-                }))
+                    return Poll::Ready(result.map(|(ret, mw)| {
+                        if let Some(waker) = mw {
+                            waker.wake();
+                        }
+
+                        ret
+                    }));
+                }
             }
         }
     }

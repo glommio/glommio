@@ -12,7 +12,7 @@ use core::{
     cell::RefCell,
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use pin_project::{pin_project, pinned_drop};
 
@@ -69,26 +69,43 @@ impl Future for Waiter<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let node = this.node.as_ref();
-        let mut sem_state = this.semaphore.state.borrow_mut();
+        let mut prepared: Option<Waker> = None;
 
-        let was_woken = node.take_woken();
-        match sem_state.try_acquire(*node.tag()) {
-            Err(x) => {
-                unsafe { sem_state.waiters.cancel(node) };
-                Poll::Ready(Err(x))
-            }
-            Ok(true) => {
-                unsafe { sem_state.waiters.cancel(node) };
-                Poll::Ready(Ok(()))
-            }
-            Ok(false) => {
-                let displaced = sem_state.waiters.park(node, cx.waker());
-                drop(sem_state);
-                drop(displaced);
-                if was_woken {
-                    process_wakes(this.semaphore, 0);
+        loop {
+            let mut sem_state = this.semaphore.state.borrow_mut();
+            match sem_state.try_acquire(*node.tag()) {
+                Err(x) => {
+                    node.take_woken();
+                    unsafe { sem_state.waiters.cancel(node) };
+                    drop(sem_state);
+                    drop(prepared);
+                    return Poll::Ready(Err(x));
                 }
-                Poll::Pending
+                Ok(true) => {
+                    node.take_woken();
+                    unsafe { sem_state.waiters.cancel(node) };
+                    drop(sem_state);
+                    drop(prepared);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(false) => {
+                    if let Some(waker) = prepared.take() {
+                        let was_woken = node.take_woken();
+                        let displaced = sem_state.waiters.park_with(node, waker);
+                        drop(sem_state);
+                        drop(displaced);
+                        if was_woken {
+                            process_wakes(this.semaphore, 0);
+                        }
+                        return Poll::Pending;
+                    }
+                    if node.is_parked() && node.will_wake(cx.waker()) {
+                        debug_assert!(!node.is_woken());
+                        return Poll::Pending;
+                    }
+                    drop(sem_state);
+                    prepared = Some(cx.waker().clone());
+                }
             }
         }
     }

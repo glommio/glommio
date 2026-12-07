@@ -15,7 +15,10 @@ pub trait ByteSliceExt {
     ///
     /// The amount of bytes written.
     ///
-    /// # Examples
+    /// # Examples (`glommio-core`)
+    ///
+    /// Note: when depending on the `glommio` facade crate, import
+    /// `glommio::ByteSliceExt` instead.
     ///
     /// ```
     /// use glommio_core::ByteSliceExt;
@@ -40,7 +43,10 @@ pub trait ByteSliceMutExt {
     ///
     /// The amount of bytes written.
     ///
-    /// # Examples
+    /// # Examples (`glommio-core`)
+    ///
+    /// Note: when depending on the `glommio` facade crate, import
+    /// `glommio::ByteSliceMutExt` instead.
     ///
     /// ```
     /// use glommio_core::ByteSliceMutExt;

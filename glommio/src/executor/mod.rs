@@ -871,7 +871,7 @@ impl ExecutorQueues {
         if state
             .runnables
             .back()
-            .is_some_and(|runnable| runnable.raw_task.as_ptr().addr() == task)
+            .is_some_and(|runnable| runnable.address() == task)
         {
             state.runnables.pop_back()
         } else {
@@ -987,7 +987,7 @@ impl ExecutorQueues {
         queue: &Rc<RefCell<TaskQueue>>,
         runnable: multitask::Runnable,
     ) -> std::result::Result<Option<multitask::Runnable>, multitask::Runnable> {
-        let task = runnable.raw_task.as_ptr().addr();
+        let task = runnable.address();
         let displaced = match self
             .preempted
             .as_mut()
@@ -2320,7 +2320,7 @@ impl LocalExecutor {
             drop(queue_ref);
 
             if let Some(r) = runnable {
-                last = Some(r.raw_task.as_ptr().addr());
+                last = Some(r.address());
                 r.run();
                 run.1 += 1;
             } else {
@@ -7958,7 +7958,7 @@ mod test {
                 drop(guard);
             });
         drop(handle);
-        let address = runnable.raw_task.as_ptr().addr();
+        let address = runnable.address();
         (runnable, address, dropped)
     }
 
@@ -7975,7 +7975,7 @@ mod test {
             .borrow()
             .runnables
             .iter()
-            .map(|runnable| runnable.raw_task.as_ptr().addr())
+            .map(|runnable| runnable.address())
             .collect()
     }
 

@@ -341,22 +341,32 @@ impl SleepNotifier {
         self.signals.load(Ordering::SeqCst)
     }
 
-    /// Queues a waker, and notifies the destination executor.
-    ///
-    /// The sender only errors out if the destination disconnected. That
-    /// most likely happened because the remote executor already died, in which
-    /// case they were no longer interested in this notification. But log.
-    ///
-    /// Dropping a waker can reenter this notifier, so the acceptance lock is
-    /// released before dropping a rejected waker.
+    /// Queues a pre-built waker for Loom model checks, delegating to
+    /// [`Self::queue_waker_with`].
+    #[cfg(all(loom, test))]
     pub(crate) fn queue_waker(&self, waker: Waker, force_notify: bool) {
+        self.queue_waker_with(|| waker, force_notify);
+    }
+
+    /// Lazily constructs and queues a waker while holding the foreign-wake
+    /// admission lock, ensuring `make_waker` never runs after
+    /// [`Self::close_foreign_wakes`] closes admission.
+    ///
+    /// `make_waker` must only construct or clone a waker without dropping a
+    /// task waker or reentering this notifier while the lock is held. If the
+    /// channel send fails after admission, or if admission closed before the
+    /// lock was acquired, any rejected waker is dropped after releasing
+    /// `foreign_wakes_lock`.
+    pub(crate) fn queue_waker_with(&self, make_waker: impl FnOnce() -> Waker, force_notify: bool) {
+        if !self.accepts_foreign_wakes() {
+            return;
+        }
         let guard = self.foreign_wakes_lock.lock().unwrap();
         if !self.accepts_foreign_wakes() {
             drop(guard);
-            drop(waker);
             return;
         }
-        let result = self.waker_sender.send(waker);
+        let result = self.waker_sender.send(make_waker());
         drop(guard);
 
         if result.is_err() {

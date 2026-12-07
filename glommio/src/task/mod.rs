@@ -1,5 +1,5 @@
 //! Unless explicitly stated otherwise all files in this repository are licensed
-//! under the MIT/Apache-2.0 License, at your convenience
+//! under the MIT/Apache-2.0 License, at your convenience.
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
@@ -51,13 +51,16 @@
 
 #![warn(missing_docs, missing_debug_implementations)]
 
+use core::task::Waker;
+
+use glommio_core::{__private::task::TaskHooks, task::ForeignWake};
+
 #[cfg(test)]
 mod cleanup_tests;
 #[cfg(feature = "debugging")]
 pub mod debugging;
 #[cfg(test)]
 mod executor_lifecycle_tests;
-pub(crate) mod header;
 pub(crate) mod join_handle;
 #[cfg(test)]
 mod lifecycle_race_tests;
@@ -68,16 +71,88 @@ mod ownership_tests;
 mod payload_tests;
 #[cfg(test)]
 mod public_spawn_tests;
-pub(crate) mod raw;
 pub(crate) mod registry;
-pub(crate) mod state;
 pub(crate) mod task_impl;
 #[cfg(test)]
 mod test_support;
 mod tests;
-pub(crate) mod utils;
 
 pub use crate::task::{join_handle::JoinHandle, task_impl::Task};
+
+/// Linux runtime wake and instrumentation hooks erased into each Glommio task's
+/// static vtable.
+pub(crate) struct LinuxTaskHooks;
+
+/// # Safety
+///
+/// `current_executor_id` is a pure thread-local identity query (`LOCAL_EX`, or
+/// the thread-local test override `test_executor_id`) that never reenters task
+/// operations and returns `Some(id)` exclusively on the single OS thread that
+/// owns executor `id`.
+/// `queue_foreign_wake` delegates to `SleepNotifier::queue_waker_with`, which
+/// serializes the admission check and `make_waker` call under
+/// `foreign_wakes_lock` against `close_foreign_wakes`, invoking `make_waker`
+/// at most once and only while the target executor accepts foreign wakes.
+unsafe impl ForeignWake for LinuxTaskHooks {
+    #[inline]
+    fn current_executor_id() -> Option<usize> {
+        #[cfg(test)]
+        if let Some(id) = crate::task::lifecycle_tests::test_executor_id::get() {
+            return Some(id);
+        }
+        crate::executor::executor_id()
+    }
+
+    fn queue_foreign_wake(
+        executor_id: usize,
+        latency_matters: bool,
+        make_waker: impl FnOnce() -> Waker,
+    ) {
+        if let Some(notifier) = crate::sys::get_sleep_notifier_for(executor_id) {
+            notifier.queue_waker_with(make_waker, latency_matters);
+        }
+    }
+}
+
+impl TaskHooks for LinuxTaskHooks {
+    #[cfg(feature = "debugging")]
+    type Meta = debugging::DebugTaskMeta;
+    #[cfg(not(feature = "debugging"))]
+    type Meta = ();
+
+    #[cfg(test)]
+    type DeallocGuard = test_support::DeallocProbeGuard;
+    #[cfg(not(test))]
+    type DeallocGuard = ();
+
+    #[inline]
+    fn create_meta() -> Self::Meta {
+        #[cfg(feature = "debugging")]
+        {
+            debugging::TaskDebugger::create_meta()
+        }
+    }
+
+    #[inline]
+    fn on_allocate(_ptr: *const ()) {
+        #[cfg(feature = "debugging")]
+        debugging::TaskDebugger::register(_ptr);
+    }
+
+    #[inline]
+    fn on_detach(_ptr: *const ()) {
+        #[cfg(feature = "debugging")]
+        debugging::TaskDebugger::detach(_ptr);
+    }
+
+    #[inline]
+    fn before_dealloc(_ptr: *const ()) -> Self::DeallocGuard {
+        #[cfg(test)]
+        {
+            test_support::before_dealloc(_ptr)
+        }
+    }
+}
 
 /// Mark context for task operations
 #[macro_export]

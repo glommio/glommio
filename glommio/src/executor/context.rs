@@ -182,7 +182,7 @@ impl ExecutorContext {
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     pub(super) fn forget_preempted(&self, runnable: &multitask::Runnable) {
         if let Some(preempted) = self.queues.borrow_mut().preempted.as_mut() {
-            preempted.forget(runnable.raw_task.as_ptr().addr());
+            preempted.forget(runnable.address());
         }
     }
 

@@ -11,7 +11,7 @@
 //! `context.rs` and `multitask.rs` `schedule`, `requeue`,
 //! `end_preempted_window`, `spawn_internal`, `with_cleanup` and the
 //! scheduler's wake path, with the raw task's `do_wake`, `cancel` and `run`
-//! in `task/raw.rs`, the heap order of task queues (`impl Ord for
+//! in `glommio-core/src/task/raw.rs`, the heap order of task queues (`impl Ord for
 //! TaskQueue` and `push_runnable`), and the order of
 //! `react`, whose timer wakers run before the rings are drained. It
 //! does not drive the executor. It explores every interleaving of the events
@@ -95,7 +95,7 @@
 //! Every item it mirrors carries the line "Modelled by the test-only
 //! `executor::window_model`: mirror changes there and rerun it." in its
 //! docs, and `MIRRORED` holds a fingerprint of each one's source, layout and
-//! docs stripped; `task/raw.rs`'s `do_wake`, `cancel`, `run` and
+//! docs stripped; `glommio-core/src/task/raw.rs`'s `do_wake`, `cancel`, `run` and
 //! `PollGuard`'s `Drop` included, since the model relies on their wake,
 //! cancel and unwind semantics. `react`'s
 //! order is not fingerprinted: a change there needs this model reviewed. `mirrored_code_is_unchanged` fails when one changes. Then
@@ -2867,11 +2867,19 @@ impl Model {
 
 /// The executor sources the model mirrors, read at compile time for the
 /// drift tripwire.
-const SOURCES: [(&str, &str); 4] = [
+const SOURCES: [(&str, &str); 6] = [
     ("mod.rs", include_str!("mod.rs")),
     ("context.rs", include_str!("context.rs")),
     ("multitask.rs", include_str!("multitask.rs")),
-    ("task/raw.rs", include_str!("../task/raw.rs")),
+    ("task/task_impl.rs", include_str!("../task/task_impl.rs")),
+    (
+        "glommio-core/src/task/raw.rs",
+        glommio_core::__private::task::RAW_SOURCE,
+    ),
+    (
+        "glommio-core/src/task/task_impl.rs",
+        glommio_core::__private::task::TASK_IMPL_SOURCE,
+    ),
 ];
 
 /// The items the model mirrors: the file, the text the item's line starts
@@ -2884,16 +2892,16 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     ("mod.rs", "struct Preempted {", 0x7e738adafadfe413),
     ("mod.rs", "impl Preempted {", 0x22a14af581d732b3),
     ("mod.rs", "struct ExecutorQueues {", 0xcfb304a09e9183b1),
-    ("mod.rs", "fn take_from_back(", 0x67a9a075df2f2f82),
+    ("mod.rs", "fn take_from_back(", 0x732cace583b2d394),
     ("mod.rs", "fn preempted_inline(", 0x659550d6696aad80),
     ("mod.rs", "fn preempted_last(", 0x3e1893d3a36eba17),
     ("mod.rs", "fn close_window(", 0xd4f1f318e1f4ce02),
-    ("mod.rs", "fn hold(", 0x595f37c5c85e6609),
+    ("mod.rs", "fn hold(", 0xf22897a9a550a04c),
     ("mod.rs", "fn activation_vruntime(", 0xd7c963cdb438af51),
     ("mod.rs", "fn maybe_activate(", 0x8454b04ddcb9cc66),
     ("mod.rs", "fn push_runnable(", 0x2ae660fc8bfd81a5),
     ("mod.rs", "fn run_task_queues(", 0x363e25d32b9ddd91),
-    ("mod.rs", "fn run_one_task_queue(", 0x0efca3872abc37df),
+    ("mod.rs", "fn run_one_task_queue(", 0xe6d45c8bf45b7845),
     ("mod.rs", "fn finish_task_queue_run(", 0x369084b8815a33ab),
     ("mod.rs", "pub fn run<T>(", 0xe42fa887fcd45e87),
     (
@@ -2927,20 +2935,42 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     (
         "multitask.rs",
         "pub(crate) fn spawn_and_run<T>(",
-        0x9ae028c8a7560f05,
+        0xb423fb780c8c866d,
     ),
-    ("task/raw.rs", "unsafe fn do_wake(", 0x9cbfb2252ef17828),
-    ("task/raw.rs", "unsafe fn cancel(ptr", 0xdc7d5a5b06e5f53f),
-    ("task/raw.rs", "unsafe fn run(ptr", 0x597be6465e69c934),
     (
-        "task/raw.rs",
-        "impl<F, R, S> Drop for PollGuard<F, R, S>",
-        0xac6d12b89252e442,
+        "glommio-core/src/task/raw.rs",
+        "unsafe fn do_wake(",
+        0x6cea6325d180efeb,
+    ),
+    (
+        "glommio-core/src/task/raw.rs",
+        "unsafe fn cancel(ptr",
+        0xdc7d5a5b06e5f53f,
+    ),
+    (
+        "glommio-core/src/task/raw.rs",
+        "unsafe fn run(ptr",
+        0x597be6465e69c934,
+    ),
+    (
+        "glommio-core/src/task/raw.rs",
+        "impl<F, R, S, H> Drop for PollGuard<F, R, S, H>",
+        0x3a1e6092cb61ab3a,
     ),
     (
         "context.rs",
         "pub(super) fn forget_preempted(",
-        0x353ceeb4272b403f,
+        0x0b92e177536eb2dd,
+    ),
+    (
+        "task/task_impl.rs",
+        "pub(crate) fn address(",
+        0x22eb5667003ea4f6,
+    ),
+    (
+        "glommio-core/src/task/task_impl.rs",
+        "pub fn address(",
+        0xcb0f3441b1f2703e,
     ),
 ];
 

@@ -1,7 +1,6 @@
 //! Test-only observers for task allocations and thread-local destructors.
 
 use std::{
-    alloc::Layout,
     collections::HashMap,
     future::Future,
     marker::PhantomData,
@@ -48,7 +47,7 @@ impl AllocationProbe {
     }
 
     pub(super) fn track_handle<R>(handle: &JoinHandle<R>) -> Self {
-        Self::track(handle.raw_task.as_ptr() as usize)
+        Self::track(handle.address())
     }
 
     pub(super) fn deallocations(&self) -> usize {
@@ -83,20 +82,28 @@ impl Drop for AllocationProbe {
     }
 }
 
-/// Performs the real deallocation before recording it, without holding the map lock.
-///
-/// # Safety
-/// `ptr` and `layout` must satisfy `alloc::alloc::dealloc`'s requirements.
-pub(super) unsafe fn deallocate(ptr: *mut u8, layout: Layout) {
+/// Records a task deallocation once its allocation has been freed.
+pub(crate) struct DeallocProbeGuard {
+    observer: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for DeallocProbeGuard {
+    fn drop(&mut self) {
+        if let Some(observer) = &self.observer {
+            observer.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Detaches any live allocation observer before `dealloc` so a concurrent
+/// allocation reusing the same address cannot collide with it.
+pub(crate) fn before_dealloc(ptr: *const ()) -> DeallocProbeGuard {
     let observer = allocations()
         .lock()
         .unwrap()
         .remove(&(ptr as usize))
         .and_then(|entry| entry.upgrade());
-    alloc::alloc::dealloc(ptr, layout);
-    if let Some(observer) = observer {
-        observer.fetch_add(1, Ordering::SeqCst);
-    }
+    DeallocProbeGuard { observer }
 }
 
 #[derive(Default)]

@@ -1,13 +1,19 @@
 //! Unless explicitly stated otherwise all files in this repository are licensed
-//! under the MIT/Apache-2.0 License, at your convenience
+//! under the MIT/Apache-2.0 License, at your convenience.
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
-//!
-use core::{fmt, future::Future, marker::PhantomData, mem, ptr::NonNull};
+
+use core::{
+    fmt,
+    future::Future,
+    mem::{self, ManuallyDrop},
+};
+
+use glommio_core::__private::task::spawn_local_with_hooks_unchecked;
 
 use crate::{
     dbg_context,
-    task::{header::Header, raw::RawTask, registry::TaskRegistry, state::CLOSED, JoinHandle},
+    task::{registry::TaskRegistry, JoinHandle, LinuxTaskHooks},
 };
 
 /// Creates a new local task.
@@ -17,6 +23,17 @@ use crate::{
 ///
 /// When run, the task polls `future`. When woken up, it gets scheduled for
 /// running by the `schedule` function.
+///
+/// # Safety
+///
+/// Crate-internal callers (`multitask::Scheduler`) spawn both `'static` tasks
+/// (`glommio::spawn_local`, `glommio::spawn_local_into`) and non-`'static`
+/// tasks (`LocalExecutor::run`, `unsafe fn spawn_scoped_local`,
+/// `unsafe fn spawn_scoped_local_into`, and the pre-existing
+/// `LocalExecutor::spawn` signature retained unchanged here for 0-diff
+/// `public-api.txt` compatibility during Stage 1b; tightening
+/// `LocalExecutor::spawn` to `+ 'static` and separating safe/unchecked
+/// executor spawn paths is tracked as a dedicated follow-up).
 ///
 /// [`Task`]: struct.Task.html
 /// [`JoinHandle`]: struct.JoinHandle.html
@@ -32,33 +49,18 @@ where
     F: Future<Output = R>,
     S: Fn(Task),
 {
-    let raw_task = if mem::size_of::<F>() >= 2048 {
-        let future = alloc::boxed::Box::pin(future);
-        RawTask::<_, R, S>::allocate(
-            future,
-            schedule,
+    let (task, handle) = unsafe {
+        spawn_local_with_hooks_unchecked::<F, R, _, LinuxTaskHooks, _>(
             executor_id,
             task_queue_index,
-            registry,
-            latency_matters,
-        )
-    } else {
-        RawTask::<_, R, S>::allocate(
+            registry.as_core(),
             future,
-            schedule,
-            executor_id,
-            task_queue_index,
-            registry,
+            move |inner| schedule(Task::from_core(inner)),
             latency_matters,
         )
     };
 
-    let task = Task { raw_task };
-    let handle = JoinHandle {
-        raw_task,
-        _marker: PhantomData,
-    };
-    (task, handle)
+    (Task::from_core(task), JoinHandle::from_core(handle))
 }
 
 /// A task reference that runs its future.
@@ -85,31 +87,42 @@ where
 /// [`Task`]: struct.Task.html
 /// [`Waker`]: https://doc.rust-lang.org/std/task/struct.Waker.html
 pub struct Task {
-    /// A pointer to the heap-allocated task.
-    pub(crate) raw_task: NonNull<()>,
+    inner: ManuallyDrop<glommio_core::task::Task>,
 }
 
 impl Task {
-    /// Returns the queue index used when recovering the owning executor context.
+    #[inline]
+    fn from_core(inner: glommio_core::task::Task) -> Self {
+        Self {
+            inner: ManuallyDrop::new(inner),
+        }
+    }
+
+    /// Returns the task allocation's address without exposing pointer
+    /// provenance.
     ///
-    /// # Safety
-    /// `raw_task` points at a live task allocation for as long as this `Task`
-    /// reference exists, and the header is its first field.
+    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    #[inline]
+    pub(crate) fn address(&self) -> usize {
+        self.inner.address()
+    }
+
+    /// Returns the queue index used when recovering the owning executor context.
+    #[inline]
     pub(crate) fn task_queue_index(&self) -> usize {
-        let header = self.raw_task.as_ptr() as *const Header;
-        unsafe { (*header).task_queue_index }
+        self.inner.task_queue_index()
     }
 
     /// Whether this runnable only needs destruction rather than another poll.
+    #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
-        unsafe { (*(self.raw_task.as_ptr() as *const Header)).state & CLOSED != 0 }
+        self.inner.is_cancelled()
     }
 
     /// Cancels a queued runnable without destroying its future inline.
+    #[inline]
     pub(crate) fn cancel(&self) {
-        let ptr = self.raw_task.as_ptr();
-        let header = ptr as *const Header;
-        unsafe { ((*header).vtable.cancel)(ptr) };
+        self.inner.cancel();
     }
 
     /// Schedules the task.
@@ -118,14 +131,14 @@ impl Task {
     /// it to its schedule function.
     ///
     /// If the task is canceled, this method won't do anything.
-    pub(crate) fn schedule(self) {
-        let ptr = self.raw_task.as_ptr();
-        let header = ptr as *const Header;
+    ///
+    /// # Safety
+    /// Internal invariant: `ManuallyDrop::take` followed by `mem::forget(self)`
+    /// transfers ownership of `self.inner` without running `Task::drop`.
+    pub(crate) fn schedule(mut self) {
+        let inner = unsafe { ManuallyDrop::take(&mut self.inner) };
         mem::forget(self);
-
-        unsafe {
-            ((*header).vtable.schedule)(ptr);
-        }
+        inner.schedule();
     }
 
     /// Runs the task.
@@ -148,34 +161,29 @@ impl Task {
     ///
     /// [`JoinHandle`]: struct.JoinHandle.html
     /// [`catch_unwind`]: https://doc.rust-lang.org/std/panic/fn.catch_unwind.html
-    pub(crate) fn run(self) -> bool {
-        let ptr = self.raw_task.as_ptr();
-        dbg_context!(ptr, "run", {
-            let header = ptr as *const Header;
-            mem::forget(self);
-            unsafe { ((*header).vtable.run)(ptr) }
-        })
+    ///
+    /// # Safety
+    /// Internal invariant: `ManuallyDrop::take` followed by `mem::forget(self)`
+    /// transfers ownership of `self.inner` into the debugging context without
+    /// running `Task::drop`.
+    pub(crate) fn run(mut self) -> bool {
+        let inner = unsafe { ManuallyDrop::take(&mut self.inner) };
+        mem::forget(self);
+        dbg_context!(inner.raw_ptr(), "run", inner.run())
     }
 }
 
 impl Drop for Task {
+    /// # Safety
+    /// Internal invariant: `self.inner` is dropped once here and never accessed
+    /// again.
     fn drop(&mut self) {
-        let ptr = self.raw_task.as_ptr();
-        let header = ptr as *const Header;
-
-        unsafe {
-            ((*header).vtable.drop_task)(ptr);
-        }
+        unsafe { ManuallyDrop::drop(&mut self.inner) };
     }
 }
 
 impl fmt::Debug for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ptr = self.raw_task.as_ptr();
-        let header = ptr as *const Header;
-
-        f.debug_struct("Task")
-            .field("header", unsafe { &(*header) })
-            .finish()
+        self.inner.fmt(f)
     }
 }

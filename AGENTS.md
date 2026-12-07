@@ -88,7 +88,7 @@ cargo test -- --nocapture
 The `--nocapture` flag tells the test harness not to swallow `stdout`/`stderr`, so you can read logs directly.
 
 #### Modelled code: the preempted window
-Items in `glommio/src/executor` and `glommio/src/task/raw.rs` whose docs say "Modelled by the test-only
+Items in `glommio/src/executor` and `glommio-core/src/task/raw.rs` whose docs say "Modelled by the test-only
 `executor::window_model`" are mirrored by an exhaustive model of how a preempted slice orders tasks and queues. A change to one's code, as opposed to its docs,
 comments or layout, must be mirrored in `glommio/src/executor/window_model.rs`, whose tests must still find every
 earlier design's bug, and its source fingerprints updated. The `mirrored_code_is_unchanged` test fails until they are:

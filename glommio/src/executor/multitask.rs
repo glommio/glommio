@@ -210,7 +210,7 @@ impl Scheduler {
         future: impl Future<Output = T>,
     ) -> (Task<T>, usize) {
         let (runnable, handle) = self.spawn(registry, tq, future);
-        let address = runnable.raw_task.as_ptr().addr();
+        let address = runnable.address();
         runnable.run();
         (Task(Some(handle)), address)
     }

@@ -1,13 +1,17 @@
 //! Unless explicitly stated otherwise all files in this repository are licensed
-//! under the MIT/Apache-2.0 License, at your convenience
+//! under the MIT/Apache-2.0 License, at your convenience.
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
+//! Low-level abort and layout helpers for single-allocation tasks.
+
 use core::{alloc::Layout, mem};
 
-/// Aborts the process.
+/// Aborts the process without requiring `std::process::abort`.
 ///
-/// To abort, this function simply panics while panicking.
+/// On `panic = "abort"` targets the first panic aborts immediately; on
+/// `panic = "unwind"` targets panicking again in the drop guard triggers a
+/// double-panic abort.
 #[track_caller]
 pub(crate) fn abort() -> ! {
     struct Panic;
@@ -22,9 +26,10 @@ pub(crate) fn abort() -> ! {
     panic!("aborting the process");
 }
 
-/// Calls a function and aborts if it panics.
+/// Calls `f` and aborts if it panics.
 ///
-/// This is useful in unsafe code where we can't recover from panics.
+/// This is useful in unsafe code where unwinding would leave raw task memory
+/// in an unrecoverable state.
 #[inline]
 #[track_caller]
 pub(crate) fn abort_on_panic<T>(f: impl FnOnce() -> T) -> T {
@@ -42,9 +47,7 @@ pub(crate) fn abort_on_panic<T>(f: impl FnOnce() -> T) -> T {
     t
 }
 
-/// Returns the layout for `a` followed by `b` and the offset of `b`.
-///
-/// This function was adapted from the currently unstable [`Layout::extend()`]
+/// Returns the layout for `a` followed by `b` and the byte offset of `b`.
 #[inline]
 pub(crate) fn extend(a: Layout, b: Layout) -> (Layout, usize) {
     let new_align = a.align().max(b.align());
@@ -57,11 +60,8 @@ pub(crate) fn extend(a: Layout, b: Layout) -> (Layout, usize) {
     (layout, offset)
 }
 
-/// Returns the padding after `layout` that aligns the following address to
-/// `align`.
-///
-/// This function was adapted from the currently unstable,
-/// [`Layout::padding_needed_for()`]
+/// Returns the padding bytes after `layout` required to align the following
+/// address to `align`.
 #[inline]
 pub(crate) fn padding_needed_for(layout: Layout, align: usize) -> usize {
     let len = layout.size();

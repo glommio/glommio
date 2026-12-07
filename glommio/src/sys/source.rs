@@ -4,7 +4,6 @@
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2021 Datadog, Inc.
 //!
 use crate::{
-    sys::SockAddrStorage,
     sys::{
         DmaBuffer, IoBuffer, KernelTimespec, OsResult, PollableStatus, ReactorQueue, SourceId,
         Statx, TimeSpec64, Wakers,
@@ -354,14 +353,18 @@ impl RecvMsgStorage {
         unsafe { ptr::addr_of_mut!((*raw).hdr) }
     }
 
-    /// Converts the peer address written by the kernel into `T` after the
-    /// `IORING_OP_RECVMSG` operation has retired.
+    /// Converts the peer address written by the kernel into `T` after a
+    /// successful `IORING_OP_RECVMSG` completion.
     ///
     /// # Safety
     ///
-    /// Must only be called after the `IORING_OP_RECVMSG` SQE has retired from
-    /// the kernel so no concurrent kernel writes to `hdr.msg_namelen` or
-    /// `msg_name` remain possible.
+    /// Must only be called after the `IORING_OP_RECVMSG` SQE has retired with
+    /// a successful completion (`Ok(_)`), guaranteeing that no concurrent
+    /// kernel writes to `hdr.msg_namelen` or `msg_name` remain possible and
+    /// that the kernel has initialized `msg_name[..hdr.msg_namelen]` with a
+    /// valid socket address (or set `hdr.msg_namelen == 0` for an unnamed
+    /// peer). A failed receive can retire without writing `msg_name` or
+    /// updating `hdr.msg_namelen`, so retirement alone is insufficient.
     pub(crate) unsafe fn into_sockaddr<T: nix::sys::socket::SockaddrLike>(self) -> io::Result<T> {
         let raw = self.ptr.as_ptr();
         let namelen = ptr::addr_of!((*raw).hdr.msg_namelen).read() as usize;
@@ -681,7 +684,7 @@ pub(crate) enum SourceType {
     /// descriptor until the kernel retires the SQE, preventing synchronous
     /// `close(fd)` from racing with an in-flight `IORING_OP_CONNECT`.
     Connect(Option<OwnedFd>, ConnectAddr),
-    Accept(SockAddrStorage),
+    Accept,
     Rename(NativePath, NativePath),
     CreateDir(NativePath),
     Remove(NativePath),
@@ -696,7 +699,7 @@ impl SourceType {
     /// Whether a successful completion is a new file descriptor, which must
     /// be closed if nobody is left to take it.
     pub(crate) fn creates_fd(&self) -> bool {
-        matches!(self, SourceType::Open(_) | SourceType::Accept(_))
+        matches!(self, SourceType::Open(_) | SourceType::Accept)
     }
 }
 
@@ -1439,7 +1442,7 @@ mod tests {
         Source, SourceType, StatxStorage, TimeoutSpec,
     };
     use crate::{
-        sys::{DmaBuffer, ProvidedBuffers, SockAddrStorage},
+        sys::{DmaBuffer, ProvidedBuffers},
         IoRequirements,
     };
     use std::{
@@ -1649,77 +1652,6 @@ mod tests {
             assert_eq!(ts.tv_sec, expected_sec);
             assert_eq!(ts.tv_nsec, expected_nsec);
         }
-    }
-
-    /// `SockAddrStorage`'s raw pointers stay valid under Stacked Borrows and
-    /// Tree Borrows across later `RefCell<InnerSource>` mutable borrows and
-    /// `Debug` formatting while the kernel writes both peer address and length,
-    /// and preserve pointer-sized niche optimization.
-    ///
-    /// # Safety
-    ///
-    /// All simulated kernel reads and writes target the live `AcceptAddrBuf`
-    /// allocation owned by `source` before `source` is dropped.
-    #[test]
-    fn accept_storage_pointer_survives_inner_source_mutable_borrows() {
-        assert_eq!(
-            std::mem::size_of::<SockAddrStorage>(),
-            std::mem::size_of::<usize>()
-        );
-        assert_eq!(
-            std::mem::size_of::<Option<SockAddrStorage>>(),
-            std::mem::size_of::<usize>()
-        );
-
-        let source = Source::new(
-            IoRequirements::default(),
-            -1,
-            SourceType::Accept(SockAddrStorage::uninit()),
-            None,
-            None,
-        );
-
-        let (addr_ptr, len_ptr) = match &*source.source_type() {
-            SourceType::Accept(storage) => storage.as_raw_parts(),
-            other => panic!("unexpected source type: {other:?}"),
-        };
-
-        let _ = format!("{source:?}");
-        source.add_waiter_single(std::task::Waker::noop());
-        {
-            let mut inner = source.inner.borrow_mut();
-            inner.wakers.result = None;
-            inner.latency_sensitive = true;
-        }
-
-        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9090);
-        let peer_storage = nix::sys::socket::SockaddrStorage::from(SocketAddr::V4(peer));
-        let peer_len = nix::sys::socket::SockaddrLike::len(&peer_storage);
-        unsafe {
-            assert_eq!(
-                std::ptr::read(len_ptr) as usize,
-                std::mem::size_of::<nix::sys::socket::sockaddr_storage>()
-            );
-            std::ptr::copy_nonoverlapping(
-                nix::sys::socket::SockaddrLike::as_ptr(&peer_storage).cast::<u8>(),
-                addr_ptr.cast::<u8>(),
-                peer_len as usize,
-            );
-            std::ptr::write(len_ptr, peer_len);
-        }
-
-        source.add_waiter_single(std::task::Waker::noop());
-        let _ = format!("{source:?}");
-
-        let written_len = unsafe { std::ptr::read(len_ptr) };
-        assert_eq!(written_len, peer_len);
-        let sin = unsafe { std::ptr::read(addr_ptr.cast::<libc::sockaddr_in>()) };
-        assert_eq!(i32::from(sin.sin_family), libc::AF_INET);
-        assert_eq!(u16::from_be(sin.sin_port), 9090);
-        assert_eq!(
-            u32::from_be(sin.sin_addr.s_addr),
-            u32::from(Ipv4Addr::LOCALHOST)
-        );
     }
 
     /// `SendMsgStorage`'s `msghdr`, `msg_iov`, `iov_base`, and `msg_name`

@@ -165,8 +165,10 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
     /// # Safety
     ///
     /// `storage.into_sockaddr()` is only invoked after `source.collect_rw().await?`
-    /// returns `Ok(sz)`, guaranteeing the kernel has retired the `recvmsg` SQE
-    /// and will no longer write to `storage`.
+    /// returns `Ok(sz)`, guaranteeing that the kernel has retired the `recvmsg`
+    /// SQE with a successful completion, will no longer write to `storage`, and
+    /// has initialized `msg_name[..hdr.msg_namelen]` with a valid peer address
+    /// (or set `hdr.msg_namelen == 0` for an unnamed peer).
     pub(crate) async fn recv_from_blocking<T: SockaddrLike>(
         &self,
         buf: &mut [u8],

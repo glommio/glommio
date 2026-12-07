@@ -477,12 +477,13 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
 /// Every pointer encoded into the returned SQE remains live with valid
 /// provenance until the kernel can no longer access it:
 /// - Regular request buffers and kernel-accessed payload structs (`Connect`,
-///   `Accept`, `SockSendMsg`, `SockRecvMsg`, `ForeignNotifier`, `Statx`,
-///   `NativePath`, `DmaBuffer`, `OwnedRxBuf`, `Timeout`) live in heap-pinned
-///   or `'static` allocations independent of `RefCell<InnerSource>` borrows,
-///   owned by a `Source` that `SourceMap` keeps alive until its completion CQE
-///   is reaped (or ring teardown drops all `IoUring` instances strictly before
-///   `SourceMap`).
+///   `SockSendMsg`, `SockRecvMsg`, `ForeignNotifier`, `Statx`, `NativePath`,
+///   `DmaBuffer`, `OwnedRxBuf`, `Timeout`) live in heap-pinned or `'static`
+///   allocations independent of `RefCell<InnerSource>` borrows, owned by a
+///   `Source` that `SourceMap` keeps alive until its completion CQE is reaped
+///   (or ring teardown drops all `IoUring` instances strictly before
+///   `SourceMap`). `Accept` passes null address and length pointers because
+///   listeners only consume the accepted descriptor.
 /// - `LinkTimeout` timespec pointers belong to a `PinnedTimespec`
 ///   (`Rc<KernelTimespec>`) that `SourceMap` keeps alive under its tagged
 ///   `LINK_TIMEOUT_USER_DATA_BIT` `user_data` until the `LinkTimeout`'s own
@@ -592,17 +593,9 @@ where
         UringOpDescriptor::LinkTimeout(timespec) => {
             opcode::LinkTimeout::new(timespec as *const types::Timespec).build()
         }
-        UringOpDescriptor::Accept => {
-            source_map.peek_source_mut(from_user_data(op.user_data), |src| match &src.source_type {
-                SourceType::Accept(addr) => {
-                    let (storage, len) = addr.as_raw_parts();
-                    opcode::Accept::new(fd, storage, len)
-                        .flags(SockFlag::SOCK_CLOEXEC.bits())
-                        .build()
-                }
-                _ => unreachable!("Expected Accept source type"),
-            })
-        }
+        UringOpDescriptor::Accept => opcode::Accept::new(fd, ptr::null_mut(), ptr::null_mut())
+            .flags(SockFlag::SOCK_CLOEXEC.bits())
+            .build(),
         UringOpDescriptor::Fallocate(offset, size, flags) => opcode::Fallocate::new(fd, size)
             .offset(offset)
             .mode(flags)
@@ -3233,6 +3226,13 @@ impl Reactor {
         self.latency_timer_armed_for.get().is_some()
     }
 
+    /// The deadline for which a latency-timer timeout is currently armed on the
+    /// latency ring, if any.
+    #[cfg(test)]
+    pub(crate) fn armed_latency_timer_deadline(&self) -> Option<Instant> {
+        self.latency_timer_armed_for.get()
+    }
+
     pub(crate) fn install_eventfd(&self) {
         if !self.eventfd_src.is_installed().unwrap() {
             self.latency_ring
@@ -3408,7 +3408,7 @@ impl Reactor {
 
     pub(crate) fn accept(&self, source: &Source) {
         assert!(
-            matches!(&*source.source_type(), SourceType::Accept(_)),
+            matches!(&*source.source_type(), SourceType::Accept),
             "Unexpected source type for accept: {:?}",
             *source.source_type()
         );
@@ -4466,7 +4466,7 @@ impl Reactor {
                 .borrow_mut(),
             SourceType::SockRecv(_)
             | SourceType::SockRecvMsg(_, _)
-            | SourceType::Accept(_)
+            | SourceType::Accept
             | SourceType::Connect(_, _) => self.latency_ring.borrow_mut(),
             SourceType::Invalid => {
                 unreachable!("called ring_for_source on invalid source")
@@ -8017,31 +8017,22 @@ mod tests {
             let _ = source.set_timeout(Duration::from_secs(30));
         }
 
-        /// Verifies that `Accept` resolves its heap-pinned `SockAddrStorage`
-        /// pointers inside `fill_sqe` and that both `addr` and `addrlen`
-        /// pointers remain valid under strict provenance, Stacked Borrows, and
-        /// Tree Borrows across `queue_request_into_ring`, `extract_one_chain`,
-        /// `add_waiter_single`, `result()`, `Debug` formatting, and a
-        /// `Dispatched` drop until `process_one_event` retires the CQE. Also
-        /// verifies `Enqueued` drop drains cleanly without calling `fill_sqe`.
-        ///
-        /// # Safety
-        ///
-        /// Simulated kernel writes target the heap-pinned `AcceptAddrBuf`
-        /// retained by `SourceMap` until `process_one_event` retires the CQE.
+        /// Verifies that `Accept` encodes null address and length pointers (no
+        /// peer-address output buffer allocation) with `SOCK_CLOEXEC`, survives
+        /// `queue_request_into_ring`, `extract_one_chain`, `add_waiter_single`,
+        /// `result()`, `Debug` formatting, and a `Dispatched` drop until
+        /// `process_one_event` retires the CQE, and drains cleanly on an
+        /// `Enqueued` drop without calling `fill_sqe`.
         #[test]
         fn accept_survives_real_submit_path_and_dispatched_drop() {
             let source = Source::new(
                 IoRequirements::default(),
                 -1,
-                SourceType::Accept(crate::sys::SockAddrStorage::uninit()),
+                SourceType::Accept,
                 None,
                 None,
             );
-            let (addr_ptr, len_ptr) = match &*source.source_type() {
-                SourceType::Accept(addr) => addr.as_raw_parts(),
-                other => panic!("unexpected source type: {other:?}"),
-            };
+            assert!(source.source_type().creates_fd());
 
             let mut ring = MockRing::new();
             let mut map = SourceMap::default();
@@ -8051,8 +8042,8 @@ mod tests {
             assert_eq!(ops.len(), 1);
             let ud = ops[0].user_data;
             let entry = fill_sqe(&ops[0], |_| None, &mut map);
-            assert_eq!(sqe_addr(&entry), addr_ptr.addr() as u64);
-            assert_eq!(sqe_off(&entry), len_ptr.addr() as u64);
+            assert_eq!(sqe_addr(&entry), 0);
+            assert_eq!(sqe_off(&entry), 0);
             assert_eq!(sqe_user_data(&entry), ud);
 
             source.add_waiter_single(Waker::noop());
@@ -8063,28 +8054,8 @@ mod tests {
                 inner.latency_sensitive = true;
             }
 
-            let peer =
-                nix::sys::socket::SockaddrStorage::from(SocketAddr::from(([127, 0, 0, 1], 7070)));
-            let peer_len = nix::sys::socket::SockaddrLike::len(&peer);
-            let sqe_addr_ptr = addr_ptr.with_addr(sqe_addr(&entry) as usize);
-            let sqe_len_ptr = len_ptr.with_addr(sqe_off(&entry) as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    nix::sys::socket::SockaddrLike::as_ptr(&peer).cast::<u8>(),
-                    sqe_addr_ptr.cast::<u8>(),
-                    peer_len as usize,
-                );
-                std::ptr::write(sqe_len_ptr, peer_len);
-            }
-
             drop(source);
             assert_eq!(ring.queue.borrow().cancellations.len(), 1);
-
-            unsafe {
-                std::ptr::write(sqe_len_ptr, peer_len);
-                let sin = std::ptr::read(sqe_addr_ptr.cast::<libc::sockaddr_in>());
-                assert_eq!(u16::from_be(sin.sin_port), 7070);
-            }
 
             let map = Rc::new(RefCell::new(map));
             process_one_event(
@@ -8099,7 +8070,7 @@ mod tests {
             let enqueued_source = Source::new(
                 IoRequirements::default(),
                 -1,
-                SourceType::Accept(crate::sys::SockAddrStorage::uninit()),
+                SourceType::Accept,
                 None,
                 None,
             );

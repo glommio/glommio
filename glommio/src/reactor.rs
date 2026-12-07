@@ -25,7 +25,6 @@ use smallvec::SmallVec;
 use crate::sys::source::{ConnectAddr, NativePath, RecvMsgStorage, SendMsgStorage, StatxStorage};
 use crate::{
     io::{FileScheduler, IoScheduler, ScheduledSource},
-    sys::SockAddrStorage,
     sys::{
         self, blocking::BlockingThreadPool, common_flags, read_flags, DirectIo, DmaBuffer,
         DmaSource, IoBuffer, PollableStatus, SleepNotifier, Source, SourceType, StatsCollection,
@@ -176,6 +175,11 @@ pub(crate) struct Reactor {
     /// an idle wakeup (`spin_poll_io` or sleeping `react`), before task queues
     /// have had a turn to run and drain any multishot arrivals that woke them.
     defer_next_react_recheck: Cell<bool>,
+
+    /// Counts how many times `wait_with_recheck` parked in the kernel, so tests
+    /// can assert exact park counts without wall-clock timeouts.
+    #[cfg(test)]
+    park_count: Cell<usize>,
 }
 
 impl Reactor {
@@ -205,6 +209,8 @@ impl Reactor {
             preempt_status,
             latency_queues: Cell::new(false),
             defer_next_react_recheck: Cell::new(false),
+            #[cfg(test)]
+            park_count: Cell::new(0),
         })
     }
 
@@ -489,8 +495,7 @@ impl Reactor {
     }
 
     pub(crate) fn accept(&self, raw: RawFd) -> Source {
-        let addr = SockAddrStorage::uninit();
-        let source = self.new_source(raw, SourceType::Accept(addr), None);
+        let source = self.new_source(raw, SourceType::Accept, None);
         self.sys.accept(&source);
         source
     }
@@ -1136,6 +1141,8 @@ impl Reactor {
 
             if parked {
                 slept = true;
+                #[cfg(test)]
+                self.park_count.set(self.park_count.get() + 1);
             }
 
             if self.sys.latency_timer_fired() || self.sys.take_deferred_latency_timer() {
@@ -1389,9 +1396,8 @@ mod tests {
         let ch_id = 9_999_002;
         reactor.wait_for_shared_channel_peer(ch_id, &peer_connected, Waker::noop());
 
-        let start = Instant::now();
+        let parks_before = reactor.park_count.get();
         let parked = reactor.react(|| None, true).unwrap();
-        let elapsed = start.elapsed();
 
         reactor.stop_waiting_for_shared_channel_peer(ch_id);
         if let Some(id) = distant_id.take() {
@@ -1399,9 +1405,10 @@ mod tests {
         }
 
         assert!(parked, "retry pass must preserve Ok(true)");
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "retry pass parked again for {elapsed:?}"
+        assert_eq!(
+            reactor.park_count.get() - parks_before,
+            1,
+            "retry pass must not park a second time"
         );
         assert!(
             due_flag.0.load(Ordering::Relaxed),
@@ -1425,6 +1432,9 @@ mod tests {
         let (_ex, reactor) = reactor_with_latency_queue();
         let t1_woken = Rc::new(Cell::new(false));
         let t3_id = Rc::new(Cell::new(None));
+        let now = Instant::now();
+        let t2_deadline = now + Duration::from_secs(5);
+        let t3_deadline = now + Duration::from_secs(30);
         WAKE_ACTION.with(|cell| {
             *cell.borrow_mut() = Some(Box::new({
                 let reactor = Rc::clone(&reactor);
@@ -1432,10 +1442,7 @@ mod tests {
                 let t3_id = Rc::clone(&t3_id);
                 move || {
                     t1_woken.set(true);
-                    let id = reactor.insert_timer(
-                        Instant::now() + Duration::from_secs(5),
-                        Waker::noop().clone(),
-                    );
+                    let id = reactor.insert_timer(t3_deadline, Waker::noop().clone());
                     assert!(id.is_latency());
                     t3_id.set(Some(id));
                 }
@@ -1447,41 +1454,64 @@ mod tests {
             });
         });
 
-        let now = Instant::now();
-        let t1 = reactor.insert_timer(
-            now + Duration::from_millis(50),
-            Waker::from(Arc::new(RunWakeAction)),
-        );
-        let t2_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let t2 = reactor.insert_timer(
-            now + Duration::from_millis(120),
-            Waker::from(Arc::clone(&t2_flag)),
-        );
-        assert!(t1.is_latency() && t2.is_latency());
+        let t2 = reactor.insert_timer(t2_deadline, Waker::noop().clone());
+        assert!(t2.is_latency());
 
-        assert!(!reactor
-            .react(|| Some(Duration::from_secs(10)), false)
-            .unwrap());
-        assert!(reactor.sys.has_armed_latency_timer());
+        let calls = Rc::new(Cell::new(0usize));
+        let peer_connected: Rc<dyn Fn() -> bool> = Rc::new({
+            let reactor = Rc::clone(&reactor);
+            let calls = Rc::clone(&calls);
+            move || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == 2 {
+                    let t1_deadline = Instant::now() - Duration::from_millis(2);
+                    let t1 =
+                        reactor.insert_timer(t1_deadline, Waker::from(Arc::new(RunWakeAction)));
+                    assert!(t1.is_latency());
+                }
+                false
+            }
+        });
+        let ch_id = 9_999_003;
+        reactor.wait_for_shared_channel_peer(ch_id, &peer_connected, Waker::noop());
 
+        let parks_before = reactor.park_count.get();
         let parked = reactor
-            .react(|| Some(Duration::from_secs(10)), true)
+            .react(|| Some(Duration::from_secs(60)), true)
             .unwrap();
+
+        reactor.stop_waiting_for_shared_channel_peer(ch_id);
+
         assert!(parked, "retry pass must preserve Ok(true)");
+        assert_eq!(
+            reactor.park_count.get() - parks_before,
+            1,
+            "retry pass must not park a second time"
+        );
         assert!(t1_woken.get(), "T1 did not wake during/after park");
         assert!(
             !reactor.sys.latency_timer_fired(),
             "fired latency timer state was left uncleared"
         );
-
-        let wait_start = Instant::now();
-        while !t2_flag.0.load(Ordering::Relaxed) && !reactor.need_preempt() {
-            assert!(
-                wait_start.elapsed() < Duration::from_secs(2),
-                "T2 (120ms) did not preempt within 2s (masked by T3 5s or dropped)"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let armed = reactor
+            .sys
+            .armed_latency_timer_deadline()
+            .expect("latency timer for T2 must be armed after retry pass");
+        let wheel_next = reactor
+            .timers
+            .borrow_mut()
+            .next_latency_expiry()
+            .expect("T2 must remain the wheel's next latency expiry");
+        assert_eq!(
+            armed, wheel_next,
+            "rearmed latency timer must match the wheel's next expiry (T2), not T3"
+        );
+        assert!(
+            armed <= t2_deadline,
+            "rearmed latency timer ({armed:?}) must not overshoot T2 ({t2_deadline:?}); T3 is \
+             {t3_deadline:?}"
+        );
 
         reactor.remove_timer(t2);
         if let Some(id) = t3_id.take() {

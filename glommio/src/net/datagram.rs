@@ -160,6 +160,15 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         self.consume_receive_buffer(source, buf).await
     }
 
+    /// Receives a datagram and peer address over `io_uring` (`IORING_OP_RECVMSG`).
+    ///
+    /// # Safety
+    ///
+    /// `storage.into_sockaddr()` is only invoked after `source.collect_rw().await?`
+    /// returns `Ok(sz)`, guaranteeing that the kernel has retired the `recvmsg`
+    /// SQE with a successful completion, will no longer write to `storage`, and
+    /// has initialized `msg_name[..hdr.msg_namelen]` with a valid peer address
+    /// (or set `hdr.msg_namelen == 0` for an unnamed peer).
     pub(crate) async fn recv_from_blocking<T: SockaddrLike>(
         &self,
         buf: &mut [u8],
@@ -173,11 +182,11 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         )?;
         let sz = source.collect_rw().await?;
         match source.extract_source_type() {
-            SourceType::SockRecvMsg(mut src, _iov, hdr, addr) => {
+            SourceType::SockRecvMsg(mut src, storage) => {
                 let mut src = src.take().unwrap();
                 src.trim_to_size(sz);
                 buf[0..sz].copy_from_slice(&src.as_bytes()[0..sz]);
-                let addr = unsafe { crate::sys::ssptr_to_sockaddr(addr, hdr.msg_namelen as _)? };
+                let addr = unsafe { storage.into_sockaddr()? };
                 self.rx_yolo.set(true);
                 Ok((sz, addr))
             }

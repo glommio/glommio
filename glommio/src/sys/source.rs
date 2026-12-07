@@ -4,7 +4,6 @@
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2021 Datadog, Inc.
 //!
 use crate::{
-    sys::SockAddrStorage,
     sys::{
         DmaBuffer, IoBuffer, KernelTimespec, OsResult, PollableStatus, ReactorQueue, SourceId,
         Statx, TimeSpec64, Wakers,
@@ -24,7 +23,7 @@ use std::{
     },
     path::Path,
     pin::Pin,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     rc::Rc,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -140,6 +139,384 @@ impl Drop for ConnectAddr {
     /// `self.ptr` was produced by `Box::into_raw` in [`ConnectAddr::new`] and
     /// is never aliased or freed elsewhere; [`ConnectAddr`] is only dropped
     /// after its owning [`Source`](super::Source) has retired from the kernel.
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// Heap-resident `msghdr`, `iovec`, and peer `sockaddr_storage` for an
+/// in-flight `IORING_OP_SENDMSG` submission.
+#[repr(C)]
+struct SendMsgInner {
+    hdr: libc::msghdr,
+    iov: libc::iovec,
+    addr: MaybeUninit<libc::sockaddr_storage>,
+}
+
+/// Heap-pinned storage for an in-flight `IORING_OP_SENDMSG` submission.
+///
+/// Isolating `msghdr`, `iovec`, and `sockaddr_storage` behind a single
+/// `NonNull<SendMsgInner>` heap allocation guarantees that `hdr`,
+/// `hdr.msg_iov`, and `hdr.msg_name` keep valid provenance across
+/// `RefCell<InnerSource>` mutable borrows (waker updates, cancellation, and
+/// completion) under Stacked Borrows and Tree Borrows, while owning the
+/// payload [`DmaBuffer`] for the full lifetime of the operation.
+pub(crate) struct SendMsgStorage {
+    ptr: NonNull<SendMsgInner>,
+    _buf: DmaBuffer,
+}
+
+impl SendMsgStorage {
+    /// Allocates heap-pinned `sendmsg` header, iovec, and address storage
+    /// referencing `buf` and copying `addr`.
+    ///
+    /// Self-referential pointers (`hdr.msg_iov` and `hdr.msg_name`) are
+    /// initialized strictly after `Box::into_raw` through raw field
+    /// projections (`ptr::addr_of_mut!`) so moving the `Box` never invalidates
+    /// them under Stacked Borrows or Tree Borrows.
+    ///
+    /// # Safety
+    ///
+    /// - `libc::msghdr` is a plain C-ABI struct for which all-zero bytes are
+    ///   valid, so `std::mem::zeroed()` is sound; `storage.addr` is
+    ///   `MaybeUninit<libc::sockaddr_storage>` initialized via
+    ///   `MaybeUninit::zeroed()`.
+    /// - When `addr_len > 0`, `addr.as_ptr()` is valid for reads of `addr_len`
+    ///   bytes by the [`SockaddrLike`](nix::sys::socket::SockaddrLike)
+    ///   contract, `storage.addr` is a freshly allocated distinct
+    ///   `MaybeUninit<libc::sockaddr_storage>` whose size is checked to be
+    ///   `>= addr_len`, and copying as `MaybeUninit<u8>` into `MaybeUninit`
+    ///   storage soundly preserves any uninitialized padding bytes from `addr`.
+    /// - `raw` comes directly from `Box::into_raw`, so projecting and writing
+    ///   its `hdr` fields and constructing `NonNull::new_unchecked(raw)` are
+    ///   sound.
+    pub(crate) fn new(buf: DmaBuffer, addr: impl nix::sys::socket::SockaddrLike) -> Self {
+        let addr_len = addr.len();
+        assert!(
+            addr_len as usize <= std::mem::size_of::<libc::sockaddr_storage>(),
+            "socket address length {addr_len} exceeds sockaddr_storage"
+        );
+        let mut storage = Box::new(SendMsgInner {
+            hdr: unsafe { std::mem::zeroed() },
+            iov: libc::iovec {
+                iov_base: buf.as_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            },
+            addr: MaybeUninit::zeroed(),
+        });
+        if addr_len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    addr.as_ptr().cast::<MaybeUninit<u8>>(),
+                    storage.addr.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                    addr_len as usize,
+                );
+            }
+        }
+        let raw = Box::into_raw(storage);
+        unsafe {
+            let hdr = ptr::addr_of_mut!((*raw).hdr);
+            let iov = ptr::addr_of_mut!((*raw).iov);
+            let name = ptr::addr_of_mut!((*raw).addr);
+            ptr::addr_of_mut!((*hdr).msg_iov).write(iov);
+            ptr::addr_of_mut!((*hdr).msg_iovlen).write(1);
+            ptr::addr_of_mut!((*hdr).msg_name).write(name.cast::<libc::c_void>());
+            ptr::addr_of_mut!((*hdr).msg_namelen).write(addr_len);
+        }
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr, _buf: buf }
+    }
+
+    /// Returns the raw pointer to the heap-pinned `libc::msghdr` for
+    /// submission to `io_uring`.
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` points to a live, properly aligned `SendMsgInner` allocation
+    /// owned exclusively by `self` until `Drop`.
+    pub(crate) fn as_msghdr_ptr(&self) -> *const libc::msghdr {
+        let raw = self.ptr.as_ptr();
+        unsafe { ptr::addr_of!((*raw).hdr) }
+    }
+}
+
+impl fmt::Debug for SendMsgStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendMsgStorage")
+            .field("ptr", &self.ptr)
+            .field("buf_len", &self._buf.len())
+            .finish()
+    }
+}
+
+impl Drop for SendMsgStorage {
+    /// Frees the heap-pinned `SendMsgInner` owned by this [`SendMsgStorage`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`SendMsgStorage::new`]
+    /// and is never aliased or freed elsewhere; [`SendMsgStorage`] is only
+    /// dropped after its owning [`Source`](super::Source) has retired from the
+    /// kernel (or was cancelled prior to submission, or after ring teardown).
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// Heap-resident `msghdr`, `iovec`, and peer `sockaddr_storage` output buffer
+/// for an in-flight `IORING_OP_RECVMSG` submission.
+#[repr(C)]
+struct RecvMsgInner {
+    hdr: libc::msghdr,
+    iov: libc::iovec,
+    msg_name: MaybeUninit<nix::sys::socket::sockaddr_storage>,
+}
+
+/// Heap-pinned storage for an in-flight `IORING_OP_RECVMSG` submission.
+///
+/// Isolating `msghdr`, `iovec`, and `sockaddr_storage` behind a single
+/// `NonNull<RecvMsgInner>` heap allocation prevents `RefCell<InnerSource>`
+/// mutable borrows (waker updates, cancellation, and completion) from
+/// invalidating kernel-accessed `msghdr` / `iovec` / `sockaddr_storage`
+/// pointers while the kernel writes `msg_name` and `hdr.msg_namelen`.
+pub(crate) struct RecvMsgStorage {
+    ptr: NonNull<RecvMsgInner>,
+}
+
+impl RecvMsgStorage {
+    /// Allocates heap-pinned `recvmsg` header, iovec, and peer address
+    /// storage.
+    ///
+    /// # Safety
+    ///
+    /// `libc::msghdr` is a plain C-ABI struct for which all-zero bytes are
+    /// valid, and `Box::into_raw` never returns null.
+    pub(crate) fn new() -> Self {
+        let raw = Box::into_raw(Box::new(RecvMsgInner {
+            hdr: unsafe { std::mem::zeroed() },
+            iov: libc::iovec {
+                iov_base: ptr::null_mut(),
+                iov_len: 0,
+            },
+            msg_name: MaybeUninit::uninit(),
+        }));
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr }
+    }
+
+    /// Binds the receive data buffer `(buf_ptr, buf_len)` and internal
+    /// `iovec` / `msg_name` pointers into the heap-pinned `libc::msghdr`,
+    /// returning the raw `*mut libc::msghdr` pointer for `IORING_OP_RECVMSG`.
+    ///
+    /// All writes go through raw field projections (`ptr::addr_of_mut!`) from
+    /// `self.ptr` so no intermediate `&mut RecvMsgInner` reference is formed.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called when no `IORING_OP_RECVMSG` SQE referencing this
+    /// [`RecvMsgStorage`] is currently in flight in the kernel, and the caller
+    /// must keep `(buf_ptr, buf_len)` valid for kernel writes until the
+    /// submitted SQE retires.
+    pub(crate) unsafe fn prepare(&mut self, buf_ptr: *mut u8, buf_len: usize) -> *mut libc::msghdr {
+        let raw = self.ptr.as_ptr();
+        let hdr = ptr::addr_of_mut!((*raw).hdr);
+        let iov = ptr::addr_of_mut!((*raw).iov);
+        let msg_name = ptr::addr_of_mut!((*raw).msg_name);
+
+        ptr::addr_of_mut!((*iov).iov_base).write(buf_ptr.cast::<libc::c_void>());
+        ptr::addr_of_mut!((*iov).iov_len).write(buf_len);
+
+        let msg_namelen =
+            std::mem::size_of::<nix::sys::socket::sockaddr_storage>() as libc::socklen_t;
+        ptr::addr_of_mut!((*hdr).msg_name).write(msg_name.cast::<libc::c_void>());
+        ptr::addr_of_mut!((*hdr).msg_namelen).write(msg_namelen);
+        ptr::addr_of_mut!((*hdr).msg_iov).write(iov);
+        ptr::addr_of_mut!((*hdr).msg_iovlen).write(1);
+
+        hdr
+    }
+
+    /// Returns the raw `*mut libc::msghdr` pointer without mutating fields,
+    /// for Miri strict-provenance tests verifying `fill_sqe` output.
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` points to a live, properly aligned `RecvMsgInner` allocation
+    /// owned exclusively by `self` until `Drop`.
+    #[cfg(test)]
+    pub(crate) fn as_msghdr_ptr(&self) -> *mut libc::msghdr {
+        let raw = self.ptr.as_ptr();
+        unsafe { ptr::addr_of_mut!((*raw).hdr) }
+    }
+
+    /// Converts the peer address written by the kernel into `T` after a
+    /// successful `IORING_OP_RECVMSG` completion.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called after the `IORING_OP_RECVMSG` SQE has retired with
+    /// a successful completion (`Ok(_)`), guaranteeing that no concurrent
+    /// kernel writes to `hdr.msg_namelen` or `msg_name` remain possible and
+    /// that the kernel has initialized `msg_name[..hdr.msg_namelen]` with a
+    /// valid socket address (or set `hdr.msg_namelen == 0` for an unnamed
+    /// peer). A failed receive can retire without writing `msg_name` or
+    /// updating `hdr.msg_namelen`, so retirement alone is insufficient.
+    pub(crate) unsafe fn into_sockaddr<T: nix::sys::socket::SockaddrLike>(self) -> io::Result<T> {
+        let raw = self.ptr.as_ptr();
+        let namelen = ptr::addr_of!((*raw).hdr.msg_namelen).read() as usize;
+        let msg_name = ptr::addr_of!((*raw).msg_name).read();
+        crate::sys::ssptr_to_sockaddr(msg_name, namelen)
+    }
+}
+
+impl fmt::Debug for RecvMsgStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecvMsgStorage")
+            .field("ptr", &self.ptr)
+            .finish()
+    }
+}
+
+impl Drop for RecvMsgStorage {
+    /// Frees the heap-pinned `RecvMsgInner` owned by this [`RecvMsgStorage`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`RecvMsgStorage::new`]
+    /// and is never aliased or freed elsewhere; [`RecvMsgStorage`] is only
+    /// dropped after its owning [`Source`](super::Source) has retired from the
+    /// kernel (or was cancelled prior to submission, or after ring teardown).
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// Heap-pinned 8-byte counter buffer for `eventfd` `IORING_OP_READ`
+/// submissions used by [`SourceType::ForeignNotifier`].
+///
+/// Storing the counter behind `NonNull<u64>` keeps the raw write pointer
+/// handed to `io_uring` valid across subsequent `&InnerSource` and
+/// `&mut InnerSource` borrows (including toggling the `installed` flag in
+/// `SleepableRing::install_eventfd` and on CQE retirement) under Stacked
+/// Borrows and Tree Borrows.
+pub(crate) struct EventFdBuffer {
+    ptr: NonNull<u64>,
+}
+
+impl EventFdBuffer {
+    /// Allocates a zero-initialized heap-pinned `u64` buffer for `eventfd`
+    /// reads.
+    ///
+    /// # Safety
+    ///
+    /// `Box::into_raw` never returns a null pointer, so
+    /// `NonNull::new_unchecked` is sound.
+    pub(crate) fn new() -> Self {
+        let raw = Box::into_raw(Box::new(0u64));
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr }
+    }
+
+    /// Returns the raw byte pointer to the 8-byte `eventfd` counter for
+    /// `IORING_OP_READ`, derived directly from `self.ptr` without forming
+    /// intermediate `&u64` or `&mut u64` references.
+    pub(crate) fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr().cast::<u8>()
+    }
+}
+
+impl fmt::Debug for EventFdBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventFdBuffer")
+            .field("ptr", &self.ptr)
+            .finish()
+    }
+}
+
+impl Drop for EventFdBuffer {
+    /// Frees the heap-pinned `u64` buffer owned by this [`EventFdBuffer`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`EventFdBuffer::new`]
+    /// and is never aliased or freed elsewhere. `Reactor` drops all `IoUring`
+    /// instances before `eventfd_src` and `source_map`, guaranteeing the
+    /// kernel can no longer write through `self.ptr` when this runs.
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
+/// Heap-pinned [`Statx`] output buffer for `IORING_OP_STATX` submissions.
+///
+/// Storing the output buffer behind `NonNull<Statx>` isolates kernel-written
+/// metadata bytes from `RefCell<InnerSource>` borrows and `Debug` formatting
+/// while the `statx` SQE is in flight under Stacked Borrows and Tree Borrows.
+pub(crate) struct StatxStorage {
+    ptr: NonNull<Statx>,
+}
+
+impl StatxStorage {
+    /// Allocates a zero-initialized heap-pinned [`Statx`] buffer.
+    ///
+    /// # Safety
+    ///
+    /// [`Statx`] is a plain C-ABI struct for which all-zero bytes are a valid
+    /// bit pattern, so `MaybeUninit::<Statx>::zeroed().assume_init()` is sound,
+    /// and `Box::into_raw` never returns a null pointer.
+    pub(crate) fn new() -> Self {
+        let statx = unsafe { MaybeUninit::<Statx>::zeroed().assume_init() };
+        let raw = Box::into_raw(Box::new(statx));
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr }
+    }
+
+    /// Returns the raw `*mut Statx` pointer for `IORING_OP_STATX`, derived
+    /// directly from `self.ptr` without forming intermediate references.
+    pub(crate) fn as_mut_ptr(&self) -> *mut Statx {
+        self.ptr.as_ptr()
+    }
+
+    /// Consumes this [`StatxStorage`] and returns the [`Statx`] populated by
+    /// the kernel after the `IORING_OP_STATX` SQE has retired.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called after the `IORING_OP_STATX` SQE has retired from
+    /// the kernel so no concurrent kernel writes to `self.ptr` remain
+    /// possible.
+    pub(crate) unsafe fn into_statx(self) -> Statx {
+        let raw = self.ptr.as_ptr();
+        std::mem::forget(self);
+        *Box::from_raw(raw)
+    }
+}
+
+impl fmt::Debug for StatxStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatxStorage")
+            .field("ptr", &self.ptr)
+            .finish()
+    }
+}
+
+impl Drop for StatxStorage {
+    /// Frees the heap-pinned [`Statx`] owned by this [`StatxStorage`].
+    ///
+    /// # Safety
+    ///
+    /// `self.ptr` was produced by `Box::into_raw` in [`StatxStorage::new`] and
+    /// is never aliased or freed elsewhere; [`StatxStorage`] is only dropped
+    /// after its owning [`Source`](super::Source) has retired from the kernel
+    /// (or was cancelled prior to submission, or after ring teardown).
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.ptr.as_ptr()));
@@ -292,32 +669,22 @@ pub(crate) enum SourceType {
     /// completion arrives so the stream can be dropped mid-read.
     SockRecvInto(Option<crate::net::OwnedRxBuf>),
     RecvMulti(RecvMultiState),
-    SockRecvMsg(
-        Option<DmaBuffer>,
-        libc::iovec,
-        libc::msghdr,
-        MaybeUninit<nix::sys::socket::sockaddr_storage>,
-    ),
-    SockSendMsg(
-        DmaBuffer,
-        libc::iovec,
-        libc::msghdr,
-        nix::sys::socket::SockaddrStorage,
-    ),
+    SockRecvMsg(Option<DmaBuffer>, RecvMsgStorage),
+    SockSendMsg(SendMsgStorage),
     Open(NativePath),
     FdataSync,
     Fallocate,
     Truncate,
     Close,
     LinkRings,
-    ForeignNotifier(u64, bool),
-    Statx(Box<RefCell<Statx>>),
+    ForeignNotifier(EventFdBuffer, bool),
+    Statx(StatxStorage),
     Timeout(TimeoutSpec, u32),
     /// A connect operation that optionally owns the connecting socket
     /// descriptor until the kernel retires the SQE, preventing synchronous
     /// `close(fd)` from racing with an in-flight `IORING_OP_CONNECT`.
     Connect(Option<OwnedFd>, ConnectAddr),
-    Accept(SockAddrStorage),
+    Accept,
     Rename(NativePath, NativePath),
     CreateDir(NativePath),
     Remove(NativePath),
@@ -332,7 +699,7 @@ impl SourceType {
     /// Whether a successful completion is a new file descriptor, which must
     /// be closed if nobody is left to take it.
     pub(crate) fn creates_fd(&self) -> bool {
-        matches!(self, SourceType::Open(_) | SourceType::Accept(_))
+        matches!(self, SourceType::Open(_) | SourceType::Accept)
     }
 }
 
@@ -652,19 +1019,6 @@ impl Drop for RecvMultiState {
     }
 }
 
-impl TryFrom<SourceType> for Statx {
-    type Error = GlommioError<()>;
-
-    fn try_from(value: SourceType) -> Result<Self, Self::Error> {
-        match value {
-            SourceType::Statx(buf) => Ok(buf.into_inner()),
-            src => Err(GlommioError::ReactorError(
-                ReactorErrorKind::IncorrectSourceType(format!("{src:?}")),
-            )),
-        }
-    }
-}
-
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum EnqueuedStatus {
     Enqueued,
@@ -810,6 +1164,41 @@ impl Source {
             SourceType::Read(_, Some(buffer)) => buffer,
             SourceType::Write(_, buffer) => buffer,
             x => panic!("Could not extract buffer. Source: {:?}", x),
+        }
+    }
+
+    /// Extracts the completed [`Statx`] metadata after an `IORING_OP_STATX`
+    /// source has retired successfully.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source is still enqueued in a ring or has not completed
+    /// with `Ok(_)`.
+    ///
+    /// # Safety
+    ///
+    /// Asserting `inner.enqueued.is_none()` and
+    /// `matches!(inner.wakers.result, Some(Ok(_)))` proves the kernel has
+    /// retired the `IORING_OP_STATX` SQE before [`StatxStorage::into_statx`]
+    /// reads and frees the `Statx` buffer.
+    pub(crate) fn extract_statx(self) -> Result<Statx, GlommioError<()>> {
+        let stype = {
+            let mut inner = self.inner.borrow_mut();
+            assert!(
+                inner.enqueued.is_none(),
+                "cannot extract statx while operation is still in flight"
+            );
+            assert!(
+                matches!(inner.wakers.result, Some(Ok(_))),
+                "cannot extract statx from an incomplete or failed statx source"
+            );
+            inner.update_source_type(SourceType::Invalid)
+        };
+        match stype {
+            SourceType::Statx(storage) => Ok(unsafe { storage.into_statx() }),
+            src => Err(GlommioError::ReactorError(
+                ReactorErrorKind::IncorrectSourceType(format!("{src:?}")),
+            )),
         }
     }
 
@@ -1048,10 +1437,16 @@ impl Drop for Source {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrival, ConnectAddr, PinnedTimespec, Source, SourceType, TimeoutSpec};
-    use crate::{sys::ProvidedBuffers, IoRequirements};
+    use super::{
+        Arrival, ConnectAddr, EventFdBuffer, PinnedTimespec, RecvMsgStorage, SendMsgStorage,
+        Source, SourceType, StatxStorage, TimeoutSpec,
+    };
+    use crate::{
+        sys::{DmaBuffer, ProvidedBuffers},
+        IoRequirements,
+    };
     use std::{
-        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
         time::Duration,
     };
 
@@ -1257,5 +1652,324 @@ mod tests {
             assert_eq!(ts.tv_sec, expected_sec);
             assert_eq!(ts.tv_nsec, expected_nsec);
         }
+    }
+
+    /// `SendMsgStorage`'s `msghdr`, `msg_iov`, `iov_base`, and `msg_name`
+    /// pointers remain valid under Stacked Borrows and Tree Borrows across
+    /// later `RefCell<InnerSource>` mutable borrows and `Debug` formatting for
+    /// IPv4, IPv6, and empty-length socket addresses.
+    ///
+    /// # Safety
+    ///
+    /// All simulated kernel reads dereference pointers owned by `source` while
+    /// `source` is still alive.
+    #[test]
+    fn send_msg_storage_pointers_survive_inner_source_mutable_borrows() {
+        let mut buf4 = DmaBuffer::new(16).unwrap();
+        buf4.as_bytes_mut()[..5].copy_from_slice(b"hello");
+        buf4.trim_to_size(5);
+        let addr4 = nix::sys::socket::SockaddrStorage::from(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            4040,
+        )));
+        let expected_len4 = nix::sys::socket::SockaddrLike::len(&addr4);
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::SockSendMsg(SendMsgStorage::new(buf4, addr4)),
+            None,
+            None,
+        );
+        let hdr_ptr = match &*source.source_type() {
+            SourceType::SockSendMsg(storage) => storage.as_msghdr_ptr(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+
+        let _ = format!("{source:?}");
+        source.add_waiter_single(std::task::Waker::noop());
+        {
+            let mut inner = source.inner.borrow_mut();
+            inner.wakers.result = Some(Ok(5));
+            inner.latency_sensitive = true;
+        }
+
+        let hdr = unsafe { std::ptr::read(hdr_ptr) };
+        assert_eq!(hdr.msg_iovlen as usize, 1);
+        assert_eq!(hdr.msg_namelen, expected_len4);
+        let iov = unsafe { std::ptr::read(hdr.msg_iov) };
+        assert_eq!(iov.iov_len, 5);
+        let payload = unsafe { std::slice::from_raw_parts(iov.iov_base.cast::<u8>(), iov.iov_len) };
+        assert_eq!(payload, b"hello");
+        let sin = unsafe { std::ptr::read(hdr.msg_name.cast::<libc::sockaddr_in>()) };
+        assert_eq!(i32::from(sin.sin_family), libc::AF_INET);
+        assert_eq!(u16::from_be(sin.sin_port), 4040);
+
+        let buf6 = DmaBuffer::new(8).unwrap();
+        let addr6 = nix::sys::socket::SockaddrStorage::from(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            6060,
+            0,
+            0,
+        )));
+        let source6 = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::SockSendMsg(SendMsgStorage::new(buf6, addr6)),
+            None,
+            None,
+        );
+        let hdr6_ptr = match &*source6.source_type() {
+            SourceType::SockSendMsg(storage) => storage.as_msghdr_ptr(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+        source6.add_waiter_single(std::task::Waker::noop());
+        let hdr6 = unsafe { std::ptr::read(hdr6_ptr) };
+        let sin6 = unsafe { std::ptr::read(hdr6.msg_name.cast::<libc::sockaddr_in6>()) };
+        assert_eq!(i32::from(sin6.sin6_family), libc::AF_INET6);
+        assert_eq!(u16::from_be(sin6.sin6_port), 6060);
+
+        let mut buf0 = DmaBuffer::new(8).unwrap();
+        buf0.as_bytes_mut()[..2].copy_from_slice(b"ok");
+        buf0.trim_to_size(2);
+        let source0 = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::SockSendMsg(SendMsgStorage::new(buf0, ())),
+            None,
+            None,
+        );
+        let hdr0_ptr = match &*source0.source_type() {
+            SourceType::SockSendMsg(storage) => storage.as_msghdr_ptr(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+        let _ = format!("{source0:?}");
+        source0.add_waiter_single(std::task::Waker::noop());
+        let hdr0 = unsafe { std::ptr::read(hdr0_ptr) };
+        assert_eq!(hdr0.msg_namelen, 0);
+        assert!(!hdr0.msg_name.is_null());
+        assert_eq!(hdr0.msg_iovlen as usize, 1);
+        let iov0 = unsafe { std::ptr::read(hdr0.msg_iov) };
+        assert_eq!(iov0.iov_len, 2);
+        let payload0 =
+            unsafe { std::slice::from_raw_parts(iov0.iov_base.cast::<u8>(), iov0.iov_len) };
+        assert_eq!(payload0, b"ok");
+    }
+
+    /// `RecvMsgStorage`'s `msghdr`, `msg_iov`, `iov_base`, and `msg_name`
+    /// pointers survive later `RefCell<InnerSource>` mutable borrows and
+    /// `Debug` formatting while the kernel writes payload bytes, peer address,
+    /// and `msg_namelen`, and `into_sockaddr` decodes both IPv4 and zero-length
+    /// unnamed Unix addresses.
+    ///
+    /// # Safety
+    ///
+    /// All simulated kernel reads and writes complete before `extract_source_type`
+    /// and `into_sockaddr` inspect the retired storage.
+    #[test]
+    fn recv_msg_storage_pointers_survive_inner_source_mutable_borrows() {
+        assert_eq!(
+            std::mem::size_of::<RecvMsgStorage>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<RecvMsgStorage>>(),
+            std::mem::size_of::<usize>()
+        );
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::SockRecvMsg(None, RecvMsgStorage::new()),
+            None,
+            None,
+        );
+        let hdr_ptr = {
+            let mut buf = DmaBuffer::new(32).unwrap();
+            match &mut *source.source_type_mut() {
+                SourceType::SockRecvMsg(slot, storage) => {
+                    let hdr = unsafe { storage.prepare(buf.as_mut_ptr(), 32) };
+                    *slot = Some(buf);
+                    hdr
+                }
+                other => panic!("unexpected source type: {other:?}"),
+            }
+        };
+
+        let _ = format!("{source:?}");
+        source.add_waiter_single(std::task::Waker::noop());
+        {
+            let mut inner = source.inner.borrow_mut();
+            inner.wakers.result = None;
+            inner.latency_sensitive = true;
+        }
+
+        let peer = nix::sys::socket::SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5050));
+        let peer_len = nix::sys::socket::SockaddrLike::len(&peer);
+        unsafe {
+            let iov_ptr = std::ptr::addr_of!((*hdr_ptr).msg_iov).read();
+            let iov = std::ptr::read(iov_ptr);
+            assert_eq!(iov.iov_len, 32);
+            std::ptr::copy_nonoverlapping(b"pong".as_ptr(), iov.iov_base.cast::<u8>(), 4);
+            let name_ptr = std::ptr::addr_of!((*hdr_ptr).msg_name).read();
+            std::ptr::copy_nonoverlapping(
+                nix::sys::socket::SockaddrLike::as_ptr(&peer).cast::<u8>(),
+                name_ptr.cast::<u8>(),
+                peer_len as usize,
+            );
+            std::ptr::addr_of_mut!((*hdr_ptr).msg_namelen).write(peer_len);
+        }
+
+        source.add_waiter_single(std::task::Waker::noop());
+        let _ = format!("{source:?}");
+
+        match source.extract_source_type() {
+            SourceType::SockRecvMsg(Some(buf), storage) => {
+                assert_eq!(&buf.as_bytes()[..4], b"pong");
+                let decoded: nix::sys::socket::SockaddrIn =
+                    unsafe { storage.into_sockaddr().unwrap() };
+                assert_eq!(decoded.ip(), Ipv4Addr::LOCALHOST);
+                assert_eq!(decoded.port(), 5050);
+            }
+            other => panic!("unexpected source type: {other:?}"),
+        }
+
+        let mut empty_storage = RecvMsgStorage::new();
+        let mut dummy = DmaBuffer::new(8).unwrap();
+        let empty_hdr = unsafe { empty_storage.prepare(dummy.as_mut_ptr(), 8) };
+        unsafe {
+            std::ptr::addr_of_mut!((*empty_hdr).msg_namelen).write(0);
+            let unix_addr: nix::sys::socket::UnixAddr = empty_storage.into_sockaddr().unwrap();
+            assert!(unix_addr.path().is_none());
+        }
+    }
+
+    /// `EventFdBuffer`'s raw write pointer survives later
+    /// `RefCell<InnerSource>` mutable borrows (including toggling `installed`),
+    /// `is_installed()` reads, `Debug` formatting, and multi-cycle reuse,
+    /// while isolating kernel payloads keeps `SourceType` compact.
+    ///
+    /// # Safety
+    ///
+    /// Simulated kernel writes target the live `EventFdBuffer` owned by
+    /// `source` before `source` drops.
+    #[test]
+    fn eventfd_buffer_pointer_survives_inner_source_mutable_borrows() {
+        assert_eq!(
+            std::mem::size_of::<EventFdBuffer>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<EventFdBuffer>>(),
+            std::mem::size_of::<usize>()
+        );
+        assert!(
+            std::mem::size_of::<SourceType>() <= 160,
+            "SourceType unexpectedly grew to {} bytes",
+            std::mem::size_of::<SourceType>()
+        );
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::ForeignNotifier(EventFdBuffer::new(), false),
+            None,
+            None,
+        );
+
+        for count in [1u64, 42u64] {
+            let ptr = match &*source.source_type() {
+                SourceType::ForeignNotifier(buf, _) => buf.as_mut_ptr(),
+                other => panic!("unexpected source type: {other:?}"),
+            };
+
+            match &mut *source.source_type_mut() {
+                SourceType::ForeignNotifier(_, installed) => *installed = true,
+                other => panic!("unexpected source type: {other:?}"),
+            }
+            assert_eq!(source.is_installed(), Some(true));
+            let _ = format!("{source:?}");
+
+            unsafe {
+                std::ptr::write(ptr.cast::<u64>(), count);
+            }
+
+            match &mut *source.source_type_mut() {
+                SourceType::ForeignNotifier(_, installed) => *installed = false,
+                other => panic!("unexpected source type: {other:?}"),
+            }
+            assert_eq!(source.is_installed(), Some(false));
+            assert_eq!(unsafe { std::ptr::read(ptr.cast::<u64>()) }, count);
+        }
+    }
+
+    /// `StatxStorage`'s raw pointer survives later `RefCell<InnerSource>`
+    /// mutable borrows, `&mut StatxStorage` retags, and `Debug` formatting
+    /// while the kernel writes metadata, preserves pointer-sized niche
+    /// optimization, and returns the populated `Statx` via `extract_statx`
+    /// once retired.
+    ///
+    /// # Safety
+    ///
+    /// Simulated kernel writes target the heap-pinned `Statx` owned by
+    /// `source` before `extract_statx` consumes it after completion.
+    #[test]
+    fn statx_storage_pointer_survives_inner_source_mutable_borrows() {
+        assert_eq!(
+            std::mem::size_of::<StatxStorage>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<StatxStorage>>(),
+            std::mem::size_of::<usize>()
+        );
+
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Statx(StatxStorage::new()),
+            None,
+            None,
+        );
+        let statx_ptr = match &*source.source_type() {
+            SourceType::Statx(storage) => storage.as_mut_ptr(),
+            other => panic!("unexpected source type: {other:?}"),
+        };
+
+        let _ = format!("{source:?}");
+        source.add_waiter_single(std::task::Waker::noop());
+        {
+            let mut inner = source.inner.borrow_mut();
+            if let SourceType::Statx(storage) = &mut inner.source_type {
+                fn retag_mut<T>(_: &mut T) {}
+                retag_mut(storage);
+            }
+        }
+
+        unsafe {
+            std::ptr::addr_of_mut!((*statx_ptr).stx_size).write(4096);
+            std::ptr::addr_of_mut!((*statx_ptr).stx_ino).write(77);
+        }
+        let _ = format!("{source:?}");
+
+        source.inner.borrow_mut().wakers.result = Some(Ok(0));
+        let statx = source.extract_statx().unwrap();
+        assert_eq!(statx.stx_size, 4096);
+        assert_eq!(statx.stx_ino, 77);
+    }
+
+    /// Calling `extract_statx` on an incomplete `Statx` source must panic
+    /// rather than reading an unretired kernel buffer.
+    #[test]
+    #[should_panic(expected = "cannot extract statx from an incomplete or failed statx source")]
+    fn extract_statx_while_incomplete_panics() {
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Statx(StatxStorage::new()),
+            None,
+            None,
+        );
+        let _ = source.extract_statx();
     }
 }

@@ -22,14 +22,13 @@ use io_uring::CompletionStatus;
 use nix::sys::socket::{MsgFlags, SockaddrLike, SockaddrStorage};
 use smallvec::SmallVec;
 
-use crate::sys::source::{ConnectAddr, NativePath};
+use crate::sys::source::{ConnectAddr, NativePath, RecvMsgStorage, SendMsgStorage, StatxStorage};
 use crate::{
     io::{FileScheduler, IoScheduler, ScheduledSource},
-    sys::SockAddrStorage,
     sys::{
         self, blocking::BlockingThreadPool, common_flags, read_flags, DirectIo, DmaBuffer,
         DmaSource, IoBuffer, PollableStatus, SleepNotifier, Source, SourceType, StatsCollection,
-        Statx, MAX_RW_COUNT,
+        MAX_RW_COUNT,
     },
     IoRequirements, IoStats, Latency, TaskQueueHandle,
 };
@@ -176,6 +175,11 @@ pub(crate) struct Reactor {
     /// an idle wakeup (`spin_poll_io` or sleeping `react`), before task queues
     /// have had a turn to run and drain any multishot arrivals that woke them.
     defer_next_react_recheck: Cell<bool>,
+
+    /// Counts how many times `wait_with_recheck` parked in the kernel, so tests
+    /// can assert exact park counts without wall-clock timeouts.
+    #[cfg(test)]
+    park_count: Cell<usize>,
 }
 
 impl Reactor {
@@ -205,6 +209,8 @@ impl Reactor {
             preempt_status,
             latency_queues: Cell::new(false),
             defer_next_react_recheck: Cell::new(false),
+            #[cfg(test)]
+            park_count: Cell::new(0),
         })
     }
 
@@ -489,8 +495,7 @@ impl Reactor {
     }
 
     pub(crate) fn accept(&self, raw: RawFd) -> Source {
-        let addr = SockAddrStorage::uninit();
-        let source = self.new_source(raw, SourceType::Accept(addr), None);
+        let source = self.new_source(raw, SourceType::Accept, None);
         self.sys.accept(&source);
         source
     }
@@ -523,7 +528,6 @@ impl Reactor {
         Ok(source)
     }
 
-    #[allow(no_comments_allowed)]
     pub(crate) fn rushed_sendmsg(
         &self,
         fd: RawFd,
@@ -531,16 +535,11 @@ impl Reactor {
         addr: impl nix::sys::socket::SockaddrLike,
         timeout: Option<Duration>,
     ) -> io::Result<Source> {
-        let iov = libc::iovec {
-            iov_base: buf.as_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-        // Note that the iov and addresses we have above are stack addresses. We will
-        // leave it blank and the `io_uring` callee will fill that up
-        let hdr = unsafe { std::mem::zeroed::<libc::msghdr>() };
-
-        let addr = unsafe { SockaddrStorage::from_raw(addr.as_ptr(), Some(addr.len())) }.unwrap();
-        let source = self.new_source(fd, SourceType::SockSendMsg(buf, iov, hdr, addr), None);
+        let source = self.new_source(
+            fd,
+            SourceType::SockSendMsg(SendMsgStorage::new(buf, addr)),
+            None,
+        );
         if let Some(timeout) = timeout {
             source.set_timeout(timeout);
         }
@@ -557,19 +556,9 @@ impl Reactor {
         flags: MsgFlags,
         timeout: Option<Duration>,
     ) -> io::Result<Source> {
-        let hdr = unsafe { std::mem::zeroed::<libc::msghdr>() };
-        let iov = libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        };
         let source = self.new_source(
             fd,
-            SourceType::SockRecvMsg(
-                None,
-                iov,
-                hdr,
-                std::mem::MaybeUninit::<nix::sys::socket::sockaddr_storage>::uninit(),
-            ),
+            SourceType::SockRecvMsg(None, RecvMsgStorage::new()),
             None,
         );
         if let Some(timeout) = timeout {
@@ -892,16 +881,7 @@ impl Reactor {
     }
 
     pub(crate) fn statx(&self, raw: RawFd) -> Source {
-        let statx_buf = unsafe {
-            let statx_buf = mem::MaybeUninit::<Statx>::zeroed();
-            statx_buf.assume_init()
-        };
-
-        let source = self.new_source(
-            raw,
-            SourceType::Statx(Box::new(RefCell::new(statx_buf))),
-            None,
-        );
+        let source = self.new_source(raw, SourceType::Statx(StatxStorage::new()), None);
         self.sys.statx_fd(&source);
         source
     }
@@ -1126,10 +1106,16 @@ impl Reactor {
     /// due then, so the pass is made again to wake its task before any
     /// queue runs. So is a pass in whose wait a waker registered a latency
     /// timer: the wait read the earliest deadline before running any waker,
-    /// and the ring it held could not be armed for it. Each pass made again
-    /// needs another such timer, so the passes end. A pass made again never
-    /// parks: the one before it did not, and may have woken a task that
-    /// the new pass would not count.
+    /// and the ring it held could not be armed for it. That applies to a
+    /// pass that parked as well, since its post-sleep drain runs wakers
+    /// while holding the latency ring and can also reap a latency timeout
+    /// that fired during sleep; retrying checks those flags before running
+    /// post-sleep timer wakers so a new timer registered by a woken task
+    /// cannot mask an earlier latency timer still in the wheel, and the
+    /// return value still reports `Ok(true)` if any pass parked. Each pass
+    /// made again needs another such timer, so the passes end. A pass made
+    /// again never parks, because the one before it may have woken a task
+    /// that the new pass would not count.
     pub(crate) fn react(
         &self,
         timeout: impl Fn() -> Option<Duration>,
@@ -1138,11 +1124,12 @@ impl Reactor {
         let started_idle = may_sleep;
         let deferred = self.defer_next_react_recheck.replace(false);
         let mut recheck_throttles = started_idle || !deferred;
+        let mut slept = false;
         loop {
             self.sys.begin_pass();
             let (latency_timer, woke) = self.process_external_events();
 
-            match self.sys.wait_with_recheck(
+            let parked = self.sys.wait_with_recheck(
                 &timeout,
                 || self.next_user_timer(),
                 latency_timer,
@@ -1150,33 +1137,29 @@ impl Reactor {
                 recheck_throttles,
                 woke,
                 || self.process_shared_channels(),
-            ) {
-                Ok(true) => {
-                    self.process_timers();
-                    self.process_shared_channels();
-                    if started_idle {
-                        self.defer_next_react_recheck.set(true);
-                    }
-                    return Ok(true);
-                }
+            )?;
 
-                Ok(false)
-                    if self.sys.latency_timer_fired() || self.sys.take_deferred_latency_timer() =>
-                {
-                    may_sleep = false;
-                    recheck_throttles = false;
-                    continue;
-                }
-
-                Ok(false) => {
-                    if started_idle {
-                        self.defer_next_react_recheck.set(true);
-                    }
-                    return Ok(false);
-                }
-
-                Err(err) => return Err(err),
+            if parked {
+                slept = true;
+                #[cfg(test)]
+                self.park_count.set(self.park_count.get() + 1);
             }
+
+            if self.sys.latency_timer_fired() || self.sys.take_deferred_latency_timer() {
+                may_sleep = false;
+                recheck_throttles = false;
+                continue;
+            }
+
+            if parked {
+                self.process_timers();
+                self.process_shared_channels();
+            }
+
+            if started_idle {
+                self.defer_next_react_recheck.set(true);
+            }
+            return Ok(slept);
         }
     }
 
@@ -1188,5 +1171,351 @@ impl Reactor {
 impl fmt::Debug for Reactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad("Reactor { .. }")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        io::Write as _,
+        os::unix::net::UnixStream,
+        rc::Rc,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Wake, Waker},
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    thread_local! {
+        static WAKE_ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    struct RunWakeAction;
+
+    impl Wake for RunWakeAction {
+        fn wake(self: Arc<Self>) {
+            if let Some(action) = WAKE_ACTION.with(|cell| cell.borrow_mut().take()) {
+                action();
+            }
+        }
+    }
+
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Creates an executor with a `Latency::Matters` queue and returns both
+    /// the executor (to keep it alive) and its reactor outside any running
+    /// slice, matching the context in which `LocalExecutor::run` calls
+    /// [`Reactor::react`].
+    fn reactor_with_latency_queue() -> (crate::LocalExecutor, Rc<Reactor>) {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .make()
+            .unwrap();
+        let reactor = ex.run(async {
+            crate::executor().create_task_queue(
+                crate::Shares::default(),
+                Latency::Matters(Duration::from_secs(10)),
+                "latency",
+            );
+            crate::executor().reactor()
+        });
+        reactor.sys.install_eventfd();
+        (ex, reactor)
+    }
+
+    /// Regression test (fails before the fix): when a waker woken during the
+    /// post-sleep ring drain of a `Reactor::react` pass that returns
+    /// `Ok(true)` registers a latency timer while `latency_ring` is mutably
+    /// borrowed, `hasten_latency_timer` defers arming via
+    /// `latency_timer_deferred`. `Reactor::react` must rerun a non-sleeping
+    /// pass to arm that timer before returning, while preserving `Ok(true)`
+    /// and `defer_next_react_recheck`.
+    #[test]
+    fn deferred_latency_timer_registered_during_park_is_armed_and_preserves_parked_result() {
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let source = Source::new(
+            IoRequirements::default(),
+            reader.as_raw_fd(),
+            SourceType::PollAdd,
+            None,
+            None,
+        );
+
+        let waker_ran = Rc::new(Cell::new(false));
+        let timer_id = Rc::new(Cell::new(None));
+        WAKE_ACTION.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new({
+                let reactor = Rc::clone(&reactor);
+                let waker_ran = Rc::clone(&waker_ran);
+                let timer_id = Rc::clone(&timer_id);
+                move || {
+                    waker_ran.set(true);
+                    let id = reactor.insert_timer(
+                        Instant::now() + Duration::from_millis(500),
+                        Waker::noop().clone(),
+                    );
+                    assert!(id.is_latency());
+                    timer_id.set(Some(id));
+                }
+            }));
+        });
+        let _clear_action = scopeguard::guard((), |()| {
+            WAKE_ACTION.with(|cell| {
+                let _ = cell.borrow_mut().take();
+            });
+        });
+
+        source.add_waiter_single(&Waker::from(Arc::new(RunWakeAction)));
+        reactor
+            .sys
+            .poll_ready(&source, common_flags() | read_flags());
+
+        let setup_parked = reactor.react(|| None, false).unwrap();
+        assert!(!setup_parked);
+        assert!(source.result().is_none());
+
+        let calls = Rc::new(Cell::new(0usize));
+        let writer = Rc::new(RefCell::new(writer));
+        let peer_connected: Rc<dyn Fn() -> bool> = Rc::new({
+            let calls = Rc::clone(&calls);
+            let writer = Rc::clone(&writer);
+            move || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == 2 {
+                    writer.borrow_mut().write_all(b"x").unwrap();
+                }
+                false
+            }
+        });
+        let ch_id = 9_999_001;
+        reactor.wait_for_shared_channel_peer(ch_id, &peer_connected, Waker::noop());
+
+        let parked = reactor
+            .react(|| Some(Duration::from_secs(10)), true)
+            .unwrap();
+
+        reactor.stop_waiting_for_shared_channel_peer(ch_id);
+        if let Some(id) = timer_id.take() {
+            reactor.remove_timer(id);
+        }
+
+        assert!(waker_ran.get(), "post-sleep poll waker did not run");
+        assert!(source.result().is_some(), "poll source did not complete");
+        assert!(
+            parked,
+            "retry pass must not downgrade Ok(true) to Ok(false)"
+        );
+        assert!(
+            reactor.sys.has_armed_latency_timer(),
+            "deferred latency timer registered during park was not armed before react returned"
+        );
+        assert!(
+            !reactor.sys.take_deferred_latency_timer(),
+            "deferred latency timer flag was left set after react returned"
+        );
+        assert!(
+            reactor.defer_next_react_recheck.get(),
+            "idle park must still set defer_next_react_recheck"
+        );
+    }
+
+    /// Regression test (fails before the fix): when a waker woken during a
+    /// `react(|| None, true)` park (matching `LocalExecutor::run`) defers a
+    /// latency timer while `latency_ring` is borrowed, the retry pass wakes
+    /// any already-due timer, consumes `latency_timer_deferred`, preserves
+    /// `Ok(true)`, and does not park a second time for a distant timer.
+    #[test]
+    fn deferred_due_latency_timer_during_park_wakes_without_reparking() {
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let source = Source::new(
+            IoRequirements::default(),
+            reader.as_raw_fd(),
+            SourceType::PollAdd,
+            None,
+            None,
+        );
+
+        let due_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let distant_id = Rc::new(Cell::new(None));
+        WAKE_ACTION.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new({
+                let reactor = Rc::clone(&reactor);
+                let due_flag = Arc::clone(&due_flag);
+                let distant_id = Rc::clone(&distant_id);
+                move || {
+                    let now = Instant::now();
+                    let due = reactor.insert_timer(now, Waker::from(due_flag));
+                    assert!(due.is_latency());
+                    let far =
+                        reactor.insert_timer(now + Duration::from_secs(10), Waker::noop().clone());
+                    assert!(far.is_latency());
+                    distant_id.set(Some(far));
+                }
+            }));
+        });
+        let _clear_action = scopeguard::guard((), |()| {
+            WAKE_ACTION.with(|cell| {
+                let _ = cell.borrow_mut().take();
+            });
+        });
+
+        source.add_waiter_single(&Waker::from(Arc::new(RunWakeAction)));
+        reactor
+            .sys
+            .poll_ready(&source, common_flags() | read_flags());
+
+        assert!(!reactor.react(|| None, false).unwrap());
+
+        let calls = Rc::new(Cell::new(0usize));
+        let writer = Rc::new(RefCell::new(writer));
+        let peer_connected: Rc<dyn Fn() -> bool> = Rc::new({
+            let calls = Rc::clone(&calls);
+            let writer = Rc::clone(&writer);
+            move || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == 2 {
+                    writer.borrow_mut().write_all(b"x").unwrap();
+                }
+                false
+            }
+        });
+        let ch_id = 9_999_002;
+        reactor.wait_for_shared_channel_peer(ch_id, &peer_connected, Waker::noop());
+
+        let parks_before = reactor.park_count.get();
+        let parked = reactor.react(|| None, true).unwrap();
+
+        reactor.stop_waiting_for_shared_channel_peer(ch_id);
+        if let Some(id) = distant_id.take() {
+            reactor.remove_timer(id);
+        }
+
+        assert!(parked, "retry pass must preserve Ok(true)");
+        assert_eq!(
+            reactor.park_count.get() - parks_before,
+            1,
+            "retry pass must not park a second time"
+        );
+        assert!(
+            due_flag.0.load(Ordering::Relaxed),
+            "already-due deferred latency timer was not woken"
+        );
+        assert!(
+            !reactor.sys.take_deferred_latency_timer(),
+            "deferred latency timer flag was left set after react returned"
+        );
+        assert!(reactor.defer_next_react_recheck.get());
+    }
+
+    /// Regression test (fails before the fix): when an armed latency timer
+    /// `T1` fires during a park while an earlier-than-slice latency timer `T2`
+    /// remains in the wheel, checking `latency_timer_fired()` before waking
+    /// `T1` ensures `T1`'s waker registering a later latency timer `T3` cannot
+    /// overwrite the fired slot and mask `T2`; the retry pass arms `T2` on the
+    /// latency ring and preserves `Ok(true)`.
+    #[test]
+    fn latency_timer_fired_during_park_rearms_next_latency_timer() {
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let t1_woken = Rc::new(Cell::new(false));
+        let t3_id = Rc::new(Cell::new(None));
+        let now = Instant::now();
+        let t2_deadline = now + Duration::from_secs(5);
+        let t3_deadline = now + Duration::from_secs(30);
+        WAKE_ACTION.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new({
+                let reactor = Rc::clone(&reactor);
+                let t1_woken = Rc::clone(&t1_woken);
+                let t3_id = Rc::clone(&t3_id);
+                move || {
+                    t1_woken.set(true);
+                    let id = reactor.insert_timer(t3_deadline, Waker::noop().clone());
+                    assert!(id.is_latency());
+                    t3_id.set(Some(id));
+                }
+            }));
+        });
+        let _clear_action = scopeguard::guard((), |()| {
+            WAKE_ACTION.with(|cell| {
+                let _ = cell.borrow_mut().take();
+            });
+        });
+
+        let t2 = reactor.insert_timer(t2_deadline, Waker::noop().clone());
+        assert!(t2.is_latency());
+
+        let calls = Rc::new(Cell::new(0usize));
+        let peer_connected: Rc<dyn Fn() -> bool> = Rc::new({
+            let reactor = Rc::clone(&reactor);
+            let calls = Rc::clone(&calls);
+            move || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == 2 {
+                    let t1_deadline = Instant::now() - Duration::from_millis(2);
+                    let t1 =
+                        reactor.insert_timer(t1_deadline, Waker::from(Arc::new(RunWakeAction)));
+                    assert!(t1.is_latency());
+                }
+                false
+            }
+        });
+        let ch_id = 9_999_003;
+        reactor.wait_for_shared_channel_peer(ch_id, &peer_connected, Waker::noop());
+
+        let parks_before = reactor.park_count.get();
+        let parked = reactor
+            .react(|| Some(Duration::from_secs(60)), true)
+            .unwrap();
+
+        reactor.stop_waiting_for_shared_channel_peer(ch_id);
+
+        assert!(parked, "retry pass must preserve Ok(true)");
+        assert_eq!(
+            reactor.park_count.get() - parks_before,
+            1,
+            "retry pass must not park a second time"
+        );
+        assert!(t1_woken.get(), "T1 did not wake during/after park");
+        assert!(
+            !reactor.sys.latency_timer_fired(),
+            "fired latency timer state was left uncleared"
+        );
+        let armed = reactor
+            .sys
+            .armed_latency_timer_deadline()
+            .expect("latency timer for T2 must be armed after retry pass");
+        let wheel_next = reactor
+            .timers
+            .borrow_mut()
+            .next_latency_expiry()
+            .expect("T2 must remain the wheel's next latency expiry");
+        assert_eq!(
+            armed, wheel_next,
+            "rearmed latency timer must match the wheel's next expiry (T2), not T3"
+        );
+        assert!(
+            armed <= t2_deadline,
+            "rearmed latency timer ({armed:?}) must not overshoot T2 ({t2_deadline:?}); T3 is \
+             {t3_deadline:?}"
+        );
+
+        reactor.remove_timer(t2);
+        if let Some(id) = t3_id.take() {
+            reactor.remove_timer(id);
+        }
     }
 }

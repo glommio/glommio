@@ -6,7 +6,7 @@
 use crate::{
     io::{BufferedFile, ScheduledSource},
     reactor::Reactor,
-    sys::{IoBuffer, Source, Statx},
+    sys::{IoBuffer, Source},
 };
 use futures_lite::{
     io::{AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite, SeekFrom},
@@ -14,7 +14,6 @@ use futures_lite::{
 };
 use pin_project_lite::pin_project;
 use std::{
-    convert::TryInto,
     io,
     os::unix::io::AsRawFd,
     pin::Pin,
@@ -580,8 +579,7 @@ macro_rules! do_seek {
                     if let Some(Err(err)) = source.result() {
                         return Poll::Ready(Err(err));
                     }
-                    let stype = source.extract_source_type();
-                    let stat_buf: Statx = stype.try_into().unwrap();
+                    let stat_buf = source.extract_statx().unwrap();
                     stat_buf.stx_size.checked_add_signed(delta)
                 }
             },

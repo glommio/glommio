@@ -62,18 +62,19 @@ macro_rules! block_property {
     };
 }
 
+/// Reads a signed integer attribute from `path`, trimming surrounding
+/// whitespace and mapping parse failures to [`io::ErrorKind::InvalidData`].
 fn read_int(path: &Path) -> io::Result<isize> {
     let data = read_to_string(path)?;
-    let contents = data.trim_matches('\n');
-    Ok(contents.parse::<isize>().unwrap())
+    data.trim()
+        .parse::<isize>()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+/// Reads an optional signed integer attribute from `path`, returning `None`
+/// if the file is missing, unreadable, or malformed.
 fn read_int_opt(path: &Path) -> Option<isize> {
-    match read_int(path) {
-        Ok(v) => Some(v),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => None,
-    }
+    read_int(path).ok()
 }
 
 /// Walk up from `dev_dir` until we find a dir with `queue/rotational`.
@@ -932,5 +933,172 @@ mod test {
                 );
             }
         }
+    }
+
+    /// A throwaway directory cleaned up on drop for testing `read_int` and
+    /// `read_int_opt` against arbitrary sysfs attribute bytes.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "glommio-sysfs-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            TempDir(path)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).expect("write temp file");
+            path
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Returns malformed UTF-8 attribute inputs that must fail parsing with
+    /// `InvalidData` rather than panicking.
+    fn malformed_int_cases() -> Vec<(&'static str, String)> {
+        vec![
+            ("empty", String::new()),
+            ("none_nl", "none\n".to_string()),
+            ("none", "none".to_string()),
+            ("spaces", "   ".to_string()),
+            ("newline", "\n".to_string()),
+            ("crlf", "\r\n".to_string()),
+            ("mixed_ws", " \t\r\n ".to_string()),
+            ("non_ascii_word", "é\n".to_string()),
+            ("non_ascii_digits", "１２３\n".to_string()),
+            ("non_ascii_suffix", "42🦀\n".to_string()),
+            ("embedded_nul", "42\0\n".to_string()),
+            ("trailing_garbage", "42abc\n".to_string()),
+            ("float", "1.5\n".to_string()),
+            ("pos_overflow", format!("{}\n", isize::MAX as i128 + 1)),
+            ("neg_overflow", format!("{}\n", isize::MIN as i128 - 1)),
+        ]
+    }
+
+    /// Regression test: `read_int` panicked via `.unwrap()` on unmodified
+    /// `main` for empty, non-integer, whitespace-only, non-ASCII, and
+    /// overflowing sysfs attributes instead of returning `InvalidData`.
+    #[test]
+    fn read_int_rejects_malformed_inputs() {
+        let dir = TempDir::new();
+        for (name, contents) in malformed_int_cases() {
+            let path = dir.write(name, contents.as_bytes());
+            match read_int(&path) {
+                Ok(v) => panic!("expected InvalidData for {name} ({contents:?}), got Ok({v})"),
+                Err(err) => assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData,
+                    "unexpected error kind for {name} ({contents:?}): {err:?}"
+                ),
+            }
+        }
+    }
+
+    /// Regression test: `read_int_opt` panicked via `read_int`'s `.unwrap()` on
+    /// unmodified `main` for malformed sysfs attributes instead of returning
+    /// `None`.
+    #[test]
+    fn read_int_opt_returns_none_on_malformed_inputs() {
+        let dir = TempDir::new();
+        for (name, contents) in malformed_int_cases() {
+            let path = dir.write(name, contents.as_bytes());
+            assert_eq!(
+                read_int_opt(&path),
+                None,
+                "expected None for {name} ({contents:?})"
+            );
+        }
+    }
+
+    /// Design guard: invalid UTF-8 bytes in a sysfs file are rejected by
+    /// `std::fs::read_to_string` with `ErrorKind::InvalidData`, and
+    /// `read_int_opt` maps that error to `None`.
+    #[test]
+    fn read_int_rejects_non_utf8_bytes() {
+        let dir = TempDir::new();
+        let cases: [(&str, &[u8]); 2] = [
+            ("raw_invalid", &[0xff, 0xfe]),
+            ("digits_then_invalid", &[b'4', b'2', 0xff, b'\n']),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.write(name, bytes);
+            match read_int(&path) {
+                Ok(v) => panic!("expected InvalidData for {name}, got Ok({v})"),
+                Err(err) => assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData,
+                    "unexpected error kind for {name}: {err:?}"
+                ),
+            }
+            assert_eq!(read_int_opt(&path), None, "expected None for {name}");
+        }
+    }
+
+    /// Regression test for leading/trailing whitespace and `\r\n` line endings
+    /// (which previously panicked because only `'\n'` was stripped) and design
+    /// guard for positive, negative, zero, and boundary `isize` values.
+    #[test]
+    fn read_int_parses_valid_values() {
+        let dir = TempDir::new();
+        let cases = [
+            ("pos_nl", "42\n".to_string(), 42),
+            ("pos_plain", "42".to_string(), 42),
+            ("pos_plus", "+42\n".to_string(), 42),
+            ("zero", "0\n".to_string(), 0),
+            ("neg_zero", "-0\n".to_string(), 0),
+            ("neg", "-1\n".to_string(), -1),
+            ("neg_multi", "-12345\n".to_string(), -12345),
+            ("isize_max", format!("{}\n", isize::MAX), isize::MAX),
+            ("isize_min", format!("{}\n", isize::MIN), isize::MIN),
+            ("leading_ws", "  42\n".to_string(), 42),
+            ("trailing_ws", "42  \n".to_string(), 42),
+            ("tabs_and_spaces", "\t 42 \t\n".to_string(), 42),
+            ("crlf_pos", "42\r\n".to_string(), 42),
+            ("crlf_neg", "-7\r\n".to_string(), -7),
+            ("crlf_zero", "0\r\n".to_string(), 0),
+            ("mixed_ws_neg", " \r\n\t -99 \t\r\n ".to_string(), -99),
+        ];
+        for (name, contents, expected) in cases {
+            let path = dir.write(name, contents.as_bytes());
+            assert_eq!(
+                read_int(&path).unwrap(),
+                expected,
+                "read_int mismatch for {name} ({contents:?})"
+            );
+            assert_eq!(
+                read_int_opt(&path),
+                Some(expected),
+                "read_int_opt mismatch for {name} ({contents:?})"
+            );
+        }
+    }
+
+    /// Design guard: missing files return `ErrorKind::NotFound` from `read_int`
+    /// and `None` from `read_int_opt`.
+    #[test]
+    fn read_int_missing_file() {
+        let dir = TempDir::new();
+        let path = dir.path("does_not_exist");
+        let err = read_int(&path).expect_err("missing file must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(read_int_opt(&path), None);
     }
 }

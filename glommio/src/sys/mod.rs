@@ -546,39 +546,6 @@ pub struct StatxTimestamp {
     pub __statx_timestamp_pad1: [i32; 1],
 }
 
-/// Uninitialised storage for a peer address, filled in by `accept`.
-pub struct SockAddrStorage {
-    storage: std::mem::MaybeUninit<nix::sys::socket::sockaddr_storage>,
-    len: libc::socklen_t,
-}
-
-impl fmt::Debug for SockAddrStorage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SockAddrStorage")
-            .field("len", &self.len)
-            .finish()
-    }
-}
-
-impl SockAddrStorage {
-    pub fn uninit() -> Self {
-        SockAddrStorage {
-            storage: std::mem::MaybeUninit::uninit(),
-            len: std::mem::size_of::<nix::sys::socket::sockaddr_storage>() as libc::socklen_t,
-        }
-    }
-
-    /// Address and length pointers for handing to the kernel. It writes both,
-    /// so they must stay valid until the completion is reaped -- which the
-    /// `Source` owning this storage is what guarantees.
-    pub(crate) fn as_raw_parts(&mut self) -> (*mut libc::sockaddr, *mut libc::socklen_t) {
-        (
-            self.storage.as_mut_ptr() as *mut libc::sockaddr,
-            &mut self.len as *mut libc::socklen_t,
-        )
-    }
-}
-
 /// The kernel's `struct __kernel_timespec`, laid out the same as
 /// `io_uring::types::Timespec` so the submission path can pass a pointer to
 /// one without copying it.

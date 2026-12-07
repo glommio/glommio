@@ -2933,7 +2933,7 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     ("queue.rs", "pub fn maybe_activate(", 0xe6e001e5bde5a7f7),
     ("queue.rs", "pub fn push_runnable(", 0xce80e5600ec5669a),
     ("mod.rs", "fn run_task_queues(", 0xcea9ef204cb3ab20),
-    ("mod.rs", "fn run_one_task_queue(", 0x8f220c3f37579e4a),
+    ("mod.rs", "fn run_one_task_queue(", 0x7620143c45f54475),
     (
         "mod.rs",
         "pub(crate) fn finish_task_queue_run(",
@@ -2943,7 +2943,7 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     (
         "context.rs",
         "pub(crate) fn with_cleanup<T>(",
-        0xcced6bdc0c4583f3,
+        0x25ba0a0159d91332,
     ),
     (
         "context.rs",

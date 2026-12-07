@@ -29,12 +29,13 @@ use crate::{
     },
     task::{DefaultHooks, ForeignWake},
     time::{Clock, NanosInstant},
-    Shares,
+    Shares, SharesManager,
 };
 
 #[derive(Debug, Default)]
 struct MockClock {
     now_ns: Cell<u64>,
+    panic_on_now: Cell<bool>,
 }
 
 impl MockClock {
@@ -48,6 +49,9 @@ impl Clock for MockClock {
     type Instant = NanosInstant;
 
     fn now(&self) -> Self::Instant {
+        if self.panic_on_now.replace(false) {
+            panic!("mock clock panic");
+        }
         NanosInstant::from_nanos(self.now_ns.get())
     }
 }
@@ -57,6 +61,9 @@ struct MockState {
     clock: MockClock,
     preempt: Cell<bool>,
     latency_queues_exist: Cell<bool>,
+    query_stats_on_latency_notify: Cell<bool>,
+    panic_on_enter_queue: Cell<bool>,
+    restore_queue_calls: Cell<usize>,
     tightened_latency: Cell<Option<Duration>>,
     active_queue_ctx: Cell<(TaskQueueHandle, Latency)>,
     pending_wakes: RefCell<VecDeque<Waker>>,
@@ -80,6 +87,9 @@ impl MockBackend {
                 clock: MockClock::default(),
                 preempt: Cell::new(false),
                 latency_queues_exist: Cell::new(false),
+                query_stats_on_latency_notify: Cell::new(false),
+                panic_on_enter_queue: Cell::new(false),
+                restore_queue_calls: Cell::new(0),
                 tightened_latency: Cell::new(None),
                 active_queue_ctx: Cell::new((TaskQueueHandle::default(), Latency::NotImportant)),
                 pending_wakes: RefCell::new(VecDeque::new()),
@@ -202,6 +212,11 @@ impl ExecutorBackend for MockBackend {
 
     fn inform_latency_queues(&self, exist: bool) {
         self.state.latency_queues_exist.set(exist);
+        if self.state.query_stats_on_latency_notify.get() {
+            CoreContext::<MockBackend>::try_with_current(|ctx| {
+                let _ = ctx.executor_stats();
+            });
+        }
     }
 
     fn tighten_preempt_timer(&self, latency: Duration) {
@@ -209,10 +224,16 @@ impl ExecutorBackend for MockBackend {
     }
 
     fn enter_queue(&self, handle: TaskQueueHandle, latency: Latency) -> Self::QueueContext {
+        if self.state.panic_on_enter_queue.replace(false) {
+            panic!("mock enter_queue panic");
+        }
         self.state.active_queue_ctx.replace((handle, latency))
     }
 
     fn restore_queue(&self, prev: Self::QueueContext) {
+        self.state
+            .restore_queue_calls
+            .set(self.state.restore_queue_calls.get() + 1);
         self.state.active_queue_ctx.set(prev);
     }
 
@@ -445,4 +466,128 @@ fn core_executor_rejects_nested_run_and_restores_slot_on_unwind() {
         assert_eq!(CoreContext::<MockBackend>::current_id(), Some(outer_id));
     });
     assert_eq!(CoreContext::<MockBackend>::current_id(), None);
+}
+
+#[test]
+fn inform_latency_queues_runs_without_holding_queue_borrow() {
+    let backend = MockBackend::new();
+    backend.state.query_stats_on_latency_notify.set(true);
+    let ex = CoreExecutor::new(
+        ExecutorId::allocate(),
+        Duration::from_millis(100),
+        None,
+        backend,
+    );
+
+    ex.run(async {
+        let tq = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.create_task_queue(
+                Shares::Static(1000),
+                Latency::Matters(Duration::from_millis(5)),
+                "lat",
+            )
+        });
+        CoreContext::<MockBackend>::with_current(|ctx| ctx.remove_task_queue(tq)).unwrap();
+    });
+}
+
+#[test]
+fn initial_shares_adjustment_interval_starts_after_first_sample() {
+    struct SlowShares {
+        state: Rc<MockState>,
+        calls: Cell<usize>,
+    }
+
+    impl SharesManager for SlowShares {
+        fn shares(&self) -> usize {
+            self.calls.set(self.calls.get() + 1);
+            self.state.clock.advance(Duration::from_millis(300));
+            500
+        }
+
+        fn adjustment_period(&self) -> Duration {
+            Duration::from_millis(250)
+        }
+    }
+
+    let backend = MockBackend::new();
+    let shares = Rc::new(SlowShares {
+        state: Rc::clone(&backend.state),
+        calls: Cell::new(0),
+    });
+    let ex = CoreExecutor::new(
+        ExecutorId::allocate(),
+        Duration::from_millis(100),
+        None,
+        backend,
+    );
+    let tq = ex.create_task_queue(
+        Shares::Dynamic(shares.clone()),
+        Latency::NotImportant,
+        "slow",
+    );
+    assert_eq!(shares.calls.get(), 1);
+
+    let out = ex.run(async {
+        CoreContext::<MockBackend>::with_current(|ctx| ctx.spawn_into(async { 7usize }, tq))
+            .unwrap()
+            .await
+    });
+    assert_eq!(out, 7);
+    assert_eq!(
+        shares.calls.get(),
+        1,
+        "initial shares weight must hold for the full adjustment period after sampling"
+    );
+}
+
+#[test]
+fn enter_queue_panic_in_with_cleanup_restores_scheduler_state() {
+    let backend = MockBackend::new();
+    let state = Rc::clone(&backend.state);
+    let ex = CoreExecutor::new(
+        ExecutorId::allocate(),
+        Duration::from_millis(100),
+        None,
+        backend,
+    );
+
+    state.panic_on_enter_queue.set(true);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        ex.context().with_cleanup(None, || {});
+    }));
+    assert!(res.is_err());
+    assert_eq!(state.restore_queue_calls.get(), 0);
+    assert!(ex.context().queues().borrow().active_executing.is_none());
+    assert_eq!(ex.run(async { 9usize }), 9);
+}
+
+#[test]
+fn clock_panic_in_run_one_task_queue_leaves_queue_schedulable() {
+    let backend = MockBackend::new();
+    let state = Rc::clone(&backend.state);
+    let ex = CoreExecutor::new(
+        ExecutorId::allocate(),
+        Duration::from_millis(100),
+        None,
+        backend,
+    );
+
+    let pending_task = ex
+        .spawn_into(async { 42usize }, TaskQueueHandle::default())
+        .unwrap();
+    state.clock.panic_on_now.set(true);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        ex.context().enter(|| {
+            let _ = crate::executor::internal::executor_run_task_queues_idle(&ex);
+        });
+    }));
+    assert!(res.is_err());
+    {
+        let queues = ex.context().queues().borrow();
+        assert!(!queues.in_slice);
+        assert!(queues.active_executing.is_none());
+        assert_eq!(queues.active_executors.len(), 1);
+    }
+    assert_eq!(ex.run(pending_task), 42);
 }

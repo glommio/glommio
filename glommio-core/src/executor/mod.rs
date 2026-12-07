@@ -472,6 +472,10 @@ pub trait ExecutorBackend: Sized + 'static {
 
     /// Invoked after closing any open preempted window and immediately before
     /// the idle-park emptiness check and blocking [`Self::react`].
+    ///
+    /// Implementations must not enqueue local tasks onto this executor inside
+    /// `before_park`; doing so violates the empty-heap precondition checked
+    /// immediately before blocking `react`.
     #[inline(always)]
     fn before_park(&self) {}
 
@@ -574,19 +578,19 @@ impl<B: ExecutorBackend> CoreExecutor<B> {
         let tasks = Rc::new(CoreTaskRegistry::new(WeakCoreContext::new(
             id, &queues, &backend,
         )));
-        let now = backend.clock().now();
-        queues.borrow_mut().available_executors.insert(
-            0,
-            TaskQueue::new(
-                TaskQueueHandle::default(),
-                "default",
-                Shares::Static(1000),
-                Latency::NotImportant,
-                id,
-                &tasks,
-                now,
-            ),
+        let default_queue = TaskQueue::new(
+            TaskQueueHandle::default(),
+            "default",
+            Shares::Static(1000),
+            Latency::NotImportant,
+            id,
+            &tasks,
+            backend.clock(),
         );
+        queues
+            .borrow_mut()
+            .available_executors
+            .insert(0, default_queue);
         Self {
             context: CoreContext {
                 queues,
@@ -718,21 +722,26 @@ impl<B: ExecutorBackend> CoreExecutor<B> {
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     fn run_one_task_queue(&self, ran_in_round: bool) -> bool {
-        let mut tq = self.context.queues.borrow_mut();
-        let candidate = tq.active_executors.pop();
-        tq.stats.scheduler_runs += 1;
-
-        if candidate.is_none() {
-            return false;
+        {
+            let mut tq = self.context.queues.borrow_mut();
+            tq.stats.scheduler_runs += 1;
+            if tq.active_executors.is_empty() {
+                return false;
+            }
         }
 
-        let queue = candidate.unwrap();
-        tq.active_executing = Some(queue.clone());
-        tq.in_slice = true;
-        let least_vruntime = tq.default_vruntime;
-        drop(tq);
-
         let time = self.context.backend.clock().now();
+
+        let (queue, least_vruntime) = {
+            let mut tq = self.context.queues.borrow_mut();
+            let Some(queue) = tq.active_executors.pop() else {
+                return false;
+            };
+            tq.active_executing = Some(queue.clone());
+            tq.in_slice = true;
+            (queue, tq.default_vruntime)
+        };
+
         let mut run = scopeguard::guard(
             (queue, 0u64, None, false),
             |(queue, tasks_executed, preempted, completed)| {

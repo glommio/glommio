@@ -24,7 +24,6 @@ use crate::{
         WeakExecutorBackend,
     },
     task::TaskRegistry,
-    time::Clock,
     Shares,
 };
 
@@ -236,8 +235,7 @@ impl<B: ExecutorBackend> CoreContext<B> {
                 }
                 (previous, owner)
             };
-            let previous_queue_ctx = self.backend.enter_queue(handle, latency);
-            defer! {
+            let mut restore = scopeguard::guard(None::<B::QueueContext>, |previous_queue_ctx| {
                 if !was_active && self.tasks.is_shutting_down() {
                     self.finish_shutdown();
                 }
@@ -246,9 +244,12 @@ impl<B: ExecutorBackend> CoreContext<B> {
                     queues.slice_owner = owner;
                     mem::replace(&mut queues.active_executing, previous)
                 };
-                self.backend.restore_queue(previous_queue_ctx);
+                if let Some(previous_queue_ctx) = previous_queue_ctx {
+                    self.backend.restore_queue(previous_queue_ctx);
+                }
                 drop(current);
-            }
+            });
+            *restore = Some(self.backend.enter_queue(handle, latency));
             f()
         })
     }
@@ -385,15 +386,16 @@ impl<B: ExecutorBackend> CoreContext<B> {
             latency,
             self.id,
             &self.tasks,
-            self.backend.clock().now(),
+            self.backend.clock(),
         );
 
-        let mut queues = self.queues.borrow_mut();
-        queues.available_executors.insert(index, tq);
-        queues.add_latency(latency);
-        self.backend
-            .inform_latency_queues(queues.latency_queues_exist());
-        drop(queues);
+        let latency_queues_exist = {
+            let mut queues = self.queues.borrow_mut();
+            queues.available_executors.insert(index, tq);
+            queues.add_latency(latency);
+            queues.latency_queues_exist()
+        };
+        self.backend.inform_latency_queues(latency_queues_exist);
         if let Latency::Matters(latency) = latency {
             self.backend.tighten_preempt_timer(latency);
         }
@@ -411,7 +413,7 @@ impl<B: ExecutorBackend> CoreContext<B> {
         if handle == TaskQueueHandle::default() {
             return Err(QueueErrorKind::StillActive);
         }
-        let removed = {
+        let (removed, latency_queues_exist) = {
             let mut queues = self.queues.borrow_mut();
             if queues
                 .active_executing
@@ -430,10 +432,10 @@ impl<B: ExecutorBackend> CoreContext<B> {
             }
             let removed = entry.remove();
             queues.remove_latency(removed.borrow().latency);
-            self.backend
-                .inform_latency_queues(queues.latency_queues_exist());
-            removed
+            let latency_queues_exist = queues.latency_queues_exist();
+            (removed, latency_queues_exist)
         };
+        self.backend.inform_latency_queues(latency_queues_exist);
         drop(removed);
         Ok(())
     }

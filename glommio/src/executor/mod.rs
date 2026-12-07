@@ -3017,7 +3017,7 @@ mod test {
             Latency::NotImportant,
             0,
             ex.task_registry(),
-            Instant::now(),
+            &glommio_core::time::StdClock,
         );
         let two_hours = Duration::from_secs(2 * 3600);
         assert_eq!(
@@ -3032,7 +3032,7 @@ mod test {
             Latency::NotImportant,
             0,
             ex.task_registry(),
-            Instant::now(),
+            &glommio_core::time::StdClock,
         );
         assert_eq!(
             queue.borrow_mut().account_vruntime(Duration::MAX),
@@ -3053,7 +3053,7 @@ mod test {
             Latency::NotImportant,
             0,
             ex.task_registry(),
-            Instant::now(),
+            &glommio_core::time::StdClock,
         );
         let mut queues = ExecutorQueues::new(Duration::from_millis(20), None);
         queues.default_vruntime = u64::MAX;

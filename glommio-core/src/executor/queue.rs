@@ -99,6 +99,11 @@ impl<B: ExecutorBackend> TaskQueue<B> {
     }
 
     /// Creates a new task queue registered under `index`.
+    ///
+    /// Reads `clock.now()` after taking the initial `shares` sample so the
+    /// first adjustment interval starts once the initial weight has been
+    /// computed rather than before a potentially slow `SharesManager::shares()`
+    /// call.
     pub fn new<S>(
         index: TaskQueueHandle,
         name: S,
@@ -106,22 +111,24 @@ impl<B: ExecutorBackend> TaskQueue<B> {
         latency: Latency,
         owner_id: usize,
         registry: &Rc<CoreTaskRegistry<B>>,
-        now: <B::Clock as Clock>::Instant,
+        clock: &B::Clock,
     ) -> Rc<RefCell<Self>>
     where
         S: Into<String>,
     {
+        let reciprocal = reciprocal_shares(&shares);
+        let last_adjustment = clock.now();
         Rc::new(RefCell::new(TaskQueue {
             scheduler: Rc::new(multitask::Scheduler::new(owner_id, registry)),
             runnables: VecDeque::new(),
             active: false,
-            stats: TaskQueueStats::new(index, reciprocal_shares(&shares)),
+            stats: TaskQueueStats::new(index, reciprocal),
             shares,
             vruntime: 0,
             entry: 0,
             latency,
             name: name.into(),
-            last_adjustment: now,
+            last_adjustment,
             yielded: false,
         }))
     }

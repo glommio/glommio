@@ -246,17 +246,17 @@ impl StallDetector {
     }
 
     pub(crate) fn enter_task_queue(
-        &self,
+        self: &std::rc::Rc<Self>,
         queue_handle: TaskQueueHandle,
         queue_name: String,
         start: Instant,
         max_expected_runtime: Duration,
-    ) -> Option<StallDetectorGuard<'_>> {
+    ) -> Option<StallDetectorGuard> {
         self.stall_handler
             .threshold(queue_handle, max_expected_runtime)
             .map(|threshold| {
                 StallDetectorGuard::new(
-                    self,
+                    std::rc::Rc::clone(self),
                     queue_handle,
                     queue_name,
                     start,
@@ -309,17 +309,17 @@ impl Drop for StallDetector {
 
 /// A signal can land after its guard has dropped, so each guard discards frames
 /// left from before it started and reports only a queue that ran over budget.
-pub(crate) struct StallDetectorGuard<'detector> {
-    detector: &'detector StallDetector,
+pub(crate) struct StallDetectorGuard {
+    detector: std::rc::Rc<StallDetector>,
     queue_handle: TaskQueueHandle,
     queue_name: String,
     start: Instant,
     threshold: Duration,
 }
 
-impl<'detector> StallDetectorGuard<'detector> {
+impl StallDetectorGuard {
     fn new(
-        detector: &'detector StallDetector,
+        detector: std::rc::Rc<StallDetector>,
         queue_handle: TaskQueueHandle,
         queue_name: String,
         start: Instant,
@@ -339,7 +339,7 @@ impl<'detector> StallDetectorGuard<'detector> {
     }
 }
 
-impl Drop for StallDetectorGuard<'_> {
+impl Drop for StallDetectorGuard {
     fn drop(&mut self) {
         let _ = self.detector.disarm();
 
@@ -592,13 +592,13 @@ mod test {
     /// Frames from a signal outside any guard do not reach the next guard.
     fn guard_starts_without_frames_from_an_earlier_signal() {
         let handler = TestHandler::new(nix::libc::SIGUSR2 as u8);
-        let detector = StallDetector::new(0, Box::new(handler)).unwrap();
+        let detector = std::rc::Rc::new(StallDetector::new(0, Box::new(handler)).unwrap());
         assert_eq!(unsafe { nix::libc::raise(nix::libc::SIGUSR2) }, 0);
         assert!(!detector.rx.is_empty());
 
         let guard = detector
             .enter_task_queue(
-                TaskQueueHandle { index: 0 },
+                TaskQueueHandle::default(),
                 "queue".into(),
                 Instant::now(),
                 Duration::from_secs(1),

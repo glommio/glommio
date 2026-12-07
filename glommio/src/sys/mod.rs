@@ -170,24 +170,28 @@ use std::{convert::TryFrom, ops::Deref};
 
 #[derive(Debug, Default)]
 pub(crate) struct ReactorGlobalState {
-    idgen: usize,
     /// `reactor_id` -> notifier
     sleep_notifiers: AHashMap<usize, std::sync::Weak<SleepNotifier>>,
 }
 
 impl ReactorGlobalState {
-    /// Note how the id starts from 1. 0 means "no notifier present"
-    fn new_local_state(&mut self) -> io::Result<Arc<SleepNotifier>> {
-        self.idgen += 1;
-        let id = self.idgen;
-        if id == 0 || id == usize::MAX {
-            return Err(GlommioError::<()>::ExecutorError(ExecutorErrorKind::InvalidId(id)).into());
-        }
+    /// Allocates a globally unique [`glommio_core::executor::ExecutorId`]
+    /// (starting at `1`, excluding `0` and `usize::MAX`) and registers a
+    /// matching [`SleepNotifier`].
+    fn new_local_state(
+        &mut self,
+    ) -> io::Result<(glommio_core::executor::ExecutorId, Arc<SleepNotifier>)> {
+        let executor_id = glommio_core::executor::ExecutorId::try_allocate().ok_or_else(|| {
+            io::Error::from(GlommioError::<()>::ExecutorError(
+                ExecutorErrorKind::InvalidId(usize::MAX),
+            ))
+        })?;
+        let id = executor_id.as_usize();
 
         let notifier = SleepNotifier::new(id)?;
         let res = self.sleep_notifiers.insert(id, Arc::downgrade(&notifier));
         assert!(res.is_none());
-        Ok(notifier)
+        Ok((executor_id, notifier))
     }
 }
 
@@ -262,9 +266,15 @@ lazy_static! {
     static ref REACTOR_DISCONNECTED: Arc<SleepNotifier> = SleepNotifier::new(usize::MAX).unwrap();
 }
 
-pub(super) fn new_sleep_notifier() -> io::Result<Arc<SleepNotifier>> {
+pub(super) fn new_sleep_notifier_with_id(
+) -> io::Result<(glommio_core::executor::ExecutorId, Arc<SleepNotifier>)> {
     let mut state = REACTOR_GLOBAL_STATE.write().unwrap();
     state.new_local_state()
+}
+
+#[cfg(test)]
+pub(super) fn new_sleep_notifier() -> io::Result<Arc<SleepNotifier>> {
+    new_sleep_notifier_with_id().map(|(_, notifier)| notifier)
 }
 
 pub(crate) fn get_sleep_notifier_for(id: usize) -> Option<Arc<SleepNotifier>> {

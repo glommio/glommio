@@ -1,74 +1,215 @@
+//! Unless explicitly stated otherwise all files in this repository are licensed
+//! under the MIT/Apache-2.0 License, at your convenience.
+//!
+//! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
+//!
 //! Executor resources retained while a task destructor can release its owner.
 
-use std::{
-    cell::RefCell,
-    collections::hash_map::Entry,
-    future::Future,
+use alloc::{
+    boxed::Box,
+    collections::btree_map::Entry,
     rc::{Rc, Weak},
+    string::String,
 };
+use core::{cell::RefCell, fmt, future::Future, mem, ops::Deref, pin::Pin};
+
+use scopeguard::defer;
 
 use crate::{
-    net::dns::LazyDnsResolver, task::registry::TaskRegistry, GlommioError, IoRequirements, Latency,
-    Reactor, Shares,
+    error::QueueErrorKind,
+    executor::{
+        multitask,
+        queue::{ExecutorQueues, TaskQueue},
+        ExecutorBackend, ExecutorStats, Latency, LocalContextSlot, TaskQueueHandle, TaskQueueStats,
+        WeakExecutorBackend,
+    },
+    task::TaskRegistry,
+    time::Clock,
+    Shares,
 };
 
-use super::{
-    multitask, ExecutorQueues, Result, TaskQueue, TaskQueueHandle, UnobservedPanic, LOCAL_EX,
-};
-
-/// Shared resources used by the executor and retained independently during cleanup.
-#[derive(Debug)]
-pub(crate) struct ExecutorContext {
-    pub(super) queues: Rc<RefCell<ExecutorQueues>>,
-    pub(super) tasks: Rc<TaskRegistry>,
-    pub(super) id: usize,
-    pub(super) reactor: Rc<Reactor>,
-    pub(super) dns: RefCell<LazyDnsResolver>,
-    /// What a blocking closure's panic does when nobody awaits it.
-    pub(super) on_unobserved_panic: UnobservedPanic,
+/// Pinned task registry holding a weak reference back to its owning executor's
+/// context so tasks destroyed outside the executor can recover cleanup context.
+pub struct CoreTaskRegistry<B: ExecutorBackend> {
+    inner: Pin<Box<TaskRegistry<WeakCoreContext<B>>>>,
 }
 
-impl ExecutorContext {
-    pub(super) fn id(&self) -> usize {
-        self.id
+impl<B: ExecutorBackend> fmt::Debug for CoreTaskRegistry<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreTaskRegistry")
+            .field("shutting_down", &self.inner.is_shutting_down())
+            .field("cleanup_active", &self.inner.cleanup_active.get())
+            .finish_non_exhaustive()
     }
+}
 
-    #[inline(always)]
-    pub(super) fn need_preempt(&self) -> bool {
-        self.reactor.need_preempt()
-    }
-
-    /// Restores the previous context on both normal return and unwinding.
-    pub(super) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.set(self, f);
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        unsafe {
-            let previous = LOCAL_EX;
-            defer!(LOCAL_EX = previous);
-            LOCAL_EX = self as *const Self;
-            f()
+impl<B: ExecutorBackend> CoreTaskRegistry<B> {
+    /// Creates a new pinned task registry carrying `context`.
+    pub fn new(context: WeakCoreContext<B>) -> Self {
+        Self {
+            inner: Box::pin(TaskRegistry::new(context)),
         }
     }
 
-    /// The default queue, which `init` creates and `remove_task_queue`
+    /// Returns a pinned reference to the underlying [`TaskRegistry`].
+    #[inline]
+    pub fn as_core(&self) -> Pin<&TaskRegistry<WeakCoreContext<B>>> {
+        self.inner.as_ref()
+    }
+
+    /// Upgrades the stored weak context into a live [`CoreContext`] when the
+    /// owning executor's queues and backend are still alive.
+    pub fn context(self: &Rc<Self>) -> Option<CoreContext<B>> {
+        self.inner.context().upgrade(self)
+    }
+}
+
+impl<B: ExecutorBackend> Deref for CoreTaskRegistry<B> {
+    type Target = TaskRegistry<WeakCoreContext<B>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+struct Reset<B: ExecutorBackend> {
+    previous: *const CoreContext<B>,
+}
+
+impl<B: ExecutorBackend> Drop for Reset<B> {
+    /// # Safety
+    /// Internal invariant: restores the exact pointer previously saved by
+    /// [`CoreContext::enter`] on the same thread/core.
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            B::Slot::swap_current_ptr(self.previous);
+        }
+    }
+}
+
+/// Shared resources used by the executor and retained independently during cleanup.
+pub struct CoreContext<B: ExecutorBackend> {
+    pub(crate) queues: Rc<RefCell<ExecutorQueues<B>>>,
+    pub(crate) tasks: Rc<CoreTaskRegistry<B>>,
+    pub(crate) id: usize,
+    pub(crate) backend: B,
+}
+
+impl<B: ExecutorBackend> fmt::Debug for CoreContext<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreContext")
+            .field("id", &self.id)
+            .field("queues", &self.queues)
+            .field("tasks", &self.tasks)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: ExecutorBackend> CoreContext<B> {
+    /// Returns this executor's numeric identifier.
+    #[inline(always)]
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Returns a reference to the platform backend.
+    #[inline(always)]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Returns the shared scheduler queue state (for backend and white-box tests).
+    #[inline(always)]
+    pub(crate) fn queues(&self) -> &Rc<RefCell<ExecutorQueues<B>>> {
+        &self.queues
+    }
+
+    /// Returns this executor's pinned task registry.
+    #[inline(always)]
+    pub(crate) fn tasks(&self) -> &Rc<CoreTaskRegistry<B>> {
+        &self.tasks
+    }
+
+    /// Returns whether the backend signals that the current slice should yield.
+    #[inline(always)]
+    pub fn need_preempt(&self) -> bool {
+        self.backend.need_preempt()
+    }
+
+    /// Returns whether a task queue slice is known to be running right now,
+    /// returning `false` if the queue cell is currently borrowed.
+    #[inline(always)]
+    pub fn in_slice_try(&self) -> bool {
+        self.queues.try_borrow().is_ok_and(|queues| queues.in_slice)
+    }
+
+    /// Installs `self` into `B::Slot` for the duration of `f`, restoring the
+    /// previous context on both normal return and unwinding.
+    ///
+    /// # Safety
+    /// Internal invariant: `self` remains borrowed and immovable on the caller's
+    /// stack frame until `_reset` restores the previous slot pointer.
+    #[inline(always)]
+    pub(crate) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        let previous = unsafe { B::Slot::swap_current_ptr(self as *const Self) };
+        let _reset = Reset::<B> { previous };
+        f()
+    }
+
+    /// Calls `f` with the installed context, if any, using a single slot read.
+    ///
+    /// # Safety
+    /// Internal invariant: any non-null pointer in `B::Slot` was installed by
+    /// `Self::enter`, whose `&Self` borrow outlives the entire execution of
+    /// `f`, and `f`'s argument lifetime cannot escape through `T`.
+    #[inline(always)]
+    pub fn with_optional<T>(f: impl FnOnce(Option<&Self>) -> T) -> T {
+        unsafe { f(B::Slot::current_ptr().as_ref()) }
+    }
+
+    /// Calls `f` if an executor context is currently installed on this core.
+    #[inline(always)]
+    pub fn try_with_current<T>(f: impl FnOnce(&Self) -> T) -> Option<T> {
+        Self::with_optional(|ctx| ctx.map(f))
+    }
+
+    /// Calls `f` with the installed executor context, panicking if none is active.
+    #[inline(always)]
+    pub fn with_current<T>(f: impl FnOnce(&Self) -> T) -> T {
+        Self::try_with_current(f).expect("cannot access the executor outside LocalExecutor::run")
+    }
+
+    /// Returns the ID of the executor currently active on this core, if any.
+    #[inline(always)]
+    pub fn current_id() -> Option<usize> {
+        Self::try_with_current(Self::id)
+    }
+
+    /// Returns whether an executor context is currently installed in `B::Slot`.
+    #[inline(always)]
+    pub fn is_slot_set() -> bool {
+        !B::Slot::current_ptr().is_null()
+    }
+
+    /// The default queue, which initialization creates and `remove_task_queue`
     /// refuses to remove, so it is there for the executor's whole life.
-    fn cleanup_queue(&self) -> Rc<RefCell<TaskQueue>> {
+    fn cleanup_queue(&self) -> Rc<RefCell<TaskQueue<B>>> {
         self.queues
             .borrow()
             .available_executors
-            .get(&TaskQueueHandle::default().index)
+            .get(&TaskQueueHandle::default().index())
             .cloned()
             .expect("the default task queue is never removed")
     }
 
-    /// Provides queue and I/O context without retaining the public executor.
+    /// Provides queue and backend context without retaining the public executor.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(super) fn with_cleanup<T>(
+    pub(crate) fn with_cleanup<T>(
         &self,
-        queue: Option<Rc<RefCell<TaskQueue>>>,
+        queue: Option<Rc<RefCell<TaskQueue<B>>>>,
         f: impl FnOnce() -> T,
     ) -> T {
         let was_active = self.tasks.cleanup_active.replace(true);
@@ -77,8 +218,10 @@ impl ExecutorContext {
             let queue = queue
                 .or_else(|| self.queues.borrow().active_executing.clone())
                 .unwrap_or_else(|| self.cleanup_queue());
-            let requirements = queue.borrow().io_requirements;
-            let previous_requirements = self.reactor.io_requirements();
+            let (handle, latency) = {
+                let state = queue.borrow();
+                (state.stats.index, state.latency)
+            };
             let (previous, owner) = {
                 let mut queues = self.queues.borrow_mut();
                 let previous = queues.active_executing.replace(queue);
@@ -93,7 +236,7 @@ impl ExecutorContext {
                 }
                 (previous, owner)
             };
-            self.reactor.inform_io_requirements(requirements);
+            let previous_queue_ctx = self.backend.enter_queue(handle, latency);
             defer! {
                 if !was_active && self.tasks.is_shutting_down() {
                     self.finish_shutdown();
@@ -101,9 +244,9 @@ impl ExecutorContext {
                 let current = {
                     let mut queues = self.queues.borrow_mut();
                     queues.slice_owner = owner;
-                    std::mem::replace(&mut queues.active_executing, previous)
+                    mem::replace(&mut queues.active_executing, previous)
                 };
-                self.reactor.inform_io_requirements(previous_requirements);
+                self.backend.restore_queue(previous_queue_ctx);
                 drop(current);
             }
             f()
@@ -139,7 +282,7 @@ impl ExecutorContext {
     /// schedule borrows the queues.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(super) fn schedule_cleanup(&self, runnable: multitask::Runnable) {
+    pub(crate) fn schedule_cleanup(&self, runnable: multitask::Runnable) {
         self.forget_preempted(&runnable);
         runnable.cancel();
         let queue = self.cleanup_queue();
@@ -154,7 +297,7 @@ impl ExecutorContext {
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     #[inline]
-    pub(super) fn schedule(&self, queue: Rc<RefCell<TaskQueue>>, runnable: multitask::Runnable) {
+    pub(crate) fn schedule(&self, queue: Rc<RefCell<TaskQueue<B>>>, runnable: multitask::Runnable) {
         let mut queues = self.queues.borrow_mut();
         let runnable = if queues.preempted.is_some() {
             match queues.hold(&queue, runnable) {
@@ -180,7 +323,7 @@ impl ExecutorContext {
     /// task allocated at its address later is then not taken for it.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(super) fn forget_preempted(&self, runnable: &multitask::Runnable) {
+    pub(crate) fn forget_preempted(&self, runnable: &multitask::Runnable) {
         if let Some(preempted) = self.queues.borrow_mut().preempted.as_mut() {
             preempted.forget(runnable.address());
         }
@@ -191,10 +334,9 @@ impl ExecutorContext {
     /// to cleanup.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(super) fn requeue(&self, runnable: multitask::Runnable) {
-        let Some(queue) = self.get_queue(&TaskQueueHandle {
-            index: runnable.task_queue_index(),
-        }) else {
+    pub(crate) fn requeue(&self, runnable: multitask::Runnable) {
+        let Some(queue) = self.get_queue(&TaskQueueHandle::from_index(runnable.task_queue_index()))
+        else {
             self.schedule_cleanup(runnable);
             return;
         };
@@ -212,7 +354,7 @@ impl ExecutorContext {
     /// it, so a queue that is gone sends it to cleanup.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(super) fn end_preempted_window(&self) {
+    pub(crate) fn end_preempted_window(&self) {
         let Some(preempted) = self.queues.borrow_mut().close_window() else {
             return;
         };
@@ -223,16 +365,8 @@ impl ExecutorContext {
         }
     }
 
-    pub(super) fn get_reactor(&self) -> Rc<Reactor> {
-        self.reactor.clone()
-    }
-
-    pub(super) fn create_task_queue<S>(
-        &self,
-        shares: Shares,
-        latency: Latency,
-        name: S,
-    ) -> TaskQueueHandle
+    /// Creates a new task queue with the specified scheduling parameters.
+    pub fn create_task_queue<S>(&self, shares: Shares, latency: Latency, name: S) -> TaskQueueHandle
     where
         S: Into<String>,
     {
@@ -243,36 +377,39 @@ impl ExecutorContext {
             index
         };
 
-        let io_requirements = IoRequirements::new(latency, index);
+        let handle = TaskQueueHandle::from_index(index);
         let tq = TaskQueue::new(
-            TaskQueueHandle { index },
+            handle,
             name,
             shares,
-            io_requirements,
+            latency,
             self.id,
             &self.tasks,
+            self.backend.clock().now(),
         );
 
         let mut queues = self.queues.borrow_mut();
         queues.available_executors.insert(index, tq);
         queues.add_latency(latency);
-        self.reactor
+        self.backend
             .inform_latency_queues(queues.latency_queues_exist());
         drop(queues);
         if let Latency::Matters(latency) = latency {
-            self.reactor.tighten_preempt_timer(latency);
+            self.backend.tighten_preempt_timer(latency);
         }
-        TaskQueueHandle { index }
+        handle
     }
 
+    /// Removes an idle non-default task queue.
+    ///
     /// The removed queue is dropped after the queues are released: a dynamic
     /// shares manager it owns may run destructors that reach the executor.
     ///
     /// The default queue is refused: `spawn` and `run` place work in it, and a
     /// task woken in a missing queue is cancelled.
-    pub(super) fn remove_task_queue(&self, handle: TaskQueueHandle) -> Result<()> {
+    pub fn remove_task_queue(&self, handle: TaskQueueHandle) -> Result<(), QueueErrorKind> {
         if handle == TaskQueueHandle::default() {
-            return Err(GlommioError::queue_still_active(handle.index));
+            return Err(QueueErrorKind::StillActive);
         }
         let removed = {
             let mut queues = self.queues.borrow_mut();
@@ -281,19 +418,19 @@ impl ExecutorContext {
                 .as_ref()
                 .is_some_and(|queue| queue.borrow().stats.index == handle)
             {
-                return Err(GlommioError::queue_still_active(handle.index));
+                return Err(QueueErrorKind::StillActive);
             }
 
-            let queue_entry = queues.available_executors.entry(handle.index);
+            let queue_entry = queues.available_executors.entry(handle.index());
             let Entry::Occupied(entry) = queue_entry else {
-                return Err(GlommioError::queue_not_found(handle.index));
+                return Err(QueueErrorKind::NotFound);
             };
             if entry.get().borrow().is_active() {
-                return Err(GlommioError::queue_still_active(handle.index));
+                return Err(QueueErrorKind::StillActive);
             }
             let removed = entry.remove();
-            queues.remove_latency(removed.borrow().io_requirements.latency_req);
-            self.reactor
+            queues.remove_latency(removed.borrow().latency);
+            self.backend
                 .inform_latency_queues(queues.latency_queues_exist());
             removed
         };
@@ -301,15 +438,17 @@ impl ExecutorContext {
         Ok(())
     }
 
-    pub(super) fn get_queue(&self, handle: &TaskQueueHandle) -> Option<Rc<RefCell<TaskQueue>>> {
+    /// Looks up a registered task queue by handle.
+    pub(crate) fn get_queue(&self, handle: &TaskQueueHandle) -> Option<Rc<RefCell<TaskQueue<B>>>> {
         self.queues
             .borrow()
             .available_executors
-            .get(&handle.index)
+            .get(&handle.index())
             .cloned()
     }
 
-    pub(super) fn current_task_queue(&self) -> TaskQueueHandle {
+    /// Returns the handle of the currently executing task queue.
+    pub fn current_task_queue(&self) -> TaskQueueHandle {
         self.queues
             .borrow()
             .active_executing
@@ -320,10 +459,42 @@ impl ExecutorContext {
             .index
     }
 
-    pub(super) fn mark_me_for_yield(&self) {
+    /// Marks the currently executing task queue to yield after this task returns.
+    pub fn mark_me_for_yield(&self) {
         let queues = self.queues.borrow();
         let mut me = queues.active_executing.as_ref().unwrap().borrow_mut();
         me.yielded = true;
+    }
+
+    /// Reads and resets scheduling stats for a single task queue.
+    pub fn task_queue_stats(
+        &self,
+        handle: TaskQueueHandle,
+    ) -> Result<TaskQueueStats, QueueErrorKind> {
+        match self.get_queue(&handle) {
+            Some(queue) => Ok(queue.borrow_mut().stats.take()),
+            None => Err(QueueErrorKind::NotFound),
+        }
+    }
+
+    /// Reads and resets scheduling stats for every task queue, extending `output`.
+    pub fn all_task_queue_stats<V>(&self, mut output: V) -> V
+    where
+        V: Extend<TaskQueueStats>,
+    {
+        output.extend(
+            self.queues
+                .borrow()
+                .available_executors
+                .values()
+                .map(|queue| queue.borrow_mut().stats.take()),
+        );
+        output
+    }
+
+    /// Reads and resets executor-wide scheduling stats.
+    pub fn executor_stats(&self) -> ExecutorStats {
+        mem::take(&mut self.queues.borrow_mut().stats)
     }
 
     /// Spawns a `'static` task into the running queue and polls it at once,
@@ -334,7 +505,7 @@ impl ExecutorContext {
     /// # Safety
     /// Internal invariant: `future` and `T` are `'static`, satisfying
     /// [`Self::spawn_internal_unchecked`].
-    pub(super) fn spawn_internal<T: 'static>(
+    pub fn spawn_internal<T: 'static>(
         &self,
         future: impl Future<Output = T> + 'static,
     ) -> multitask::Task<T> {
@@ -359,7 +530,7 @@ impl ExecutorContext {
     /// # Safety
     /// The caller must guarantee that `future` and any stored output `T` are
     /// dropped before any non-`'static` references they capture become invalid.
-    pub(super) unsafe fn spawn_internal_unchecked<T>(
+    pub unsafe fn spawn_internal_unchecked<T>(
         &self,
         future: impl Future<Output = T>,
     ) -> multitask::Task<T> {
@@ -368,7 +539,7 @@ impl ExecutorContext {
             .borrow()
             .active_executing
             .clone()
-            .or_else(|| self.get_queue(&TaskQueueHandle { index: 0 }))
+            .or_else(|| self.get_queue(&TaskQueueHandle::default()))
             .unwrap();
 
         let scheduler = tq.borrow().scheduler.clone();
@@ -386,11 +557,11 @@ impl ExecutorContext {
     /// # Safety
     /// Internal invariant: `F` and `T` are `'static`, satisfying
     /// [`Self::spawn_into_unchecked`].
-    pub(super) fn spawn_into<T: 'static, F>(
+    pub fn spawn_into<T: 'static, F>(
         &self,
         future: F,
         handle: TaskQueueHandle,
-    ) -> Result<multitask::Task<T>>
+    ) -> Result<multitask::Task<T>, QueueErrorKind>
     where
         F: Future<Output = T> + 'static,
     {
@@ -403,17 +574,15 @@ impl ExecutorContext {
     /// # Safety
     /// The caller must guarantee that `future` and any stored output `T` are
     /// dropped before any non-`'static` references they capture become invalid.
-    pub(super) unsafe fn spawn_into_unchecked<T, F>(
+    pub unsafe fn spawn_into_unchecked<T, F>(
         &self,
         future: F,
         handle: TaskQueueHandle,
-    ) -> Result<multitask::Task<T>>
+    ) -> Result<multitask::Task<T>, QueueErrorKind>
     where
         F: Future<Output = T>,
     {
-        let tq = self
-            .get_queue(&handle)
-            .ok_or_else(|| GlommioError::queue_not_found(handle.index))?;
+        let tq = self.get_queue(&handle).ok_or(QueueErrorKind::NotFound)?;
         let scheduler = tq.borrow().scheduler.clone();
 
         Ok(scheduler.spawn_and_schedule_unchecked(&self.tasks, tq, future))
@@ -421,38 +590,51 @@ impl ExecutorContext {
 }
 
 /// Tasks can recover an idle owner's context without keeping its resources alive.
-#[derive(Debug)]
-#[cfg_attr(test, derive(Default))]
-pub(crate) struct WeakExecutorContext {
-    queues: Weak<RefCell<ExecutorQueues>>,
+pub struct WeakCoreContext<B: ExecutorBackend> {
+    queues: Weak<RefCell<ExecutorQueues<B>>>,
     id: usize,
-    reactor: Weak<Reactor>,
-    on_unobserved_panic: UnobservedPanic,
+    backend: B::Weak,
 }
 
-impl WeakExecutorContext {
-    pub(super) fn new(
-        id: usize,
-        queues: &Rc<RefCell<ExecutorQueues>>,
-        reactor: &Rc<Reactor>,
-        on_unobserved_panic: UnobservedPanic,
-    ) -> Self {
+impl<B: ExecutorBackend> fmt::Debug for WeakCoreContext<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeakCoreContext")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: ExecutorBackend> Default for WeakCoreContext<B>
+where
+    B::Weak: Default,
+{
+    fn default() -> Self {
+        Self {
+            queues: Weak::new(),
+            id: 0,
+            backend: B::Weak::default(),
+        }
+    }
+}
+
+impl<B: ExecutorBackend> WeakCoreContext<B> {
+    /// Creates a weak handle to the executor's queues and backend.
+    pub(crate) fn new(id: usize, queues: &Rc<RefCell<ExecutorQueues<B>>>, backend: &B) -> Self {
         Self {
             queues: Rc::downgrade(queues),
             id,
-            reactor: Rc::downgrade(reactor),
-            on_unobserved_panic,
+            backend: backend.downgrade(),
         }
     }
 
-    pub(crate) fn upgrade(&self, tasks: &Rc<TaskRegistry>) -> Option<ExecutorContext> {
-        Some(ExecutorContext {
+    /// Upgrades the weak handle into a temporary [`CoreContext`] for task
+    /// cleanup when the owning executor is still alive.
+    pub(crate) fn upgrade(&self, tasks: &Rc<CoreTaskRegistry<B>>) -> Option<CoreContext<B>> {
+        Some(CoreContext {
             queues: self.queues.upgrade()?,
             tasks: tasks.clone(),
             id: self.id,
-            reactor: self.reactor.upgrade()?,
-            dns: RefCell::new(LazyDnsResolver::unavailable()),
-            on_unobserved_panic: self.on_unobserved_panic.clone(),
+            backend: self.backend.upgrade()?,
         })
     }
 }

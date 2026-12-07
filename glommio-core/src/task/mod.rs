@@ -93,9 +93,51 @@ pub unsafe trait ForeignWake: 'static {
     );
 }
 
-/// Zero-overhead [`internal::TaskHooks`] adapter used by the public
-/// [`spawn_local`] and [`spawn_local_unchecked`].
-pub(crate) struct DefaultHooks<W>(PhantomData<fn() -> W>);
+/// Optional lifecycle instrumentation hooks extending [`ForeignWake`].
+///
+/// Backends that do not need per-task metadata, allocation probes, or task
+/// debugging scopes can use [`DefaultHooks<W>`] directly.
+pub trait TaskHooks: ForeignWake {
+    /// Per-task metadata stored inline in the task allocation and dropped
+    /// during task destruction (potentially on a foreign thread or core).
+    type Meta: Send + Sync + 'static;
+
+    /// Guard held across metadata/header drop and deallocation during task
+    /// destruction.
+    type DeallocGuard;
+
+    /// Guard held across a task operation such as polling, cancellation, or
+    /// handle drop.
+    type ScopeGuard;
+
+    /// Constructs per-task metadata before allocating the task.
+    fn create_meta() -> Self::Meta;
+
+    /// Invoked after the task is initialized and inserted into its registry.
+    fn on_allocate(_ptr: *const ()) {}
+
+    /// Invoked during owner-thread cleanup when the task detaches from its
+    /// registry.
+    fn on_detach(_ptr: *const ()) {}
+
+    /// Invoked immediately before dropping the task's metadata and header and
+    /// freeing its allocation; the returned guard is dropped after deallocation
+    /// completes.
+    fn before_dealloc(_ptr: *const ()) -> Self::DeallocGuard;
+
+    /// Enters an optional diagnostic scope for `ptr` during `op`.
+    fn enter_scope(_ptr: *const (), _op: &'static str) -> Self::ScopeGuard;
+}
+
+/// Zero-overhead [`TaskHooks`] adapter used by backends that only need
+/// [`ForeignWake`].
+pub struct DefaultHooks<W>(PhantomData<fn() -> W>);
+
+impl<W> fmt::Debug for DefaultHooks<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DefaultHooks").finish()
+    }
+}
 
 /// # Safety
 /// Delegates directly to `W: ForeignWake`, which already upholds the
@@ -116,61 +158,28 @@ unsafe impl<W: ForeignWake> ForeignWake for DefaultHooks<W> {
     }
 }
 
-impl<W: ForeignWake> internal::TaskHooks for DefaultHooks<W> {
+impl<W: ForeignWake> TaskHooks for DefaultHooks<W> {
     type Meta = ();
     type DeallocGuard = ();
+    type ScopeGuard = ();
 
     #[inline]
     fn create_meta() {}
 
     #[inline]
     fn before_dealloc(_ptr: *const ()) {}
+
+    #[inline(always)]
+    fn enter_scope(_ptr: *const (), _op: &'static str) {}
 }
 
 /// Private items consumed by sibling workspace crates such as `glommio`.
 pub(crate) mod internal {
-    pub use super::task_impl::{spawn_local_with_hooks, spawn_local_with_hooks_unchecked};
-    use super::{fmt, header::Header, ForeignWake};
-
-    /// Internal lifecycle instrumentation hooks extending [`ForeignWake`].
-    ///
-    /// Exposed privately via `glommio_core::__private::task` for sibling
-    /// workspace crates (for example, `glommio`'s optional `TaskDebugger` and
-    /// test allocation probe) while keeping the public [`ForeignWake`] trait
-    /// minimal.
-    pub trait TaskHooks: ForeignWake {
-        /// Per-task metadata stored inline in the task allocation and dropped
-        /// during task destruction (potentially on a foreign thread or core).
-        type Meta: Send + Sync + 'static;
-
-        /// Guard held across metadata/header drop and deallocation during task
-        /// destruction.
-        type DeallocGuard;
-
-        /// Constructs per-task metadata before allocating the task.
-        fn create_meta() -> Self::Meta;
-
-        /// Invoked after the task is initialized and inserted into its
-        /// registry.
-        fn on_allocate(_ptr: *const ()) {}
-
-        /// Invoked during owner-thread cleanup when the task detaches from its
-        /// registry.
-        fn on_detach(_ptr: *const ()) {}
-
-        /// Invoked immediately before dropping the task's metadata and header
-        /// and freeing its allocation; the returned guard is dropped after
-        /// deallocation completes.
-        fn before_dealloc(_ptr: *const ()) -> Self::DeallocGuard;
-    }
-
-    /// Raw source of `glommio-core/src/task/raw.rs` for the `window_model`
-    /// drift tripwire.
-    pub const RAW_SOURCE: &str = include_str!("raw.rs");
-
-    /// Raw source of `glommio-core/src/task/task_impl.rs` for the
-    /// `window_model` drift tripwire.
-    pub const TASK_IMPL_SOURCE: &str = include_str!("task_impl.rs");
+    use super::{fmt, header::Header};
+    pub use super::{
+        task_impl::{spawn_local_with_hooks, spawn_local_with_hooks_unchecked},
+        TaskHooks,
+    };
 
     /// Returns a pointer to the inline [`TaskHooks::Meta`] stored inside the
     /// task allocation at `ptr`.

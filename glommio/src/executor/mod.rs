@@ -38,17 +38,17 @@ use crate::{
     io::DmaBuffer,
     reactor,
     sys::{self, blocking::BlockingThreadPool},
-    task::{self, registry::TaskRegistry},
-    GlommioError, IoRequirements, IoStats, Latency, Shares,
+    task, GlommioError, IoStats, Latency, Shares,
 };
-use ahash::AHashMap;
+use glommio_core::{
+    error::QueueErrorKind,
+    executor::{CoreContext, CoreExecutor, ExecutorId},
+};
 use latch::{Latch, LatchState};
 use log::warn;
 pub use placement::{CpuSet, Placement, PoolPlacement};
-use smallvec::SmallVec;
 use std::{
     cell::RefCell,
-    collections::{btree_map, BTreeMap, BinaryHeap, VecDeque},
     fmt,
     future::Future,
     io,
@@ -58,23 +58,22 @@ use std::{
     pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     thread::{Builder, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::trace;
 
-mod context;
 mod latch;
-#[cfg(any(not(nightly), not(feature = "native-tls")))]
-mod local_context;
-mod multitask;
+mod linux_backend;
 mod placement;
 pub mod stall;
-#[cfg(test)]
-mod window_model;
 
-pub(crate) use context::{ExecutorContext, WeakExecutorContext};
+pub use glommio_core::executor::{ExecutorStats, TaskQueueHandle, TaskQueueStats};
+pub(crate) use linux_backend::LinuxBackend;
+
+#[cfg(test)]
+pub(crate) type WeakExecutorContext = glommio_core::executor::WeakCoreContext<LinuxBackend>;
 
 pub(crate) const DEFAULT_EXECUTOR_NAME: &str = "unnamed";
 pub(crate) const DEFAULT_PREEMPT_TIMER: Duration = Duration::from_millis(100);
@@ -291,12 +290,14 @@ impl From<RecvBuffersShape> for RecvBuffers {
 /// the second type parameter.
 use crate::Result;
 
-#[cfg(all(nightly, feature = "native-tls"))]
-#[thread_local]
-static mut LOCAL_EX: *const ExecutorContext = std::ptr::null();
-
-#[cfg(any(not(nightly), not(feature = "native-tls")))]
-use local_context::LOCAL_EX;
+/// Maps a core queue error kind into a `GlommioError` preserving `handle`.
+#[inline]
+fn map_queue_error(handle: TaskQueueHandle, kind: QueueErrorKind) -> GlommioError<()> {
+    match kind {
+        QueueErrorKind::StillActive => GlommioError::queue_still_active(handle.index()),
+        QueueErrorKind::NotFound => GlommioError::queue_not_found(handle.index()),
+    }
+}
 
 /// Returns a proxy struct to the [`LocalExecutor`]
 #[inline(always)]
@@ -313,193 +314,7 @@ pub fn executor() -> ExecutorProxy {
 pub fn early_init() {}
 
 pub(crate) fn executor_id() -> Option<usize> {
-    #[cfg(any(not(nightly), not(feature = "native-tls")))]
-    {
-        LOCAL_EX.try_with(|ex| ex.id)
-    }
-
-    #[cfg(all(nightly, feature = "native-tls"))]
-    unsafe {
-        LOCAL_EX.as_ref().map(|ex| ex.id)
-    }
-}
-
-#[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Hash)]
-/// An opaque handle indicating in which queue a group of tasks will execute.
-/// Tasks in the same group will execute in FIFO order but no guarantee is made
-/// about ordering on different task queues.
-pub struct TaskQueueHandle {
-    index: usize,
-}
-
-impl TaskQueueHandle {
-    /// Returns a numeric ID that uniquely identifies this Task queue
-    pub fn index(&self) -> usize {
-        self.index
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct TaskQueue {
-    scheduler: Rc<multitask::Scheduler>,
-    /// Tasks retain scheduling metadata, while the queue owns runnable tasks.
-    runnables: VecDeque<multitask::Runnable>,
-    active: bool,
-    shares: Shares,
-    vruntime: u64,
-    /// When this queue last entered the heap of runnable queues, by the
-    /// executor's count of entries: between queues of equal vruntime, the
-    /// one that entered first runs first.
-    entry: u64,
-    io_requirements: IoRequirements,
-    name: String,
-    last_adjustment: Instant,
-    /// For dynamic shares classes.
-    yielded: bool,
-    stats: TaskQueueStats,
-}
-
-/// Impl a custom order so we use a min-heap: the least vruntime first, and
-/// between queues of equal vruntime the one that entered the heap first.
-///
-/// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-impl Ord for TaskQueue {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .vruntime
-            .cmp(&self.vruntime)
-            .then_with(|| other.entry.cmp(&self.entry))
-    }
-}
-
-impl PartialOrd for TaskQueue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Equal exactly when `Ord` finds them equal.
-impl PartialEq for TaskQueue {
-    fn eq(&self, other: &Self) -> bool {
-        self.vruntime == other.vruntime && self.entry == other.entry
-    }
-}
-
-impl Eq for TaskQueue {}
-
-impl TaskQueue {
-    /// The index this queue is registered under in the executor's queue map.
-    ///
-    /// Stored in each task's header so its schedule function can find the
-    /// queue without capturing a reference to it.
-    pub(crate) fn index(&self) -> usize {
-        self.stats.index.index()
-    }
-
-    fn new<S>(
-        index: TaskQueueHandle,
-        name: S,
-        shares: Shares,
-        ioreq: IoRequirements,
-        owner_id: usize,
-        registry: &Rc<TaskRegistry>,
-    ) -> Rc<RefCell<Self>>
-    where
-        S: Into<String>,
-    {
-        Rc::new(RefCell::new(TaskQueue {
-            scheduler: Rc::new(multitask::Scheduler::new(owner_id, registry)),
-            runnables: VecDeque::new(),
-            active: false,
-            stats: TaskQueueStats::new(index, crate::shares::reciprocal_shares(&shares)),
-            shares,
-            vruntime: 0,
-            entry: 0,
-            io_requirements: ioreq,
-            name: name.into(),
-            last_adjustment: Instant::now(),
-            yielded: false,
-        }))
-    }
-
-    fn is_active(&self) -> bool {
-        self.active
-    }
-
-    fn get_task(&mut self) -> Option<multitask::Runnable> {
-        self.runnables.pop_front()
-    }
-
-    fn yielded(&self) -> bool {
-        self.yielded
-    }
-
-    /// Prepares `queue` to run a slice at `now`, installing its I/O
-    /// requirements in `reactor` and adjusting dynamic shares without holding
-    /// a `RefCell` borrow on `queue` across user
-    /// [`SharesManager`](crate::SharesManager) callbacks.
-    ///
-    /// Releasing the borrow before invoking `adjustment_period` and `shares`
-    /// allows custom [`SharesManager`](crate::SharesManager) implementations
-    /// to query the executor (for example via
-    /// [`ExecutorProxy::current_task_queue`] or
-    /// [`ExecutorProxy::task_queue_stats`]) without hitting a `BorrowMutError`,
-    /// and leaves the queue unborrowed if a callback panics. Clearing
-    /// `yielded` after dynamic share callbacks return ensures a callback that
-    /// manually polls [`ExecutorProxy::yield_task_queue_now`] cannot end the
-    /// slice before a runnable task is polled.
-    fn prepare_to_run(queue: &RefCell<Self>, now: Instant, reactor: &reactor::Reactor) {
-        let (io_requirements, dynamic_shares) = {
-            let mut queue_ref = queue.borrow_mut();
-            let dynamic_shares = match &queue_ref.shares {
-                Shares::Static(_) => {
-                    queue_ref.yielded = false;
-                    None
-                }
-                Shares::Dynamic(bm) => Some((Rc::clone(bm), queue_ref.last_adjustment)),
-            };
-            (queue_ref.io_requirements, dynamic_shares)
-        };
-        reactor.inform_io_requirements(io_requirements);
-        if let Some((bm, last_adjustment)) = dynamic_shares {
-            let updated = if now.saturating_duration_since(last_adjustment) > bm.adjustment_period()
-            {
-                Some(crate::shares::reciprocal_shares(&Shares::Dynamic(bm)))
-            } else {
-                None
-            };
-            let mut queue_ref = queue.borrow_mut();
-            if let Some(reciprocal_shares) = updated {
-                queue_ref.last_adjustment = now;
-                queue_ref.stats.reciprocal_shares = reciprocal_shares;
-            }
-            queue_ref.yielded = false;
-        }
-    }
-
-    /// Charges `delta` of runtime to this queue, scaled by its shares, and
-    /// returns the new vruntime, or `None` when adding it would overflow.
-    ///
-    /// The scaling is done in 128 bits: at one share the product passes
-    /// `u64::MAX` once a single run exceeds about 73 minutes, though the
-    /// shifted result still fits. A delta too large to fit even then saturates.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn account_vruntime(&mut self, delta: Duration) -> Option<u64> {
-        let delta_scaled =
-            (u128::from(self.stats.reciprocal_shares).saturating_mul(delta.as_nanos()) >> 12)
-                .try_into()
-                .unwrap_or(u64::MAX);
-        self.stats.runtime += delta;
-        self.stats.queue_selected += 1;
-        self.active = !self.runnables.is_empty();
-
-        let vruntime = self.vruntime.checked_add(delta_scaled);
-        if let Some(x) = vruntime {
-            self.vruntime = x;
-        }
-        vruntime
-    }
+    CoreContext::<LinuxBackend>::current_id()
 }
 
 pub(crate) fn bind_to_cpu_set(cpus: impl IntoIterator<Item = usize>) -> Result<()> {
@@ -510,573 +325,6 @@ pub(crate) fn bind_to_cpu_set(cpus: impl IntoIterator<Item = usize>) -> Result<(
     let pid = nix::unistd::Pid::from_raw(0);
     nix::sched::sched_setaffinity(pid, &cpuset).map_err(io::Error::from)?;
     Ok(())
-}
-
-#[derive(Debug, Copy, Clone, Default)]
-/// Allows information about the current state of this executor to be consumed
-/// by applications.
-///
-/// The counters cover the interval since the stats were last read:
-/// [`executor_stats`] returns them and resets them to zero. Two readers each
-/// see only part of the total, so keep a single reader and sum its readings
-/// for a running total.
-///
-/// [`executor_stats`]: crate::ExecutorProxy::executor_stats
-pub struct ExecutorStats {
-    executor_runtime: Duration,
-    /// `total_runtime` includes poll io time, excludes spin loop time.
-    total_runtime: Duration,
-    scheduler_runs: u64,
-    tasks_executed: u64,
-}
-
-impl ExecutorStats {
-    fn new() -> Self {
-        Self {
-            executor_runtime: Duration::from_nanos(0),
-            total_runtime: Duration::from_nanos(0),
-            scheduler_runs: 0,
-            tasks_executed: 0,
-        }
-    }
-
-    /// The total amount of runtime in this executor since the stats were last
-    /// read.
-    ///
-    /// This is especially important for spinning executors, since the amount of
-    /// CPU time you will see in the operating system will be a far cry from
-    /// the CPU time it actually spent executing. Sleeping or Spinning are
-    /// not accounted here
-    pub fn executor_runtime(&self) -> Duration {
-        self.executor_runtime
-    }
-
-    /// The total amount of runtime in this executor, plus poll io time
-    pub fn total_runtime(&self) -> Duration {
-        self.total_runtime
-    }
-
-    /// Returns the amount of times the scheduler loop was called. Glommio
-    /// scheduler selects a task queue to run and runs many tasks in that
-    /// task queue. This number corresponds to the amount of times was
-    /// called upon to select a new queue.
-    pub fn scheduler_runs(&self) -> u64 {
-        self.scheduler_runs
-    }
-
-    /// Returns the amount of tasks executed in the system, over all queues.
-    pub fn tasks_executed(&self) -> u64 {
-        self.tasks_executed
-    }
-}
-
-#[derive(Debug, Copy, Clone)]
-/// Allows information about the current state of a particular task queue to be
-/// consumed by applications.
-///
-/// [`runtime`] and [`queue_selected`] cover the interval since this queue's
-/// stats were last read: [`task_queue_stats`] and [`all_task_queue_stats`]
-/// both return them and reset them to zero, so reading one also resets what
-/// the other will see. Two readers each see only part of the total, so keep
-/// a single reader and sum its readings for a running total. [`index`] and
-/// [`current_shares`] are not reset.
-///
-/// [`runtime`]: TaskQueueStats::runtime
-/// [`queue_selected`]: TaskQueueStats::queue_selected
-/// [`index`]: TaskQueueStats::index
-/// [`current_shares`]: TaskQueueStats::current_shares
-/// [`task_queue_stats`]: crate::ExecutorProxy::task_queue_stats
-/// [`all_task_queue_stats`]: crate::ExecutorProxy::all_task_queue_stats
-pub struct TaskQueueStats {
-    index: TaskQueueHandle,
-    /// So we can easily produce a handle.
-    reciprocal_shares: u64,
-    queue_selected: u64,
-    runtime: Duration,
-}
-
-impl TaskQueueStats {
-    fn new(index: TaskQueueHandle, reciprocal_shares: u64) -> Self {
-        Self {
-            index,
-            reciprocal_shares,
-            runtime: Duration::from_nanos(0),
-            queue_selected: 0,
-        }
-    }
-
-    /// Returns a numeric ID that uniquely identifies this Task queue
-    pub fn index(&self) -> TaskQueueHandle {
-        self.index
-    }
-
-    /// Returns the current number of shares in this task queue.
-    ///
-    /// If the task queue is configured to use static shares this will never
-    /// change. If the task queue is configured to use dynamic shares, this
-    /// returns a sample of the shares values the last time the scheduler
-    /// ran.
-    pub fn current_shares(&self) -> usize {
-        ((1u64 << 22) / self.reciprocal_shares) as usize
-    }
-
-    /// Returns the runtime this task queue has received since its stats were
-    /// last read
-    pub fn runtime(&self) -> Duration {
-        self.runtime
-    }
-
-    /// Returns the number of times this queue was selected to be executed since
-    /// its stats were last read. In conjunction with the runtime, you can
-    /// extract an average of the amount of time this queue tends to run for
-    pub fn queue_selected(&self) -> u64 {
-        self.queue_selected
-    }
-
-    pub(crate) fn take(&mut self) -> Self {
-        std::mem::replace(
-            self,
-            Self {
-                index: self.index,
-                reciprocal_shares: self.reciprocal_shares,
-                queue_selected: Default::default(),
-                runtime: Default::default(),
-            },
-        )
-    }
-}
-
-/// A task the window a preempted slice opens holds back: its address, and
-/// its runnable while it is held.
-///
-/// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-#[derive(Debug)]
-struct Held {
-    /// The task's address. It identifies the task's runnable when it is
-    /// queued again and is never dereferenced.
-    task: usize,
-    /// The task's runnable, held back from its queue until the window ends.
-    runnable: Option<multitask::Runnable>,
-}
-
-/// The window a slice that `need_preempt` ended opens: the tasks whose polls
-/// were under way when the preempt timer fired, held back so that the tasks
-/// woken until the window ends go ahead of them.
-///
-/// A queue runs its tasks in the order they were woken. Such a task is woken
-/// in the same reactor pass as the tasks whose wakes came during its slice,
-/// or queued itself before that pass, so without the window it could run a
-/// whole further slice ahead of tasks that have already waited one.
-///
-/// Those are the task the run loop polled last, and every task polled inline
-/// by `spawn_local` during whose first poll the timer fired. The timer is
-/// sampled around every inline poll, so only polls under way when it fired
-/// see it fire: a chain of tasks each spawned in the poll of the one before,
-/// as long as `spawn_local` calls nest within that first poll, never longer
-/// for a deeper queue or a heavier load.
-///
-/// Opened when the slice ends, or earlier, as soon as an inline poll during
-/// which the timer fired returns, and kept until the next round of task
-/// queues starts, the executor parks, or `run` returns, whichever comes
-/// first.
-///
-/// While it is open the rest of the slice can run and the reactor runs wakers,
-/// and either can spawn. A task polled inline is remembered only if its first
-/// poll did not finish it, and it is held, or matched and held when woken,
-/// until the window ends, so its address stays its own. The last task can have
-/// finished, though, and a task spawned in the reactor pass can then be
-/// allocated at its address and be held back in its place. That is tolerated:
-/// at most one live task has the address, a held runnable keeps its own address
-/// alive so no other task can take it, and the cost falls on that one task. It
-/// can wait longer than the pass: one taken for the last task is queued after
-/// those polled inline, so it waits one slice per inline task released ahead of
-/// it, which is one slice unless inline polls nest.
-///
-/// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-#[derive(Debug)]
-struct Preempted {
-    /// The tasks polled inline during whose polls the preempt timer fired,
-    /// innermost first: the order their polls returned and they queued
-    /// themselves.
-    inline: SmallVec<[Held; 2]>,
-    /// The task the run loop polled last, once the slice has ended.
-    last: Option<Held>,
-    /// The least vruntime of the runnable queues as the slice began.
-    vruntime: u64,
-    /// The index of the queue whose slice it is.
-    queue: usize,
-}
-
-impl Preempted {
-    fn new(vruntime: u64, queue: usize) -> Self {
-        Self {
-            inline: SmallVec::new(),
-            last: None,
-            vruntime,
-            queue,
-        }
-    }
-
-    /// The slot for the task at `task`, if the window remembers it.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn slot(&mut self, task: usize) -> Option<&mut Option<multitask::Runnable>> {
-        self.inline
-            .iter_mut()
-            .chain(self.last.as_mut())
-            .find(|held| held.task == task)
-            .map(|held| &mut held.runnable)
-    }
-
-    /// Forgets the task at `task` if nothing of it is held, as it is about to
-    /// be destroyed, so that a task allocated at its address later is not
-    /// taken for it.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn forget(&mut self, task: usize) {
-        self.inline
-            .retain(|held| held.task != task || held.runnable.is_some());
-        if self
-            .last
-            .as_ref()
-            .is_some_and(|held| held.task == task && held.runnable.is_none())
-        {
-            self.last = None;
-        }
-    }
-
-    /// Whether a runnable of the queue at `index` is held.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn holds_for(&self, index: usize) -> bool {
-        self.inline
-            .iter()
-            .chain(self.last.as_ref())
-            .filter_map(|held| held.runnable.as_ref())
-            .any(|runnable| runnable.task_queue_index() == index)
-    }
-}
-
-#[derive(Debug)]
-struct ExecutorQueues {
-    active_executors: BinaryHeap<Rc<RefCell<TaskQueue>>>,
-    available_executors: AHashMap<usize, Rc<RefCell<TaskQueue>>>,
-    active_executing: Option<Rc<RefCell<TaskQueue>>>,
-    executor_index: usize,
-    default_vruntime: u64,
-    /// How many times a queue has entered `active_executors`: the next
-    /// `TaskQueue::entry`. At one entry a nanosecond it would take 584 years
-    /// to wrap.
-    entries: u64,
-    preempted: Option<Preempted>,
-    /// Whether a task queue's slice is running. Only then can a window open:
-    /// the executor also polls tasks while it cleans up between runs and when
-    /// it shuts down, with `active_executing` set but no slice spent.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    in_slice: bool,
-    /// The index of the queue whose slice is running, while cleanup during
-    /// that slice has made another queue the executing one, so that a window
-    /// cleanup opens belongs to the slice that spent the time. It falls back
-    /// to `usize::MAX`, which names no queue, if the slice's queue is borrowed
-    /// when cleanup enters, and the end of the slice names it.
-    slice_owner: Option<usize>,
-    /// How many queues ask for each `Latency::Matters` duration, runnable or
-    /// idle, so that the preempt timer follows the tightest of them without a
-    /// scan.
-    latencies: BTreeMap<Duration, usize>,
-    preempt_timer_duration: Duration,
-    default_preempt_timer_duration: Duration,
-    spin_before_park: Option<Duration>,
-    stats: ExecutorStats,
-}
-
-impl ExecutorQueues {
-    /// The default queue holds index 0, so queues created here are numbered
-    /// from 1.
-    fn new(preempt_timer_duration: Duration, spin_before_park: Option<Duration>) -> Self {
-        ExecutorQueues {
-            active_executors: BinaryHeap::new(),
-            available_executors: AHashMap::new(),
-            active_executing: None,
-            executor_index: 1,
-            default_vruntime: 0,
-            entries: 0,
-            preempted: None,
-            in_slice: false,
-            slice_owner: None,
-            latencies: BTreeMap::new(),
-            preempt_timer_duration,
-            default_preempt_timer_duration: preempt_timer_duration,
-            spin_before_park,
-            stats: ExecutorStats::new(),
-        }
-    }
-
-    /// Counts the latency of a queue being created toward the preempt timer.
-    fn add_latency(&mut self, latency: Latency) {
-        if let Latency::Matters(d) = latency {
-            *self.latencies.entry(d).or_insert(0) += 1;
-            self.reevaluate_preempt_timer();
-        }
-    }
-
-    /// Whether any `Latency::Matters` queue exists.
-    fn latency_queues_exist(&self) -> bool {
-        !self.latencies.is_empty()
-    }
-
-    /// Stops counting the latency of a queue being removed.
-    fn remove_latency(&mut self, latency: Latency) {
-        if let Latency::Matters(d) = latency {
-            if let btree_map::Entry::Occupied(mut queues) = self.latencies.entry(d) {
-                *queues.get_mut() -= 1;
-                if *queues.get() == 0 {
-                    queues.remove();
-                }
-            }
-            self.reevaluate_preempt_timer();
-        }
-    }
-
-    /// Sets the preempt timer to the tightest latency among the queues that
-    /// exist, or to the default if that is tighter.
-    ///
-    /// An idle queue counts as much as a runnable one. Its next event can come
-    /// due while another queue holds the CPU, and a timer in the wheel is
-    /// noticed only in a reactor pass, which comes when the preempt timer
-    /// ends the slice. Counting only runnable queues let a sleeping latency
-    /// queue wait out the default timer.
-    ///
-    /// Runs when a queue is created or removed, the only times the answer can
-    /// change, so nothing on the scheduling path pays for it.
-    fn reevaluate_preempt_timer(&mut self) {
-        let default = self.default_preempt_timer_duration;
-        self.preempt_timer_duration = self
-            .latencies
-            .keys()
-            .next()
-            .map_or(default, |&tightest| tightest.min(default));
-    }
-
-    /// Takes the task at `task` from the back of `queue`, which is where a
-    /// task that woke itself during its poll is when the poll returns: it is
-    /// queued then, after anything it woke. A task that is not at the back
-    /// did not queue itself, and its wake, if any, comes through `schedule`.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn take_from_back(queue: &Rc<RefCell<TaskQueue>>, task: usize) -> Option<multitask::Runnable> {
-        let mut state = queue.borrow_mut();
-        if state
-            .runnables
-            .back()
-            .is_some_and(|runnable| runnable.address() == task)
-        {
-            state.runnables.pop_back()
-        } else {
-            None
-        }
-    }
-
-    /// Remembers a task polled inline by `spawn_local` during whose poll the
-    /// preempt timer fired, and holds it if it woke itself, before its
-    /// spawner queues anything after it. When inline polls nest, each one
-    /// under way when the timer fired gets here as it returns, innermost
-    /// first.
-    ///
-    /// Only within a slice: tasks polled inline while the executor cleans up
-    /// between runs or shuts down spent no slice, and no run would end the
-    /// window. A task polled inline by cleanup during a slice is found in the
-    /// queue cleanup runs it in, and the window belongs to the slice's queue.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    #[cold]
-    fn preempted_inline(&mut self, task: usize) {
-        if !self.in_slice {
-            return;
-        }
-        let Some(queue) = self.active_executing.clone() else {
-            return;
-        };
-        let vruntime = self.default_vruntime;
-        let index = self.slice_owner.unwrap_or_else(|| queue.borrow().index());
-        let preempted = self
-            .preempted
-            .get_or_insert_with(|| Preempted::new(vruntime, index));
-        let runnable = Self::take_from_back(&queue, task);
-        preempted.inline.push(Held { task, runnable });
-    }
-
-    /// Remembers `task`, the task the run loop polled last in a slice of
-    /// `queue` that `need_preempt` ended, if it polled any, and `vruntime`,
-    /// the least vruntime as that slice began, and holds the task if it
-    /// yielded. A slice that ended before it polled any task opens no window
-    /// of its own, but keeps one that cleanup opened as it was set up.
-    ///
-    /// Charges `queue` one step past the slice and names it the window's
-    /// queue, so that a queue the window wakes that was charged the same sorts
-    /// ahead of it, whether it stays runnable or goes idle and is reactivated
-    /// in the window. A run that unwinds is not charged the step, and needs
-    /// none: the window ends with the run, before anything is placed in it.
-    ///
-    /// Returns a runnable held already for a last task, which a window that
-    /// ends before the next round cannot have; the caller queues it once the
-    /// queues are no longer borrowed rather than dropping it here, where its
-    /// destructor would run user code under the borrow.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn preempted_last(
-        &mut self,
-        queue: &Rc<RefCell<TaskQueue>>,
-        task: Option<usize>,
-        vruntime: u64,
-    ) -> Option<multitask::Runnable> {
-        if task.is_none() && self.preempted.is_none() {
-            return None;
-        }
-        let runnable = task.and_then(|task| Self::take_from_back(queue, task));
-        let index = {
-            let mut state = queue.borrow_mut();
-            state.vruntime = state.vruntime.saturating_add(1);
-            state.index()
-        };
-        let preempted = self
-            .preempted
-            .get_or_insert_with(|| Preempted::new(vruntime, index));
-        preempted.queue = index;
-        let task = task?;
-        preempted
-            .last
-            .replace(Held { task, runnable })
-            .and_then(|held| held.runnable)
-    }
-
-    /// Ends the open window, if any, and hands it back.
-    ///
-    /// The window placed the queues it woke by their charge, which can be
-    /// below the cached least vruntime, so that is lowered to the least
-    /// vruntime of the runnable queues as the window ends. A queue activated
-    /// after the window is placed behind the least runnable queue then, as
-    /// one activated before it was.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn close_window(&mut self) -> Option<Preempted> {
-        let preempted = self.preempted.take();
-        if preempted.is_some() {
-            if let Some(least) = self.active_executors.peek() {
-                let least = least.borrow().vruntime;
-                self.default_vruntime = self.default_vruntime.min(least);
-            }
-        }
-        preempted
-    }
-
-    /// Holds `runnable` if the open window remembers its task, activating its
-    /// queue as a wake would so the executor does not go idle while it is
-    /// held, and hands it back otherwise.
-    ///
-    /// Returns a runnable the slot held already, which cannot happen while a
-    /// task is queued at most once; the caller queues it once the queues are
-    /// no longer borrowed rather than dropping it here.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    #[cold]
-    fn hold(
-        &mut self,
-        queue: &Rc<RefCell<TaskQueue>>,
-        runnable: multitask::Runnable,
-    ) -> std::result::Result<Option<multitask::Runnable>, multitask::Runnable> {
-        let task = runnable.address();
-        let displaced = match self
-            .preempted
-            .as_mut()
-            .and_then(|preempted| preempted.slot(task))
-        {
-            Some(slot) => slot.replace(runnable),
-            None => return Err(runnable),
-        };
-        self.maybe_activate(queue.clone());
-        Ok(displaced)
-    }
-
-    /// The vruntime a queue that was idle is activated with.
-    ///
-    /// A queue is activated just behind the least vruntime of the runnable
-    /// queues, so it waits for none of them to catch up and gains no credit
-    /// for the time it slept. Between a preempted slice and the next round,
-    /// though, that least vruntime already includes the slice, and a queue
-    /// woken by an event that came during it would sort behind the preempted
-    /// queue and wait a second slice. So in that window a queue is placed by
-    /// the vruntime it has been charged, no earlier than it would have been
-    /// placed when woken during the slice and no later than usual. Being
-    /// placed by its own charge, a queue that used up its slice and slept
-    /// gets nothing for it, and neither does one that ran a lot before it
-    /// slept.
-    ///
-    /// The queue whose slice it was can be reactivated in the window too,
-    /// when its slice ended on a task that awaited something and left it
-    /// idle. The end of the slice charged it one step past the slice, so it
-    /// sorts behind every queue the window woke that was charged no more than
-    /// it, ties included, and it is placed between bounds one step behind the
-    /// other queues' bounds: behind any queue the window placed at the
-    /// earliest mark, and no further back than just behind the usual place,
-    /// so that a queue with few shares is not held back by the charge for the
-    /// slice it just spent any more than an idle queue is.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn activation_vruntime(&self, queue: &TaskQueue) -> u64 {
-        let usual = self.default_vruntime.saturating_add(1);
-        let Some(preempted) = self.preempted.as_ref() else {
-            return usual;
-        };
-        let woken = preempted
-            .vruntime
-            .min(self.default_vruntime)
-            .saturating_add(1);
-        if preempted.queue == queue.index() {
-            return queue
-                .vruntime
-                .clamp(woken.saturating_add(1), usual.saturating_add(1));
-        }
-        queue.vruntime.clamp(woken, usual)
-    }
-
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn maybe_activate(&mut self, queue: Rc<RefCell<TaskQueue>>) {
-        let mut state = queue.borrow_mut();
-        if !state.is_active() {
-            state.vruntime = self.activation_vruntime(&state);
-            state.active = true;
-            drop(state);
-            self.push_runnable(queue);
-        }
-    }
-
-    /// Resets every queue's vruntime to zero, as charging a run overflowed,
-    /// and rebuilds the heap: the queues it holds now differ only by when
-    /// they entered it, which the order it kept did not follow.
-    #[cold]
-    #[inline(never)]
-    fn reset_vruntimes(&mut self) {
-        for queue in self.available_executors.values() {
-            queue.borrow_mut().vruntime = 0;
-        }
-        let heap = std::mem::take(&mut self.active_executors).into_vec();
-        self.active_executors = BinaryHeap::from(heap);
-    }
-
-    /// Pushes `queue` onto the heap of runnable queues, behind every queue of
-    /// the same vruntime already there, so that such queues run in the order
-    /// they became runnable. That holds for a queue its slice leaves runnable
-    /// too: it goes behind the queues of its vruntime that waited during the
-    /// slice, not back to the place it had when the slice was picked.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn push_runnable(&mut self, queue: Rc<RefCell<TaskQueue>>) {
-        queue.borrow_mut().entry = self.entries;
-        self.entries += 1;
-        self.active_executors.push(queue);
-    }
 }
 
 /// A wrapper around a [`std::thread::JoinHandle`]
@@ -1416,9 +664,10 @@ impl LocalExecutorBuilder {
     /// let local_ex = LocalExecutorBuilder::default().make().unwrap();
     /// ```
     pub fn make(self) -> Result<LocalExecutor> {
-        let notifier = sys::new_sleep_notifier()?;
+        let (executor_id, notifier) = sys::new_sleep_notifier_with_id()?;
         let mut cpu_set_gen = placement::CpuSetGenerator::one(self.placement)?;
-        let mut le = LocalExecutor::new(
+        LocalExecutor::new(
+            executor_id,
             notifier,
             cpu_set_gen.next().cpu_binding(),
             LocalExecutorConfig {
@@ -1433,9 +682,7 @@ impl LocalExecutorBuilder {
                 on_unobserved_panic: self.on_unobserved_panic,
                 dns_config: self.dns_config,
             },
-        )?;
-        le.init();
-        Ok(le)
+        )
     }
 
     /// Spawn a new [`LocalExecutor`] in a new thread with a given task.
@@ -1488,7 +735,7 @@ impl LocalExecutorBuilder {
         F: Future<Output = T> + 'static,
         T: Send + 'static,
     {
-        let notifier = sys::new_sleep_notifier()?;
+        let (executor_id, notifier) = sys::new_sleep_notifier_with_id()?;
         let name = format!("{}-{}", self.name, notifier.id());
         let mut cpu_set_gen = placement::CpuSetGenerator::one(self.placement)?;
         let io_memory = self.io_memory;
@@ -1505,7 +752,8 @@ impl LocalExecutorBuilder {
         Builder::new()
             .name(name)
             .spawn(move || {
-                let mut le = LocalExecutor::new(
+                let le = LocalExecutor::new(
+                    executor_id,
                     notifier,
                     cpu_set_gen.next().cpu_binding(),
                     LocalExecutorConfig {
@@ -1521,7 +769,6 @@ impl LocalExecutorBuilder {
                         dns_config,
                     },
                 )?;
-                le.init();
                 le.run(async move { Ok(fut_gen().await) })
             })
             .map_err(Into::into)
@@ -1839,7 +1086,7 @@ impl LocalExecutorPoolBuilder {
         T: Send + 'static,
     {
         let cpu_binding = cpu_set_gen.next().cpu_binding();
-        let notifier = sys::new_sleep_notifier()?;
+        let (executor_id, notifier) = sys::new_sleep_notifier_with_id()?;
         let name = format!("{}-{}", self.name, notifier.id());
         let handle = Builder::new().name(name).spawn({
             let io_memory = self.io_memory;
@@ -1856,7 +1103,8 @@ impl LocalExecutorPoolBuilder {
 
             move || {
                 if latch.arrive_and_wait() == LatchState::Ready {
-                    let mut le = LocalExecutor::new(
+                    let le = LocalExecutor::new(
+                        executor_id,
                         notifier,
                         cpu_binding,
                         LocalExecutorConfig {
@@ -1872,7 +1120,6 @@ impl LocalExecutorPoolBuilder {
                             dns_config,
                         },
                     )?;
-                    le.init();
                     le.run(async move { Ok(fut_gen().await) })
                 } else {
                     Err(io::Error::other("spawn failed").into())
@@ -1938,35 +1185,20 @@ impl<T> PoolThreadHandles<T> {
 /// to be running on this thread: false outside its run, during another
 /// executor's, and while its queues are borrowed.
 pub(crate) fn slice_is_running_on(reactor: &reactor::Reactor) -> bool {
-    with_executor_context(|context| {
+    CoreContext::<LinuxBackend>::with_optional(|context| {
         context.is_some_and(|context| {
-            std::ptr::eq(Rc::as_ptr(&context.reactor), reactor)
-                && context
-                    .queues
-                    .try_borrow()
-                    .is_ok_and(|queues| queues.in_slice)
+            std::ptr::eq(Rc::as_ptr(context.backend().reactor()), reactor) && context.in_slice_try()
         })
     })
-}
-
-/// Borrows the installed context once for scheduling on the owning executor.
-pub(super) fn with_executor_context<T>(f: impl FnOnce(Option<&ExecutorContext>) -> T) -> T {
-    #[cfg(any(not(nightly), not(feature = "native-tls")))]
-    {
-        LOCAL_EX.with_optional(f)
-    }
-
-    #[cfg(all(nightly, feature = "native-tls"))]
-    unsafe {
-        f(LOCAL_EX.as_ref())
-    }
 }
 
 /// Returns a handle to the active executor's shard-local DNS resolver, lazily
 /// initializing it on the first call, or `None` if called outside
 /// [`LocalExecutor::run`].
 pub(crate) fn try_dns_resolver() -> Option<Rc<RefCell<crate::net::dns::ShardDnsResolver>>> {
-    with_executor_context(|context| context.and_then(|ctx| ctx.dns.borrow_mut().get_or_init()))
+    CoreContext::<LinuxBackend>::with_optional(|context| {
+        context.and_then(|ctx| ctx.backend().dns_resolver())
+    })
 }
 
 pub struct LocalExecutorConfig {
@@ -2009,46 +1241,14 @@ pub struct LocalExecutorConfig {
 /// struct.LocalExecutorBuilder.html#method.spawn
 #[derive(Debug)]
 pub struct LocalExecutor {
-    context: ExecutorContext,
-    /// Shared so a queue run can hold the detector without borrowing this
-    /// cell, which a task replaces through [`LocalExecutor::detect_stalls`].
-    stall_detector: RefCell<Option<Rc<StallDetector>>>,
-}
-
-/// What a pass over the task queues left behind.
-///
-/// The caller parks on this, and parking is only correct on `Idle`. Work
-/// behind an active queue is the executor's own: no I/O completion is coming
-/// for it and no peer will write the eventfd, so a sleep entered by mistake
-/// ends only if some unrelated event happens to arrive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskQueueRun {
-    /// A queue is still runnable, whether or not this pass got to it.
-    Runnable,
-    /// Nothing is left to run.
-    Idle,
+    pub(super) core: CoreExecutor<LinuxBackend>,
 }
 
 impl LocalExecutor {
     /// Gives lifecycle tests access to the executor's task registry.
     #[cfg(test)]
-    pub(crate) fn task_registry(&self) -> &Rc<TaskRegistry> {
-        &self.context.tasks
-    }
-
-    fn init(&mut self) {
-        let io_requirements = IoRequirements::new(Latency::NotImportant, 0);
-        self.context.queues.borrow_mut().available_executors.insert(
-            0,
-            TaskQueue::new(
-                Default::default(),
-                "default",
-                Shares::Static(1000),
-                io_requirements,
-                self.context.id,
-                &self.context.tasks,
-            ),
-        );
+    pub(crate) fn task_registry(&self) -> &Rc<task::registry::TaskRegistry> {
+        glommio_core::__private::executor::context_tasks(self.core.context())
     }
 
     /// Creates a new `LocalExecutor`.
@@ -2064,6 +1264,7 @@ impl LocalExecutor {
     /// For additional information see
     /// <https://www.kernel.org/doc/html/latest/admin-guide/mm/numa_memory_policy.html>.
     fn new(
+        executor_id: ExecutorId,
         notifier: Arc<sys::SleepNotifier>,
         cpu_binding: Option<impl IntoIterator<Item = usize>>,
         mut config: LocalExecutorConfig,
@@ -2075,11 +1276,8 @@ impl LocalExecutor {
             Some(cpu_set) => bind_to_cpu_set(cpu_set)?,
             None => config.spin_before_park = None,
         }
-        let queues = Rc::new(RefCell::new(ExecutorQueues::new(
-            config.preempt_timer,
-            config.spin_before_park,
-        )));
-        let id = notifier.id();
+        let id = executor_id.as_usize();
+        debug_assert_eq!(id, notifier.id());
         let reactor = Rc::new(reactor::Reactor::new(
             notifier,
             config.io_memory,
@@ -2088,28 +1286,20 @@ impl LocalExecutor {
             blocking_thread,
             config.recv_buffers,
         )?);
-        let dns = RefCell::new(crate::net::dns::LazyDnsResolver::new(config.dns_config));
-        let tasks = Rc::new(TaskRegistry::new(WeakExecutorContext::new(
-            id,
-            &queues,
-            &reactor,
-            config.on_unobserved_panic.clone(),
-        )));
+        let dns = crate::net::dns::LazyDnsResolver::new(config.dns_config);
+        let stall_detector = config
+            .detect_stalls
+            .map(|x| StallDetector::new(id, x).map(Rc::new))
+            .transpose()?;
+        let backend =
+            LinuxBackend::new(id, reactor, dns, config.on_unobserved_panic, stall_detector);
         trace!(id = id, "Creating executor");
         Ok(LocalExecutor {
-            context: ExecutorContext {
-                queues,
-                tasks,
-                id,
-                reactor,
-                dns,
-                on_unobserved_panic: config.on_unobserved_panic,
-            },
-            stall_detector: RefCell::new(
-                config
-                    .detect_stalls
-                    .map(|x| StallDetector::new(id, x).map(Rc::new))
-                    .transpose()?,
+            core: CoreExecutor::new(
+                executor_id,
+                config.preempt_timer,
+                config.spin_before_park,
+                backend,
             ),
         })
     }
@@ -2127,11 +1317,10 @@ impl LocalExecutor {
         &self,
         handler: Option<Box<dyn stall::StallDetectionHandler + 'static>>,
     ) -> Result<()> {
-        self.stall_detector.replace(
-            handler
-                .map(|x| StallDetector::new(self.context.id, x).map(Rc::new))
-                .transpose()?,
-        );
+        let detector = handler
+            .map(|x| StallDetector::new(self.core.id(), x).map(Rc::new))
+            .transpose()?;
+        self.core.backend().set_stall_detector(detector);
         Ok(())
     }
 
@@ -2145,7 +1334,7 @@ impl LocalExecutor {
     /// println!("My ID: {}", local_ex.id());
     /// ```
     pub fn id(&self) -> usize {
-        self.context.id
+        self.core.id()
     }
 
     #[cfg(test)]
@@ -2153,7 +1342,7 @@ impl LocalExecutor {
     where
         S: Into<String>,
     {
-        self.context.create_task_queue(shares, latency, name)
+        self.core.create_task_queue(shares, latency, name)
     }
 
     /// Removes a task queue.
@@ -2168,7 +1357,9 @@ impl LocalExecutor {
     /// [`run`]: LocalExecutor::run
     /// [`QueueErrorKind::StillActive`]: crate::error::QueueErrorKind::StillActive
     pub fn remove_task_queue(&self, handle: TaskQueueHandle) -> Result<()> {
-        self.context.remove_task_queue(handle)
+        self.core
+            .remove_task_queue(handle)
+            .map_err(|kind| map_queue_error(handle, kind))
     }
 
     /// Spawns a task directly onto this executor instance.
@@ -2214,223 +1405,77 @@ impl LocalExecutor {
     where
         T: 'static,
     {
-        Task(self.context.spawn_internal(future))
+        Task::from_core(self.core.spawn(future))
     }
 
+    #[cfg(test)]
+    fn spawn_into<T>(
+        &self,
+        future: impl Future<Output = T> + 'static,
+        handle: TaskQueueHandle,
+    ) -> Result<Task<T>>
+    where
+        T: 'static,
+    {
+        self.core
+            .context()
+            .spawn_into(future, handle)
+            .map(Task::from_core)
+            .map_err(|kind| map_queue_error(handle, kind))
+    }
+
+    #[cfg(test)]
     fn preempt_timer_duration(&self) -> Duration {
-        self.context.queues.borrow().preempt_timer_duration
+        glommio_core::__private::executor::executor_preempt_timer_duration(&self.core)
     }
 
-    fn spin_before_park(&self) -> Option<Duration> {
-        self.context.queues.borrow().spin_before_park
+    #[cfg(test)]
+    fn run_task_queues(&self) -> bool {
+        glommio_core::__private::executor::executor_run_task_queues_idle(&self.core)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn need_preempt(&self) -> bool {
-        self.context.reactor.need_preempt()
+        self.core.need_preempt()
     }
 
-    /// Services task queues until preempted or until none is runnable.
-    ///
-    /// At least one slice is entered before `need_preempt` can end the round,
-    /// and that first slice polls at least one task before `need_preempt` can
-    /// break its loop, so a zero-duration or already-expired preempt timer
-    /// cannot livelock the executor without making forward progress.
-    ///
-    /// This used to answer whether anything had run, which is a different
-    /// question with the same shape: being interrupted before servicing a queue
-    /// is not the same as having nothing to run, and the caller parks on the
-    /// answer.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn run_task_queues(&self) -> TaskQueueRun {
-        self.context.end_preempted_window();
-        let mut ran_any = false;
-        loop {
-            self.context.reactor.sys.install_eventfd();
-            if ran_any && self.need_preempt() {
-                return if self.context.queues.borrow().active_executors.is_empty() {
-                    TaskQueueRun::Idle
-                } else {
-                    TaskQueueRun::Runnable
-                };
-            }
-            if !self.run_one_task_queue(ran_any) {
-                return TaskQueueRun::Idle;
-            }
-            ran_any = true;
-        }
+    #[cfg(test)]
+    fn queues(
+        &self,
+    ) -> &Rc<RefCell<glommio_core::__private::executor::ExecutorQueues<LinuxBackend>>> {
+        glommio_core::__private::executor::context_queues(self.core.context())
     }
 
-    /// Runs a single task queue, accounting for its runtime and vruntime.
-    ///
-    /// Computes the smallest vruntime out of all the active task queues. This
-    /// value is used to set the vruntime of deactivated task queues when they
-    /// are woken up.
-    ///
-    /// The guard that ends the run is armed before anything else runs: a
-    /// queue's shares manager and the stall detector are user code, and a
-    /// panic in either must not leave the run marked as under way. Neither
-    /// callback runs while the queue is borrowed, so either may query the
-    /// executor without hitting a `BorrowMutError`. The run is ended before
-    /// the stall detector's guard is dropped, since dropping that guard
-    /// reports a stall through user code that can take a while, and the queue
-    /// must not be charged for it. A run that unwinds drops the stall guard
-    /// first.
-    ///
-    /// When `ran_in_round` is `false` (this is the first slice of the round),
-    /// `need_preempt` does not cut the loop short before the first task is
-    /// polled, guaranteeing forward progress even under a zero-duration or
-    /// already-expired preempt timer. Clearing `yielded` before the first poll
-    /// likewise prevents any setup callback (`SharesManager` or
-    /// `StallDetectionHandler::threshold`) from ending the slice before a
-    /// runnable task is polled.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    fn run_one_task_queue(&self, ran_in_round: bool) -> bool {
-        let mut tq = self.context.queues.borrow_mut();
-        let candidate = tq.active_executors.pop();
-        tq.stats.scheduler_runs += 1;
-
-        if candidate.is_none() {
-            return false;
-        }
-
-        let queue = candidate.unwrap();
-        tq.active_executing = Some(queue.clone());
-        tq.in_slice = true;
-        let least_vruntime = tq.default_vruntime;
-        drop(tq);
-
-        let time = Instant::now();
-        let mut run = scopeguard::guard((queue, 0, None), |(queue, tasks_executed, preempted)| {
-            let preempted = preempted.map(|task| (task, least_vruntime));
-            self.finish_task_queue_run(queue, time.elapsed(), tasks_executed, preempted)
-        });
-        TaskQueue::prepare_to_run(&run.0, time, &self.context.reactor);
-
-        let detector = self.stall_detector.borrow().clone();
-        let _stall_guard = detector.as_ref().map(|x| {
-            let (index, name) = {
-                let queue = run.0.borrow();
-                (queue.stats.index, queue.name.clone())
-            };
-            x.enter_task_queue(index, name, time, self.preempt_timer_duration())
-        });
-        let mut last = None;
-        loop {
-            if (ran_in_round || last.is_some()) && self.need_preempt() {
-                run.2 = Some(last);
-                break;
-            }
-            let mut queue_ref = run.0.borrow_mut();
-            if last.is_none() {
-                queue_ref.yielded = false;
-            }
-            let runnable = if queue_ref.yielded() {
-                None
-            } else {
-                queue_ref.get_task()
-            };
-            drop(queue_ref);
-
-            if let Some(r) = runnable {
-                last = Some(r.address());
-                r.run();
-                run.1 += 1;
-            } else {
-                if self.need_preempt() {
-                    run.2 = Some(last);
-                }
-                break;
-            }
-        }
-        drop(run);
-        true
+    #[cfg(test)]
+    fn get_queue(
+        &self,
+        handle: &TaskQueueHandle,
+    ) -> Option<Rc<RefCell<glommio_core::__private::executor::TaskQueue<LinuxBackend>>>> {
+        glommio_core::__private::executor::context_get_queue(self.core.context(), handle)
     }
 
-    /// Accounts a queue's run and returns it to the scheduler.
-    ///
-    /// Runs on unwind as well: a panicking task leaves its queue active, and a
-    /// queue left active outside the heap is never pushed again, so the
-    /// executor would park forever on its next `run`.
-    ///
-    /// `preempted` is set if `need_preempt` ended the run: the address of
-    /// the task that was running, or `None` if it ended the run before any
-    /// task was polled, and the least vruntime as the run began.
-    /// The task polled last is remembered alongside any task a window opened
-    /// earlier in the run already remembers, from a task's inline first poll.
-    /// A queue whose only runnable is held stays runnable, so that it keeps
-    /// the vruntime it was charged.
-    ///
-    /// Only a run that `need_preempt` ended can have a window open when it
-    /// returns normally: a window opens during a run only when the timer fires
-    /// in an inline poll, by a task or by cleanup as the run is set up, nothing
-    /// polls the rings while tasks run, and so the run loop ends the run on
-    /// `need_preempt` at its next check, which can come before it polls any
-    /// task. A run that unwinds can end before that check, though, so whether
-    /// the window holds the queue's only runnable is asked however the run
-    /// ended.
-    ///
-    /// When charging the run overflows, every queue's vruntime is reset to
-    /// zero and the heap rebuilt.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    #[cfg(test)]
+    fn end_preempted_window(&self) {
+        glommio_core::__private::executor::context_end_preempted_window(self.core.context());
+    }
+
+    #[cfg(test)]
     fn finish_task_queue_run(
         &self,
-        queue: Rc<RefCell<TaskQueue>>,
+        queue: Rc<RefCell<glommio_core::__private::executor::TaskQueue<LinuxBackend>>>,
         runtime: Duration,
         tasks_executed_this_loop: u64,
         preempted: Option<(Option<usize>, u64)>,
     ) {
-        let (mut need_repush, vruntime) = {
-            let mut state = queue.borrow_mut();
-            let last_vruntime = state.account_vruntime(runtime);
-            (state.is_active(), last_vruntime)
-        };
-
-        let mut tq = self.context.queues.borrow_mut();
-        tq.active_executing = None;
-        tq.in_slice = false;
-        tq.stats.executor_runtime += runtime;
-        tq.stats.tasks_executed += tasks_executed_this_loop;
-        let vruntime = match vruntime {
-            Some(x) => x,
-            None => {
-                tq.reset_vruntimes();
-                0
-            }
-        };
-        let displaced = if let Some((last, least)) = preempted {
-            tq.preempted_last(&queue, last, least)
-        } else {
-            debug_assert!(
-                tq.preempted.is_none() || std::thread::panicking(),
-                "a window opened in a slice that need_preempt did not end"
-            );
-            None
-        };
-        if !need_repush && tq.preempted.is_some() {
-            let index = queue.borrow().index();
-            if tq.preempted.as_ref().is_some_and(|p| p.holds_for(index)) {
-                queue.borrow_mut().active = true;
-                need_repush = true;
-            }
-        }
-
-        if need_repush {
-            tq.push_runnable(queue);
-        }
-
-        tq.default_vruntime = tq
-            .active_executors
-            .peek()
-            .map(|x| x.borrow().vruntime)
-            .unwrap_or(vruntime);
-        drop(tq);
-        if let Some(displaced) = displaced {
-            self.context.requeue(displaced);
-        }
+        glommio_core::__private::executor::executor_finish_task_queue_run(
+            &self.core,
+            queue,
+            runtime,
+            tasks_executed_this_loop,
+            preempted,
+            std::thread::panicking(),
+        );
     }
 
     /// Runs the executor until the given future completes.
@@ -2453,109 +1498,15 @@ impl LocalExecutor {
     ///
     /// The main future can't be canceled, and its join handle is `None` only
     /// upon cancellation or panic, so in case of panic this just propagates.
-    ///
-    /// # Safety
-    /// Internal invariant: `spawn_into_unchecked` spawns the non-`'static` root
-    /// future onto the default queue. On both normal return and unwind,
-    /// `_window` closes any open preempted window first, then `future`'s guard
-    /// enters `with_cleanup(None, ...)` (so destructors that query
-    /// `current_task_queue` or spawn work see the default queue with
-    /// `in_slice = false`), calls `cancel_in_place` to drop `F` synchronously
-    /// (the root task is never `RUNNING` once execution returns or unwinds
-    /// here, because `PollGuard::drop` clears `RUNNING` and drops `F` before
-    /// unwinding), and drops the `JoinHandle` to synchronously extract and drop
-    /// any unread output `T`. The schedule closure captures only `'static`
-    /// `Rc<Scheduler>`, so no non-`'static` references can outlive `run`.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
-        let run = |this: &Self| {
-            let cx = &mut Context::from_waker(Waker::noop());
-
-            let spin_before_park = self.spin_before_park().unwrap_or_default();
-
-            let future = unsafe {
-                this.context
-                    .spawn_into_unchecked(future, TaskQueueHandle::default())
-            }
-            .unwrap()
-            .detach();
-            let mut future = scopeguard::guard(future, |future| {
-                this.context.with_cleanup(None, || {
-                    future.cancel_in_place();
-                    drop(future);
-                });
-            });
-            let _window = scopeguard::guard((), |()| this.context.end_preempted_window());
-
-            let mut pre_time = Instant::now();
-            loop {
-                if let Poll::Ready(t) = Pin::new(&mut *future).poll(cx) {
-                    let cur_time = Instant::now();
-                    this.context.queues.borrow_mut().stats.total_runtime += cur_time - pre_time;
-                    break t.unwrap();
-                }
-
-                this.context
-                    .reactor
-                    .react(|| Some(this.preempt_timer_duration()), false)
-                    .expect("Failed to poll io! This is actually pretty bad!");
-
-                let queues = this.run_task_queues();
-
-                let cur_time = Instant::now();
-                this.context.queues.borrow_mut().stats.total_runtime += cur_time - pre_time;
-                pre_time = cur_time;
-                if queues == TaskQueueRun::Idle {
-                    if let Poll::Ready(t) = Pin::new(&mut *future).poll(cx) {
-                        break t.unwrap();
-                    } else {
-                        while !this.context.reactor.spin_poll_io().unwrap() {
-                            if pre_time.elapsed() > spin_before_park {
-                                this.context.end_preempted_window();
-                                #[cfg(test)]
-                                if let Some(hook) =
-                                    BEFORE_PARK.with(|hook| hook.borrow_mut().take())
-                                {
-                                    hook();
-                                }
-                                debug_assert!(
-                                    this.context.queues.borrow().active_executors.is_empty(),
-                                    "parking with {} runnable task queues: nothing will wake us",
-                                    this.context.queues.borrow().active_executors.len()
-                                );
-                                this.context
-                                    .reactor
-                                    .react(|| None, true)
-                                    .expect("Failed to park! This is actually pretty bad!");
-                                break;
-                            }
-                        }
-                        pre_time = Instant::now();
-                    }
-                }
-            }
-        };
-
-        assert!(
-            executor_id().is_none(),
-            "There is already an LocalExecutor running on this thread"
-        );
-        self.context.enter(|| run(self))
+        self.core.run(future)
     }
 }
 
 impl Drop for LocalExecutor {
-    fn drop(&mut self) {
-        let shutdown = || {
-            sys::get_sleep_notifier_for(self.context.id)
-                .expect("executor's sleep notifier disappeared before shutdown")
-                .close_foreign_wakes();
-            self.context.tasks.request_shutdown();
-        };
-
-        self.context.with_cleanup(None, shutdown);
-    }
+    /// Preserves `LocalExecutor`'s direct `Drop` impl in `glommio`'s public
+    /// API; the actual shutdown drain runs in [`CoreExecutor::drop`].
+    fn drop(&mut self) {}
 }
 
 /// Spawns a single-threaded executor with default settings on the current
@@ -2582,6 +1533,20 @@ impl Default for LocalExecutor {
         LocalExecutorBuilder::new(Placement::Unbound)
             .make()
             .unwrap()
+    }
+}
+
+/// Private drop-cancelling wrapper around [`task::JoinHandle`] so [`Task`]
+/// cancels on drop without exposing a new direct `Drop` impl in `glommio`'s
+/// public API.
+#[derive(Debug)]
+struct TaskHandle<T>(Option<task::JoinHandle<T>>);
+
+impl<T> Drop for TaskHandle<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.cancel();
+        }
     }
 }
 
@@ -2650,9 +1615,14 @@ impl Default for LocalExecutor {
 /// ```
 #[must_use = "tasks get canceled when dropped, use `.detach()` to run them in the background"]
 #[derive(Debug)]
-pub struct Task<T>(multitask::Task<T>);
+pub struct Task<T>(TaskHandle<T>);
 
 impl<T> Task<T> {
+    #[inline]
+    fn from_core(task: glommio_core::executor::Task<T>) -> Self {
+        Self(TaskHandle(Some(task::JoinHandle::from_core(task.detach()))))
+    }
+
     /// Detaches the task to let it keep running in the background.
     ///
     /// # Examples
@@ -2673,14 +1643,16 @@ impl<T> Task<T> {
     ///     Timer::new(std::time::Duration::from_micros(100)).await;
     /// })
     /// ```
-    pub fn detach(self) -> task::JoinHandle<T> {
-        self.0.detach()
+    pub fn detach(mut self) -> task::JoinHandle<T> {
+        self.0 .0.take().unwrap()
     }
 
     /// Cancels the task and drops its future immediately if it is not currently
     /// being polled.
     pub(crate) fn cancel_in_place(&self) {
-        self.0.cancel_in_place();
+        if let Some(handle) = &self.0 .0 {
+            handle.cancel_in_place();
+        }
     }
 
     /// Cancels the task and waits for it to stop running.
@@ -2711,8 +1683,10 @@ impl<T> Task<T> {
     ///     task.cancel().await;
     /// });
     /// ```
-    pub async fn cancel(self) -> Option<T> {
-        self.0.cancel().await
+    pub async fn cancel(mut self) -> Option<T> {
+        let handle = self.0 .0.take().unwrap();
+        handle.cancel();
+        handle.await
     }
 }
 
@@ -2720,7 +1694,9 @@ impl<T> Future for Task<T> {
     type Output = T;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
+        Pin::new(self.0 .0.as_mut().unwrap())
+            .poll(cx)
+            .map(|output| output.expect("task has failed"))
     }
 }
 
@@ -2868,7 +1844,17 @@ impl<T> Future for Task<T> {
 #[must_use = "scoped tasks get canceled when dropped, use a standard Task and `.detach()` to run \
               them in the background"]
 #[derive(Debug)]
-pub struct ScopedTask<'a, T>(multitask::Task<T>, PhantomData<&'a T>);
+pub struct ScopedTask<'a, T>(Option<task::JoinHandle<T>>, PhantomData<&'a T>);
+
+impl<'a, T> ScopedTask<'a, T> {
+    #[inline]
+    fn from_core(task: glommio_core::executor::Task<T>) -> Self {
+        Self(
+            Some(task::JoinHandle::from_core(task.detach())),
+            PhantomData,
+        )
+    }
+}
 
 impl<T> ScopedTask<'_, T> {
     /// Cancels the task and waits for it to stop running.
@@ -2902,9 +1888,9 @@ impl<T> ScopedTask<'_, T> {
     /// });
     /// ```
     pub async fn cancel(mut self) -> Option<T> {
-        let task = self.0.take();
-        task.cancel_in_place();
-        task.cancel().await
+        let handle = self.0.take().unwrap();
+        handle.cancel_in_place();
+        handle.await
     }
 }
 
@@ -2912,7 +1898,9 @@ impl<T> Drop for ScopedTask<'_, T> {
     /// The future may borrow from the scope that is ending, so unlike a
     /// [`Task`]'s it cannot be left for the executor to drop later.
     fn drop(&mut self) {
-        self.0.cancel_in_place();
+        if let Some(handle) = &self.0 {
+            handle.cancel_in_place();
+        }
     }
 }
 
@@ -2920,7 +1908,9 @@ impl<T> Future for ScopedTask<'_, T> {
     type Output = T;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
+        Pin::new(self.0.as_mut().unwrap())
+            .poll(cx)
+            .map(|output| output.expect("task has failed"))
     }
 }
 
@@ -3252,18 +2242,8 @@ impl ExecutorProxy {
     /// [`RefMut`]: https://doc.rust-lang.org/std/cell/struct.RefMut.html
     #[inline(always)]
     pub fn need_preempt(&self) -> bool {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX
-            .try_with(|local_ex| local_ex.need_preempt())
-            .unwrap_or(false);
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .map(|ex| ex.need_preempt())
-                .unwrap_or_default()
-        };
+        CoreContext::<LinuxBackend>::try_with_current(|local_ex| local_ex.need_preempt())
+            .unwrap_or(false)
     }
 
     /// Conditionally yields the current task queue. The scheduler may then
@@ -3287,30 +2267,18 @@ impl ExecutorProxy {
     /// happens.
     #[inline(always)]
     pub async fn yield_if_needed(&self) {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        {
-            let need_yield = LOCAL_EX
-                .try_with(|local_ex| {
-                    if local_ex.need_preempt() {
-                        local_ex.mark_me_for_yield();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-
-            if need_yield {
-                futures_lite::future::yield_now().await;
+        let need_yield = CoreContext::<LinuxBackend>::try_with_current(|local_ex| {
+            if local_ex.need_preempt() {
+                local_ex.mark_me_for_yield();
+                true
+            } else {
+                false
             }
-        }
+        })
+        .unwrap_or(false);
 
-        #[cfg(all(nightly, feature = "native-tls"))]
-        unsafe {
-            if self.need_preempt() {
-                (*LOCAL_EX).mark_me_for_yield();
-                futures_lite::future::yield_now().await;
-            }
+        if need_yield {
+            futures_lite::future::yield_now().await;
         }
     }
 
@@ -3333,35 +2301,17 @@ impl ExecutorProxy {
     /// [`ExecutorProxy::yield_if_needed`] instead is the better choice.
     #[inline(always)]
     pub async fn yield_task_queue_now(&self) {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        {
-            LOCAL_EX.try_with(|local_ex| {
-                local_ex.mark_me_for_yield();
-            });
-            futures_lite::future::yield_now().await;
-        }
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        {
-            if let Some(local_ex) = unsafe { LOCAL_EX.as_ref() } {
-                local_ex.mark_me_for_yield();
-            }
-            futures_lite::future::yield_now().await;
-        }
+        CoreContext::<LinuxBackend>::try_with_current(|local_ex| {
+            local_ex.mark_me_for_yield();
+        });
+        futures_lite::future::yield_now().await;
     }
 
     #[inline(always)]
     pub(crate) fn reactor(&self) -> Rc<reactor::Reactor> {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.get_reactor());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .get_reactor()
-        };
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            Rc::clone(local_ex.backend().reactor())
+        })
     }
 
     /// Returns the id of the current executor
@@ -3382,16 +2332,7 @@ impl ExecutorProxy {
     /// });
     /// ```
     pub fn id(&self) -> usize {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.id());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .id()
-        };
+        CoreContext::<LinuxBackend>::with_current(|local_ex| local_ex.id())
     }
 
     /// Creates a new task queue, with a given latency hint and the provided
@@ -3435,16 +2376,9 @@ impl ExecutorProxy {
         latency: Latency,
         name: &str,
     ) -> TaskQueueHandle {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.create_task_queue(shares, latency, name));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .create_task_queue(shares, latency, name)
-        };
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex.create_task_queue(shares, latency, name)
+        })
     }
 
     /// Returns the [`TaskQueueHandle`] that represents the TaskQueue currently
@@ -3485,30 +2419,16 @@ impl ExecutorProxy {
     /// ex.join().unwrap();
     /// ```
     pub fn current_task_queue(&self) -> TaskQueueHandle {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.current_task_queue());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .current_task_queue()
-        };
+        CoreContext::<LinuxBackend>::with_current(|local_ex| local_ex.current_task_queue())
     }
 
     /// Removes a task queue, as [`LocalExecutor::remove_task_queue`] does.
     pub(crate) fn remove_task_queue(&self, handle: TaskQueueHandle) -> Result<()> {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.remove_task_queue(handle));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex
                 .remove_task_queue(handle)
-        };
+                .map_err(|kind| map_queue_error(handle, kind))
+        })
     }
 
     /// Returns a [`Result`] with its `Ok` value wrapping a [`TaskQueueStats`]
@@ -3546,22 +2466,11 @@ impl ExecutorProxy {
     /// [`QueueErrorKind`]: crate::error::QueueErrorKind
     /// [`Result`]: https://doc.rust-lang.org/std/result/enum.Result.html
     pub fn task_queue_stats(&self, handle: TaskQueueHandle) -> Result<TaskQueueStats> {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| match local_ex.get_queue(&handle) {
-            Some(x) => Ok(x.borrow_mut().stats.take()),
-            None => Err(GlommioError::queue_not_found(handle.index)),
-        });
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return match unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .get_queue(&handle)
-        } {
-            Some(x) => Ok(x.borrow_mut().stats.take()),
-            None => Err(GlommioError::queue_not_found(handle.index)),
-        };
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex
+                .task_queue_stats(handle)
+                .map_err(|kind| map_queue_error(handle, kind))
+        })
     }
 
     /// Returns a collection of [`TaskQueueStats`] with information about all
@@ -3601,35 +2510,11 @@ impl ExecutorProxy {
     /// [`ExecutorStats`]: struct.ExecutorStats.html
     /// [`Result`]: https://doc.rust-lang.org/std/result/enum.Result.html
     /// [`Extend`]: https://doc.rust-lang.org/std/iter/trait.Extend.html
-    pub fn all_task_queue_stats<V>(&self, mut output: V) -> V
+    pub fn all_task_queue_stats<V>(&self, output: V) -> V
     where
         V: Extend<TaskQueueStats>,
     {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        LOCAL_EX.with(|local_ex| {
-            output.extend(
-                local_ex
-                    .queues
-                    .borrow()
-                    .available_executors
-                    .values()
-                    .map(|x| x.borrow_mut().stats.take()),
-            );
-        });
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        output.extend(unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .queues
-                .borrow()
-                .available_executors
-                .values()
-                .map(|x| x.borrow_mut().stats.take())
-        });
-
-        output
+        CoreContext::<LinuxBackend>::with_current(|local_ex| local_ex.all_task_queue_stats(output))
     }
 
     /// Returns a [`ExecutorStats`] struct with information about this Executor
@@ -3657,18 +2542,7 @@ impl ExecutorProxy {
     ///
     /// [`ExecutorStats`]: struct.ExecutorStats.html
     pub fn executor_stats(&self) -> ExecutorStats {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| std::mem::take(&mut local_ex.queues.borrow_mut().stats));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return std::mem::take(unsafe {
-            &mut LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .queues
-                .borrow_mut()
-                .stats
-        });
+        CoreContext::<LinuxBackend>::with_current(|local_ex| local_ex.executor_stats())
     }
 
     /// Returns an [`IoStats`] struct with information about IO performed by
@@ -3694,17 +2568,9 @@ impl ExecutorProxy {
     ///
     /// [`IoStats`]: crate::IoStats
     pub fn io_stats(&self) -> IoStats {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.get_reactor().io_stats());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .get_reactor()
-                .io_stats()
-        };
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex.backend().reactor().io_stats()
+        })
     }
 
     /// Returns an [`IoStats`] struct with information about IO performed from
@@ -3740,25 +2606,12 @@ impl ExecutorProxy {
     ///
     /// [`IoStats`]: crate::IoStats
     pub fn task_queue_io_stats(&self, handle: TaskQueueHandle) -> Result<IoStats> {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| {
-            match local_ex.get_reactor().task_queue_io_stats(&handle) {
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            match local_ex.backend().reactor().task_queue_io_stats(&handle) {
                 Some(x) => Ok(x),
-                None => Err(GlommioError::queue_not_found(handle.index)),
+                None => Err(GlommioError::queue_not_found(handle.index())),
             }
-        });
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return match unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .get_reactor()
-                .task_queue_io_stats(&handle)
-        } {
-            Some(x) => Ok(x),
-            None => Err(GlommioError::queue_not_found(handle.index)),
-        };
+        })
     }
 
     /// Spawns a task onto the current single-threaded executor.
@@ -3787,16 +2640,9 @@ impl ExecutorProxy {
     where
         T: 'static,
     {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| Task::<T>(local_ex.spawn_internal(future)));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return Task::<T>(unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .spawn_internal(future)
-        });
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            Task::from_core(local_ex.spawn_internal(future))
+        })
     }
 
     /// Spawns a task onto the current single-threaded executor, in a particular
@@ -3836,17 +2682,12 @@ impl ExecutorProxy {
     where
         T: 'static,
     {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.spawn_into(future, handle).map(Task::<T>));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex
                 .spawn_into(future, handle)
-        }
-        .map(Task::<T>);
+                .map(Task::from_core)
+                .map_err(|kind| map_queue_error(handle, kind))
+        })
     }
 
     /// Spawns a task onto the current single-threaded executor.
@@ -3877,22 +2718,9 @@ impl ExecutorProxy {
         &self,
         future: impl Future<Output = T> + 'a,
     ) -> ScopedTask<'a, T> {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| {
-            ScopedTask::<'a, T>(
-                unsafe { local_ex.spawn_internal_unchecked(future) },
-                PhantomData,
-            )
-        });
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return ScopedTask::<'a, T>(
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .spawn_internal_unchecked(future),
-            PhantomData,
-        );
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            ScopedTask::<'a, T>::from_core(unsafe { local_ex.spawn_internal_unchecked(future) })
+        })
     }
 
     /// Spawns a task onto the current single-threaded executor, in a particular
@@ -3933,33 +2761,18 @@ impl ExecutorProxy {
         future: impl Future<Output = T> + 'a,
         handle: TaskQueueHandle,
     ) -> Result<ScopedTask<'a, T>> {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| {
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
             unsafe { local_ex.spawn_into_unchecked(future, handle) }
-                .map(|x| ScopedTask::<'a, T>(x, PhantomData))
-        });
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return LOCAL_EX
-            .as_ref()
-            .expect("this thread doesn't have a LocalExecutor running")
-            .spawn_into_unchecked(future, handle)
-            .map(|x| ScopedTask::<'a, T>(x, PhantomData));
+                .map(ScopedTask::<'a, T>::from_core)
+                .map_err(|kind| map_queue_error(handle, kind))
+        })
     }
 
     /// The policy the running executor was built with.
     fn current_unobserved_panic() -> UnobservedPanic {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|local_ex| local_ex.on_unobserved_panic.clone());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .on_unobserved_panic
-                .clone()
-        }
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex.backend().on_unobserved_panic()
+        })
     }
 
     /// Spawns a blocking task into a background thread where blocking is
@@ -4023,18 +2836,9 @@ impl ExecutorProxy {
             outcome.lock().unwrap().outcome = produced;
         });
 
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        let waiter =
-            LOCAL_EX.with(move |local_ex| local_ex.reactor.run_blocking(Box::new(f_inner)));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        let waiter = unsafe {
-            LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .reactor
-                .run_blocking(Box::new(f_inner))
-        };
+        let waiter = CoreContext::<LinuxBackend>::with_current(move |local_ex| {
+            local_ex.backend().reactor().run_blocking(Box::new(f_inner))
+        });
 
         async move {
             let source = waiter.await;
@@ -4078,11 +2882,16 @@ mod test {
             Arc, Mutex,
         },
         task::Waker,
+        time::Instant,
     };
 
     use futures::{
         future::{join, join_all, poll_fn},
         join,
+    };
+    use glommio_core::__private::executor::{
+        context_get_queue, context_queues, context_requeue, context_tasks, queues_preempted_last,
+        Held, Preempted, Runnable,
     };
 
     use crate::{
@@ -4094,6 +2903,9 @@ mod test {
     };
 
     use super::*;
+
+    type TaskQueue = glommio_core::__private::executor::TaskQueue<LinuxBackend>;
+    type ExecutorQueues = glommio_core::__private::executor::ExecutorQueues<LinuxBackend>;
 
     fn eventfd_count() -> usize {
         fs::read_dir("/proc/self/fd")
@@ -4202,9 +3014,10 @@ mod test {
             Default::default(),
             "long",
             Shares::Static(1),
-            IoRequirements::default(),
+            Latency::NotImportant,
             0,
             ex.task_registry(),
+            Instant::now(),
         );
         let two_hours = Duration::from_secs(2 * 3600);
         assert_eq!(
@@ -4216,9 +3029,10 @@ mod test {
             Default::default(),
             "longer",
             Shares::Static(1),
-            IoRequirements::default(),
+            Latency::NotImportant,
             0,
             ex.task_registry(),
+            Instant::now(),
         );
         assert_eq!(
             queue.borrow_mut().account_vruntime(Duration::MAX),
@@ -4236,9 +3050,10 @@ mod test {
             Default::default(),
             "top",
             Shares::Static(1),
-            IoRequirements::default(),
+            Latency::NotImportant,
             0,
             ex.task_registry(),
+            Instant::now(),
         );
         let mut queues = ExecutorQueues::new(Duration::from_millis(20), None);
         queues.default_vruntime = u64::MAX;
@@ -4261,16 +3076,14 @@ mod test {
     fn a_queue_activated_after_a_window_is_placed_by_the_least_runnable_queue() {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let busy = queue("busy");
         let woken = queue("woken");
         let late = queue("late");
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 200;
             busy.borrow_mut().vruntime = 200;
             busy.borrow_mut().active = true;
@@ -4279,8 +3092,8 @@ mod test {
             queues.maybe_activate(woken.clone());
         }
         assert_eq!(woken.borrow().vruntime, 101);
-        ex.context.end_preempted_window();
-        ex.context.queues.borrow_mut().maybe_activate(late.clone());
+        ex.end_preempted_window();
+        ex.queues().borrow_mut().maybe_activate(late.clone());
         assert!(
             late.borrow().vruntime < busy.borrow().vruntime,
             "the late queue was placed at {} behind the busy one at {}",
@@ -4303,17 +3116,15 @@ mod test {
     fn a_preempted_queue_reactivated_in_its_window_goes_behind_the_queues_it_woke() {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let least = queue("least");
         let woken = queue("woken");
         let preempted = queue("preempted");
         let (runnable, address, _) = unscheduled_in(&ex, preempted.clone());
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 0;
             least.borrow_mut().vruntime = 0;
             least.borrow_mut().active = true;
@@ -4337,11 +3148,11 @@ mod test {
             preempted.borrow().vruntime
         );
         let order: Vec<String> =
-            std::iter::from_fn(|| ex.context.queues.borrow_mut().active_executors.pop())
+            std::iter::from_fn(|| ex.queues().borrow_mut().active_executors.pop())
                 .map(|queue| queue.borrow().name.clone())
                 .collect();
         assert_eq!(order, ["least", "woken", "preempted"]);
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
     }
 
     /// A queue whose slice a window opened for, reactivated in that window, is
@@ -4355,19 +3166,17 @@ mod test {
     #[test]
     fn a_preempted_queue_charged_far_ahead_is_placed_just_behind_the_usual_place() {
         let ex = LocalExecutor::default();
-        let handle =
-            ex.context
-                .create_task_queue(Shares::Static(1), Latency::NotImportant, "preempted");
-        let preempted = ex.context.get_queue(&handle).unwrap();
+        let handle = ex.create_task_queue(Shares::Static(1), Latency::NotImportant, "preempted");
+        let preempted = ex.get_queue(&handle).unwrap();
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 100;
             preempted.borrow_mut().vruntime = 1_000_000;
             queues.preempted = Some(Preempted::new(50, preempted.borrow().index()));
             queues.maybe_activate(preempted.clone());
         }
         assert_eq!(preempted.borrow().vruntime, 102);
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
     }
 
     /// A window opened by a task that cleanup polls inline during a slice
@@ -4453,7 +3262,7 @@ mod test {
                     })
                 });
                 let restored = with_running_queues(|queues| queues.slice_owner.is_none());
-                (slice, cleanup.index, window, restored)
+                (slice, cleanup.index(), window, restored)
             }});
             if !crossed.get() {
                 continue;
@@ -4473,19 +3282,16 @@ mod test {
     #[test]
     fn a_slice_preempted_before_it_polled_a_task_opens_no_window() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queue.borrow_mut().vruntime = 7;
             queue.borrow_mut().active = true;
             queues.active_executing = Some(queue.clone());
             queues.in_slice = true;
         }
         ex.finish_task_queue_run(queue.clone(), Duration::ZERO, 0, Some((None, 5)));
-        assert!(
-            ex.context.queues.borrow().preempted.is_none(),
-            "a window opened"
-        );
+        assert!(ex.queues().borrow().preempted.is_none(), "a window opened");
         assert_eq!(queue.borrow().vruntime, 7);
     }
 
@@ -4495,9 +3301,9 @@ mod test {
     #[test]
     fn a_slice_preempted_before_it_polled_a_task_keeps_the_window_set_up_opened() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queue.borrow_mut().vruntime = 7;
             queue.borrow_mut().active = true;
             queues.preempted = Some(window(1));
@@ -4506,14 +3312,14 @@ mod test {
         }
         ex.finish_task_queue_run(queue.clone(), Duration::ZERO, 0, Some((None, 5)));
         {
-            let queues = ex.context.queues.borrow();
+            let queues = ex.queues().borrow();
             let preempted = queues.preempted.as_ref().expect("the window was dropped");
             assert_eq!(preempted.queue, queue.borrow().index());
             assert!(preempted.last.is_none(), "a last task was remembered");
             assert_eq!(preempted.inline.len(), 1);
         }
         assert_eq!(queue.borrow().vruntime, 8);
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
     }
 
     /// A queue the window woke goes ahead of the queue whose slice opened the
@@ -4527,15 +3333,13 @@ mod test {
     fn a_woken_queue_goes_ahead_of_a_preempted_queue_its_slice_charged_nothing() {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let preempted = queue("preempted");
         let woken = queue("woken");
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 100;
             preempted.borrow_mut().vruntime = 100;
             preempted.borrow_mut().active = true;
@@ -4545,7 +3349,7 @@ mod test {
         }
         ex.finish_task_queue_run(preempted.clone(), Duration::ZERO, 1, Some((Some(1), 100)));
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.maybe_activate(woken.clone());
             queues.maybe_activate(preempted.clone());
         }
@@ -4555,7 +3359,7 @@ mod test {
             woken.borrow().vruntime,
             preempted.borrow().vruntime
         );
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
     }
 
     /// Ends a preempted slice of a queue charged 7, which began with the least
@@ -4565,10 +3369,8 @@ mod test {
     fn order_after_a_preempted_slice_that_keeps_its_queue_runnable(others: usize) -> Vec<String> {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let preempted = queue("preempted");
         let woken = queue("woken");
@@ -4579,7 +3381,7 @@ mod test {
         let (last, address, _) = unscheduled_in(&ex, preempted.clone());
         preempted.borrow_mut().runnables.push_back(last);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 5;
             preempted.borrow_mut().vruntime = 7;
             preempted.borrow_mut().active = true;
@@ -4597,17 +3399,17 @@ mod test {
             preempted.borrow().is_active(),
             "the preempted queue went idle"
         );
-        ex.context.queues.borrow_mut().maybe_activate(woken.clone());
+        ex.queues().borrow_mut().maybe_activate(woken.clone());
         assert!(
             woken.borrow().vruntime < preempted.borrow().vruntime,
             "the woken queue at {} does not go ahead of the preempted one at {}",
             woken.borrow().vruntime,
             preempted.borrow().vruntime
         );
-        let order = std::iter::from_fn(|| ex.context.queues.borrow_mut().active_executors.pop())
+        let order = std::iter::from_fn(|| ex.queues().borrow_mut().active_executors.pop())
             .map(|queue| queue.borrow().name.clone())
             .collect();
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         order
     }
 
@@ -4644,15 +3446,13 @@ mod test {
     fn a_woken_queue_charged_the_same_goes_ahead_of_the_preempted_queue() {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let preempted = queue("preempted");
         let woken = queue("woken");
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 100;
             preempted.borrow_mut().vruntime = 150;
             preempted.borrow_mut().active = true;
@@ -4665,9 +3465,9 @@ mod test {
             !preempted.borrow().is_active(),
             "the preempted queue is runnable"
         );
-        assert_eq!(ex.context.queues.borrow().default_vruntime, 150);
+        assert_eq!(ex.queues().borrow().default_vruntime, 150);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.maybe_activate(preempted.clone());
             queues.maybe_activate(woken.clone());
         }
@@ -4678,11 +3478,11 @@ mod test {
             preempted.borrow().vruntime
         );
         let order: Vec<String> =
-            std::iter::from_fn(|| ex.context.queues.borrow_mut().active_executors.pop())
+            std::iter::from_fn(|| ex.queues().borrow_mut().active_executors.pop())
                 .map(|queue| queue.borrow().name.clone())
                 .collect();
         assert_eq!(order, ["woken", "preempted"]);
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
     }
 
     /// Idle queues of equal shares woken one after another run in the order
@@ -4731,17 +3531,15 @@ mod test {
     fn a_queue_repushed_after_its_slice_goes_behind_queues_of_equal_vruntime() {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let repushed = queue("repushed");
         let waiting = ["a", "b", "c", "d"].map(queue);
         let (runnable, _, _) = unscheduled_in(&ex, repushed.clone());
         repushed.borrow_mut().runnables.push_back(runnable);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.default_vruntime = 10;
             queues.maybe_activate(repushed.clone());
             let running = queues.active_executors.pop().unwrap();
@@ -4755,7 +3553,7 @@ mod test {
         ex.finish_task_queue_run(repushed.clone(), Duration::ZERO, 1, None);
         assert_eq!(repushed.borrow().vruntime, waiting[0].borrow().vruntime);
         let order: Vec<String> =
-            std::iter::from_fn(|| ex.context.queues.borrow_mut().active_executors.pop())
+            std::iter::from_fn(|| ex.queues().borrow_mut().active_executors.pop())
                 .map(|queue| queue.borrow().name.clone())
                 .collect();
         assert_eq!(order, ["a", "b", "c", "d", "repushed"]);
@@ -4770,10 +3568,8 @@ mod test {
     fn queues_reset_by_a_vruntime_overflow_run_in_the_order_they_entered() {
         let ex = LocalExecutor::default();
         let queue = |name: &str| {
-            let handle =
-                ex.context
-                    .create_task_queue(Shares::default(), Latency::NotImportant, name);
-            ex.context.get_queue(&handle).unwrap()
+            let handle = ex.create_task_queue(Shares::default(), Latency::NotImportant, name);
+            ex.get_queue(&handle).unwrap()
         };
         let overflowed = queue("overflowed");
         let a = queue("a");
@@ -4781,7 +3577,7 @@ mod test {
         let (runnable, _, _) = unscheduled_in(&ex, overflowed.clone());
         overflowed.borrow_mut().runnables.push_back(runnable);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             for (queue, vruntime) in [(&a, 10), (&b, 5)] {
                 queue.borrow_mut().vruntime = vruntime;
                 queue.borrow_mut().active = true;
@@ -4795,7 +3591,7 @@ mod test {
         ex.finish_task_queue_run(overflowed.clone(), Duration::from_micros(1), 1, None);
         assert_eq!(overflowed.borrow().vruntime, 0);
         let order: Vec<String> =
-            std::iter::from_fn(|| ex.context.queues.borrow_mut().active_executors.pop())
+            std::iter::from_fn(|| ex.queues().borrow_mut().active_executors.pop())
                 .map(|queue| queue.borrow().name.clone())
                 .collect();
         assert_eq!(order, ["a", "b", "overflowed"]);
@@ -4904,7 +3700,7 @@ mod test {
                 async move {
                     unreachable!("Should not have executed this");
                 },
-                TaskQueueHandle { index: 1 },
+                glommio_core::__private::executor::task_queue_handle(1),
             );
 
             if task.is_ok() {
@@ -4967,7 +3763,6 @@ mod test {
             let lat_status = Rc::new(RefCell::new(false));
 
             let nolat = local_ex
-                .context
                 .spawn_into(
                     crate::enclose! { (nolat_started, lat_status)
                         async move {
@@ -4990,7 +3785,6 @@ mod test {
                 .unwrap();
 
             let lat = local_ex
-                .context
                 .spawn_into(
                     crate::enclose! { (nolat_started, lat_status)
                         async move {
@@ -5027,21 +3821,21 @@ mod test {
                 "test2",
             );
 
-            let id1 = tq1.index;
-            let id2 = tq2.index;
+            let id1 = tq1.index();
+            let id2 = tq2.index();
             let j0 = crate::spawn_local(async {
-                assert_eq!(crate::executor().current_task_queue().index, 0);
+                assert_eq!(crate::executor().current_task_queue().index(), 0);
             });
             let j1 = crate::spawn_local_into(
                 async move {
-                    assert_eq!(crate::executor().current_task_queue().index, id1);
+                    assert_eq!(crate::executor().current_task_queue().index(), id1);
                 },
                 tq1,
             )
             .unwrap();
             let j2 = crate::spawn_local_into(
                 async move {
-                    assert_eq!(crate::executor().current_task_queue().index, id2);
+                    assert_eq!(crate::executor().current_task_queue().index(), id2);
                 },
                 tq2,
             )
@@ -5073,7 +3867,6 @@ mod test {
             let second_status = Rc::new(RefCell::new(0));
 
             let first = local_ex
-                .context
                 .spawn_into(
                     crate::enclose! { (first_started, second_status)
                         async move {
@@ -5100,7 +3893,6 @@ mod test {
                 .unwrap();
 
             let second = local_ex
-                .context
                 .spawn_into(
                     crate::enclose! { (first_started, second_status)
                         async move {
@@ -6346,14 +5138,7 @@ mod test {
     #[test]
     fn local_executor_unset() {
         LocalExecutor::default().run(async {});
-
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-
-        assert!(!LOCAL_EX.is_set());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-
-        assert!(unsafe { LOCAL_EX.is_null() });
+        assert!(!CoreContext::<LinuxBackend>::is_slot_set());
     }
 
     #[test]
@@ -6364,14 +5149,7 @@ mod test {
             });
         });
         assert!(res.is_err());
-
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-
-        assert!(!LOCAL_EX.is_set());
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-
-        assert!(unsafe { LOCAL_EX.is_null() });
+        assert!(!CoreContext::<LinuxBackend>::is_slot_set());
     }
 
     #[test]
@@ -7639,16 +6417,16 @@ mod test {
             .unwrap();
         ex.run(async { while !crate::executor().need_preempt() {} });
         assert!(
-            ex.context.queues.borrow().preempted.is_none(),
+            ex.queues().borrow().preempted.is_none(),
             "the task that spent the last slice is still remembered"
         );
 
         let (ex, _, _) = run_ending_with_a_held_task();
         assert!(
-            ex.context.queues.borrow().preempted.is_none(),
+            ex.queues().borrow().preempted.is_none(),
             "the held task is still remembered"
         );
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         assert_eq!(
             queue.borrow().runnables.len(),
             1,
@@ -7980,7 +6758,7 @@ mod test {
     fn unscheduled_in(
         ex: &LocalExecutor,
         queue: Rc<RefCell<TaskQueue>>,
-    ) -> (multitask::Runnable, usize, Rc<Cell<bool>>) {
+    ) -> (Runnable, usize, Rc<Cell<bool>>) {
         struct Dropped(Rc<Cell<bool>>);
 
         impl Drop for Dropped {
@@ -7991,7 +6769,7 @@ mod test {
 
         let dropped = Rc::new(Cell::new(false));
         let guard = Dropped(dropped.clone());
-        let scheduler = queue.borrow().scheduler.clone();
+        let scheduler = queue.borrow().scheduler();
         let (runnable, handle) =
             scheduler.spawn_unscheduled(ex.task_registry(), queue, async move {
                 drop(guard);
@@ -8003,8 +6781,8 @@ mod test {
 
     /// A runnable for a task in the default queue that nothing has scheduled,
     /// its address, and a flag its future sets when it is dropped.
-    fn unscheduled(ex: &LocalExecutor) -> (multitask::Runnable, usize, Rc<Cell<bool>>) {
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+    fn unscheduled(ex: &LocalExecutor) -> (Runnable, usize, Rc<Cell<bool>>) {
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         unscheduled_in(ex, queue)
     }
 
@@ -8024,17 +6802,17 @@ mod test {
     #[test]
     fn holding_a_task_activates_its_queue() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         let (runnable, address, _) = unscheduled(&ex);
         assert!(!queue.borrow().is_active());
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.preempted = Some(window(address));
             assert!(matches!(queues.hold(&queue, runnable), Ok(None)));
         }
         assert!(queue.borrow().is_active());
         assert!(queue.borrow().runnables.is_empty());
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         assert_eq!(queue.borrow().runnables.len(), 1);
     }
 
@@ -8045,10 +6823,10 @@ mod test {
     #[test]
     fn a_queue_whose_only_task_is_held_stays_runnable() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         let (runnable, address, _) = unscheduled(&ex);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.preempted = Some(window(address));
             assert!(matches!(queues.hold(&queue, runnable), Ok(None)));
             queues.active_executors.clear();
@@ -8062,11 +6840,11 @@ mod test {
         );
         assert!(queue.borrow().is_active(), "the queue went idle");
         assert_eq!(
-            ex.context.queues.borrow().active_executors.len(),
+            ex.queues().borrow().active_executors.len(),
             1,
             "the queue was not returned to the scheduler"
         );
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         assert_eq!(queue.borrow().runnables.len(), 1);
     }
 
@@ -8088,10 +6866,10 @@ mod test {
         }
 
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         let (runnable, address, _) = unscheduled(&ex);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.preempted = Some(window(address));
             assert!(matches!(queues.hold(&queue, runnable), Ok(None)));
             queues.active_executors.clear();
@@ -8104,11 +6882,11 @@ mod test {
         assert!(unwound.is_err());
         assert!(queue.borrow().is_active(), "the queue went idle");
         assert_eq!(
-            ex.context.queues.borrow().active_executors.len(),
+            ex.queues().borrow().active_executors.len(),
             1,
             "the queue was not returned to the scheduler"
         );
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         assert_eq!(queue.borrow().runnables.len(), 1);
     }
 
@@ -8117,14 +6895,12 @@ mod test {
     #[test]
     fn a_task_held_for_another_queue_does_not_keep_the_finishing_one_runnable() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
-        let other = ex
-            .context
-            .create_task_queue(Shares::default(), Latency::NotImportant, "other");
-        let other = ex.context.get_queue(&other).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
+        let other = ex.create_task_queue(Shares::default(), Latency::NotImportant, "other");
+        let other = ex.get_queue(&other).unwrap();
         let (runnable, address, _) = unscheduled_in(&ex, other.clone());
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             queues.preempted = Some(window(address));
             assert!(matches!(queues.hold(&other, runnable), Ok(None)));
             queues.active_executing = Some(queue.clone());
@@ -8140,7 +6916,7 @@ mod test {
             !queue.borrow().is_active(),
             "the finishing queue was kept runnable for another queue's task"
         );
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         assert_eq!(queued(&other), [address]);
     }
 
@@ -8150,12 +6926,12 @@ mod test {
     #[test]
     fn held_tasks_are_queued_in_the_order_they_were_queued() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         let (inner, inner_address, _) = unscheduled(&ex);
         let (outer, outer_address, _) = unscheduled(&ex);
         let (last, last_address, _) = unscheduled(&ex);
         {
-            let mut queues = ex.context.queues.borrow_mut();
+            let mut queues = ex.queues().borrow_mut();
             let mut window = window(inner_address);
             window.inline.push(Held {
                 task: outer_address,
@@ -8170,7 +6946,7 @@ mod test {
             assert!(matches!(queues.hold(&queue, outer), Ok(None)));
             assert!(matches!(queues.hold(&queue, inner), Ok(None)));
         }
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         assert_eq!(queued(&queue), [inner_address, outer_address, last_address]);
     }
 
@@ -8185,27 +6961,29 @@ mod test {
     #[test]
     fn a_held_task_displaced_from_the_slot_is_queued_not_dropped() {
         let ex = LocalExecutor::default();
-        let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+        let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
         let (first, first_address, first_dropped) = unscheduled(&ex);
         let (second, second_address, _) = unscheduled(&ex);
         queue.borrow_mut().runnables.push_back(first);
-        let displaced =
-            ex.context
-                .queues
-                .borrow_mut()
-                .preempted_last(&queue, Some(first_address), 0);
+        let displaced = queues_preempted_last(
+            &mut ex.queues().borrow_mut(),
+            &queue,
+            Some(first_address),
+            0,
+        );
         assert!(displaced.is_none());
         queue.borrow_mut().runnables.push_back(second);
-        let displaced = ex
-            .context
-            .queues
-            .borrow_mut()
-            .preempted_last(&queue, Some(second_address), 0)
-            .expect("the first task was not displaced");
-        ex.context.requeue(displaced);
+        let displaced = queues_preempted_last(
+            &mut ex.queues().borrow_mut(),
+            &queue,
+            Some(second_address),
+            0,
+        )
+        .expect("the first task was not displaced");
+        context_requeue(ex.core.context(), displaced);
         assert_eq!(queued(&queue), [first_address]);
         assert!(!first_dropped.get(), "the displaced task was dropped");
-        ex.context.end_preempted_window();
+        ex.end_preempted_window();
         assert_eq!(queued(&queue), [first_address, second_address]);
     }
 
@@ -8217,21 +6995,21 @@ mod test {
         #[test]
         fn a_held_task_whose_queue_is_gone_is_cancelled_with_no_borrow_held() {
             let ex = LocalExecutor::default();
-            let context = &ex.context;
+            let context = ex.core.context();
             ex.run(async {
                 let handle = crate::executor().create_task_queue(
                     Shares::default(),
                     Latency::NotImportant,
                     "gone",
                 );
-                let queue = context.get_queue(&handle).unwrap();
-                let scheduler = queue.borrow().scheduler.clone();
+                let queue = context_get_queue(context, &handle).unwrap();
+                let scheduler = queue.borrow().scheduler();
                 let (runnable, join) =
-                    scheduler.spawn_unscheduled(&context.tasks, queue.clone(), async {});
+                    scheduler.spawn_unscheduled(context_tasks(context), queue.clone(), async {});
                 drop(queue);
                 let awaiter = crate::spawn_local(join);
                 crate::executor().remove_task_queue(handle).unwrap();
-                context.requeue(runnable);
+                context_requeue(context, runnable);
                 assert!(awaiter.await.is_none(), "the task was not cancelled");
             });
         }
@@ -8510,10 +7288,10 @@ mod test {
                 continue;
             }
             assert!(
-                ex.context.queues.borrow().preempted.is_none(),
+                ex.queues().borrow().preempted.is_none(),
                 "a window opened outside any slice"
             );
-            let queue = ex.context.get_queue(&TaskQueueHandle::default()).unwrap();
+            let queue = ex.get_queue(&TaskQueueHandle::default()).unwrap();
             assert_eq!(
                 queue.borrow().runnables.len(),
                 1,
@@ -8571,26 +7349,9 @@ mod test {
         assert_eq!(order, ["child", "woken", "busy"]);
     }
 
-    /// Calls `f` with the running executor's queues, however the build keeps
-    /// the pointer to the running executor.
-    ///
-    /// With native thread locals the pointer is read directly, which is sound
-    /// within a run: `ExecutorContext::enter` installs a pointer to the context
-    /// it borrows for the duration of its call and restores the previous one
-    /// when the call returns or unwinds, and the context is borrowed here only
-    /// for the synchronous call to `f`, inside that span.
+    /// Calls `f` with the running executor's queues.
     fn with_running_queues<R>(f: impl FnOnce(&ExecutorQueues) -> R) -> R {
-        #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX.with(|ex| f(&ex.queues.borrow()));
-
-        #[cfg(all(nightly, feature = "native-tls"))]
-        return unsafe {
-            f(&LOCAL_EX
-                .as_ref()
-                .expect("this thread doesn't have a LocalExecutor running")
-                .queues
-                .borrow())
-        };
+        CoreContext::<LinuxBackend>::with_current(|ex| f(&context_queues(ex).borrow()))
     }
 
     /// A stall handler that is slow to report runs once the run is accounted,
@@ -8781,7 +7542,7 @@ mod test {
                 );
                 *armed.borrow_mut() = Some(other);
                 crate::spawn_local_into(async {}, dynamic).unwrap().await;
-                (dynamic.index, cleanup.index)
+                (dynamic.index(), cleanup.index())
             }});
             if !crossed.get() {
                 continue;
@@ -9079,7 +7840,7 @@ mod test {
             }));
             assert!(outcome.is_err(), "the shares manager never panicked");
             {
-                let queues = ex.context.queues.borrow();
+                let queues = ex.queues().borrow();
                 assert!(!queues.in_slice, "the slice is still marked as running");
                 assert!(
                     queues.active_executing.is_none(),
@@ -9097,7 +7858,7 @@ mod test {
                 continue;
             }
             assert!(
-                ex.context.queues.borrow().preempted.is_none(),
+                ex.queues().borrow().preempted.is_none(),
                 "a window opened outside any slice"
             );
             return;
@@ -9572,7 +8333,7 @@ mod test {
         }));
         assert!(outcome.is_err(), "shares() never panicked");
         {
-            let queues = ex.context.queues.borrow();
+            let queues = ex.queues().borrow();
             assert!(!queues.in_slice, "slice left marked running after unwind");
             assert!(
                 queues.active_executing.is_none(),
@@ -9939,7 +8700,6 @@ mod test {
             .unwrap();
         let ran = Rc::new(Cell::new(false));
         let task = ex
-            .context
             .spawn_into(
                 enclose! { (ran) async move {
                     ran.set(true);
@@ -9948,9 +8708,10 @@ mod test {
             )
             .unwrap();
         assert!(!ran.get(), "spawn_into must not poll inline");
-        let outcome = ex.context.enter(|| {
-            ex.context
-                .reactor
+        let outcome = glommio_core::__private::executor::context_enter(ex.core.context(), || {
+            ex.core
+                .backend()
+                .reactor()
                 .react(|| Some(ex.preempt_timer_duration()), false)
                 .unwrap();
             let start = Instant::now();
@@ -10005,7 +8766,7 @@ mod test {
                 Latency::Matters(Duration::ZERO),
                 "zero_preempt",
             );
-            let task = ex.context.spawn_into(async { 99 }, tq).unwrap();
+            let task = ex.spawn_into(async { 99 }, tq).unwrap();
             let out = ex.run(task);
             let _ = tx.send(out);
         });

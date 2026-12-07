@@ -5,8 +5,3 @@
 
 #[doc(inline)]
 pub use glommio_core::{Shares, SharesManager};
-
-/// Computes the fixed-point reciprocal shares factor for vruntime accounting.
-pub(crate) fn reciprocal_shares(shares: &Shares) -> u64 {
-    glommio_core::__private::shares::reciprocal_shares(shares)
-}

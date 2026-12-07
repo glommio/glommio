@@ -3,16 +3,14 @@
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 
-use core::{
-    fmt,
-    future::Future,
-    mem::{self, ManuallyDrop},
-};
+use core::{fmt, mem::ManuallyDrop};
+#[cfg(test)]
+use core::{future::Future, mem};
 
 #[cfg(test)]
-use glommio_core::__private::task::spawn_local_with_hooks;
-use glommio_core::__private::task::spawn_local_with_hooks_unchecked;
+use glommio_core::__private::task::{spawn_local_with_hooks, spawn_local_with_hooks_unchecked};
 
+#[cfg(test)]
 use crate::{
     dbg_context,
     task::{registry::TaskRegistry, JoinHandle, LinuxTaskHooks},
@@ -70,6 +68,7 @@ where
 ///    `registry`.
 /// 2. `future`, any stored output `R`, and `schedule` must be dropped before
 ///    any non-`'static` references they capture become invalid.
+#[cfg(test)]
 pub(crate) unsafe fn spawn_local_unchecked<F, R, S>(
     executor_id: usize,
     task_queue_index: usize,
@@ -121,39 +120,13 @@ pub struct Task {
     inner: ManuallyDrop<glommio_core::task::Task>,
 }
 
+#[cfg(test)]
 impl Task {
     #[inline]
     fn from_core(inner: glommio_core::task::Task) -> Self {
         Self {
             inner: ManuallyDrop::new(inner),
         }
-    }
-
-    /// Returns the task allocation's address without exposing pointer
-    /// provenance.
-    ///
-    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    #[inline]
-    pub(crate) fn address(&self) -> usize {
-        self.inner.address()
-    }
-
-    /// Returns the queue index used when recovering the owning executor context.
-    #[inline]
-    pub(crate) fn task_queue_index(&self) -> usize {
-        self.inner.task_queue_index()
-    }
-
-    /// Whether this runnable only needs destruction rather than another poll.
-    #[inline]
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
-    }
-
-    /// Cancels a queued runnable without destroying its future inline.
-    #[inline]
-    pub(crate) fn cancel(&self) {
-        self.inner.cancel();
     }
 
     /// Schedules the task.

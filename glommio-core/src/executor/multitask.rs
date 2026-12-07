@@ -1,86 +1,72 @@
 //! Unless explicitly stated otherwise all files in this repository are licensed
-//! under the MIT/Apache-2.0 License, at your convenience
+//! under the MIT/Apache-2.0 License, at your convenience.
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
-//! An executor for running async tasks.
+//! Task handles and per-queue scheduler for cooperative single-core execution.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 
-use crate::{
-    executor::{with_executor_context, TaskQueue, TaskQueueHandle},
-    task::{registry::TaskRegistry, task_impl, JoinHandle},
-    Latency,
-};
-use std::{
+use alloc::rc::{Rc, Weak};
+use core::{
     cell::RefCell,
+    fmt,
     future::Future,
     panic::{RefUnwindSafe, UnwindSafe},
     pin::Pin,
-    rc::{Rc, Weak},
     task::{Context, Poll},
 };
 
-/// A runnable future, ready for execution.
-///
-/// When a future is internally spawned using `task::spawn()` or
-/// `task::spawn_local()`, we get back two values:
-///
-/// 1. an `task::Task<()>`, which we refer to as a `Runnable`
-/// 2. an `task::JoinHandle<T, ()>`, which is wrapped inside a `Task<T>`
-///
-/// Once a `Runnable` is run, it "vanishes" and only reappears when its future
-/// is woken. When it's woken up, its schedule function is called, which means
-/// the `Runnable` gets pushed into a task queue in an executor.
-pub(crate) type Runnable = task_impl::Task;
+use crate::{
+    executor::{
+        context::{CoreContext, CoreTaskRegistry},
+        queue::TaskQueue,
+        ExecutorBackend, Latency, TaskQueueHandle,
+    },
+    task::{
+        internal::{spawn_local_with_hooks_unchecked, TaskHooks},
+        JoinHandle,
+    },
+};
 
-/// A spawned future.
+/// A runnable future, ready for execution.
+pub type Runnable = crate::task::Task;
+
+/// A spawned future owned by a [`CoreExecutor`](super::CoreExecutor).
 ///
 /// Tasks are also futures themselves and yield the output of the spawned
-/// future.
-///
-/// When a task is dropped, its gets canceled and won't be polled again. To
-/// cancel a task a bit more gracefully and wait until it stops running, use the
-/// [`cancel()`][Task::cancel()] method.
-///
-/// Tasks that panic get immediately canceled. Awaiting a canceled task also
-/// causes a panic.
-///
-/// If a task panics, the panic will be thrown by the [`Ticker::tick()`]
-/// invocation that polled it.
-///
-/// ```
+/// future. When dropped, the task is canceled and won't be polled again.
 #[must_use = "tasks get canceled when dropped, use `.detach()` to run them in the background"]
 #[derive(Debug)]
-pub(crate) struct Task<T>(Option<JoinHandle<T>>);
+pub struct Task<T>(Option<JoinHandle<T>>);
 
 impl<T> Task<T> {
     /// Whether the task has finished or been cancelled.
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.0.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     /// Detaches the task to let it keep running in the background.
-    pub(crate) fn detach(mut self) -> JoinHandle<T> {
+    pub fn detach(mut self) -> JoinHandle<T> {
         self.0.take().unwrap()
     }
 
     /// Moves the handle out, leaving a task whose drop does nothing.
-    pub(crate) fn take(&mut self) -> Self {
+    pub fn take(&mut self) -> Self {
         Self(self.0.take())
     }
 
     /// Cancels the task and drops its future before returning, unless the
     /// future is being polled right now.
-    pub(crate) fn cancel_in_place(&self) {
+    pub fn cancel_in_place(&self) {
         if let Some(handle) = &self.0 {
             handle.cancel_in_place();
         }
     }
 
     /// Cancels the task and waits for it to stop running.
-    pub(crate) async fn cancel(self) -> Option<T> {
+    pub async fn cancel(self) -> Option<T> {
         let mut task = self;
         let handle = task.0.take().unwrap();
         handle.cancel();
@@ -107,21 +93,26 @@ impl<T> Future for Task<T> {
 }
 
 /// Shared scheduling metadata outlives queue removal without retaining its owner.
-#[derive(Debug)]
-pub(super) struct Scheduler {
-    owner: Weak<TaskRegistry>,
+pub struct Scheduler<B: ExecutorBackend> {
+    owner: Weak<CoreTaskRegistry<B>>,
     owner_id: usize,
 }
 
-impl Scheduler {
+impl<B: ExecutorBackend> fmt::Debug for Scheduler<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scheduler")
+            .field("owner_id", &self.owner_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: ExecutorBackend> Scheduler<B> {
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     #[inline]
     fn schedule(&self, runnable: Runnable) {
-        with_executor_context(|context| match context {
+        CoreContext::<B>::with_optional(|context| match context {
             Some(context) if context.id() == self.owner_id => {
-                match context.get_queue(&TaskQueueHandle {
-                    index: runnable.task_queue_index(),
-                }) {
+                match context.get_queue(&TaskQueueHandle::from_index(runnable.task_queue_index())) {
                     Some(queue) => context.schedule(queue, runnable),
                     None => context.schedule_cleanup(runnable),
                 }
@@ -134,9 +125,7 @@ impl Scheduler {
     #[cold]
     fn schedule_inactive(&self, runnable: Runnable) {
         if let Some(context) = self.owner.upgrade().and_then(|owner| owner.context()) {
-            match context.get_queue(&TaskQueueHandle {
-                index: runnable.task_queue_index(),
-            }) {
+            match context.get_queue(&TaskQueueHandle::from_index(runnable.task_queue_index())) {
                 Some(queue) if !runnable.is_cancelled() => context.schedule(queue, runnable),
                 queue => {
                     context.forget_preempted(&runnable);
@@ -147,13 +136,13 @@ impl Scheduler {
     }
 }
 
-impl UnwindSafe for Scheduler {}
+impl<B: ExecutorBackend> UnwindSafe for Scheduler<B> {}
 
-impl RefUnwindSafe for Scheduler {}
+impl<B: ExecutorBackend> RefUnwindSafe for Scheduler<B> {}
 
-impl Scheduler {
+impl<B: ExecutorBackend> Scheduler<B> {
     /// Creates the scheduling state shared by a queue and its tasks.
-    pub(super) fn new(owner_id: usize, registry: &Rc<TaskRegistry>) -> Self {
+    pub(crate) fn new(owner_id: usize, registry: &Rc<CoreTaskRegistry<B>>) -> Self {
         Self {
             owner: Rc::downgrade(registry),
             owner_id,
@@ -164,14 +153,13 @@ impl Scheduler {
     ///
     /// # Safety
     /// Internal invariant: `Scheduler` is `!Send + !Sync` and created on the
-    /// owning thread of `self.owner_id`, `spawn_unchecked` verifies `registry`
-    /// matches `self.owner`, and `future`, `T`, and the schedule closure
-    /// (`Rc<Self>`) are all `'static`.
-    #[cfg(test)]
+    /// owning thread/core of `self.owner_id`, `spawn_unchecked` verifies
+    /// `registry` matches `self.owner`, and `future`, `T`, and the schedule
+    /// closure (`Rc<Self>`) are all `'static`.
     fn spawn<T: 'static>(
         self: Rc<Self>,
-        registry: &TaskRegistry,
-        tq: Rc<RefCell<TaskQueue>>,
+        registry: &CoreTaskRegistry<B>,
+        tq: Rc<RefCell<TaskQueue<B>>>,
         future: impl Future<Output = T> + 'static,
     ) -> (Runnable, JoinHandle<T>) {
         #[allow(unsafe_code)]
@@ -190,17 +178,17 @@ impl Scheduler {
     #[allow(unsafe_code)]
     unsafe fn spawn_unchecked<T>(
         self: Rc<Self>,
-        registry: &TaskRegistry,
-        tq: Rc<RefCell<TaskQueue>>,
+        registry: &CoreTaskRegistry<B>,
+        tq: Rc<RefCell<TaskQueue<B>>>,
         future: impl Future<Output = T>,
     ) -> (Runnable, JoinHandle<T>) {
         assert!(
-            std::ptr::eq(self.owner.as_ptr(), registry),
+            core::ptr::eq(self.owner.as_ptr(), registry),
             "scheduler registry does not match owning executor"
         );
         let (latency_matters, task_queue_index) = {
             let tq = tq.borrow();
-            let latency_matters = match tq.io_requirements.latency_req {
+            let latency_matters = match tq.latency {
                 Latency::Matters(_) => true,
                 Latency::NotImportant => false,
             };
@@ -209,10 +197,10 @@ impl Scheduler {
         let owner_id = self.owner_id;
         let schedule = move |runnable: Runnable| self.schedule(runnable);
 
-        task_impl::spawn_local_unchecked(
+        spawn_local_with_hooks_unchecked::<_, T, _, B::TaskHooks, _>(
             owner_id,
             task_queue_index,
-            registry,
+            registry.as_core(),
             future,
             schedule,
             latency_matters,
@@ -221,11 +209,10 @@ impl Scheduler {
 
     /// Spawns a task without running or scheduling it, handing back its
     /// runnable, for tests that drive the scheduler's queues by hand.
-    #[cfg(test)]
-    pub(crate) fn spawn_unscheduled<T: 'static>(
+    pub fn spawn_unscheduled<T: 'static>(
         self: Rc<Self>,
-        registry: &TaskRegistry,
-        tq: Rc<RefCell<TaskQueue>>,
+        registry: &CoreTaskRegistry<B>,
+        tq: Rc<RefCell<TaskQueue<B>>>,
         future: impl Future<Output = T> + 'static,
     ) -> (Runnable, JoinHandle<T>) {
         self.spawn(registry, tq, future)
@@ -242,13 +229,16 @@ impl Scheduler {
     #[allow(unsafe_code)]
     pub(crate) unsafe fn spawn_and_run_unchecked<T>(
         self: Rc<Self>,
-        registry: &TaskRegistry,
-        tq: Rc<RefCell<TaskQueue>>,
+        registry: &CoreTaskRegistry<B>,
+        tq: Rc<RefCell<TaskQueue<B>>>,
         future: impl Future<Output = T>,
     ) -> (Task<T>, usize) {
         let (runnable, handle) = self.spawn_unchecked(registry, tq, future);
         let address = runnable.address();
-        runnable.run();
+        {
+            let _scope = B::TaskHooks::enter_scope(runnable.raw_ptr(), "run");
+            runnable.run();
+        }
         (Task(Some(handle)), address)
     }
 
@@ -261,8 +251,8 @@ impl Scheduler {
     #[allow(unsafe_code)]
     pub(crate) unsafe fn spawn_and_schedule_unchecked<T>(
         self: Rc<Self>,
-        registry: &TaskRegistry,
-        tq: Rc<RefCell<TaskQueue>>,
+        registry: &CoreTaskRegistry<B>,
+        tq: Rc<RefCell<TaskQueue<B>>>,
         future: impl Future<Output = T>,
     ) -> Task<T> {
         let (runnable, handle) = self.spawn_unchecked(registry, tq, future);

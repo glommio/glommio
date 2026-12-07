@@ -83,9 +83,9 @@
 //!
 //! # How to run it
 //!
-//! `cargo test -p glommio --lib -- window_model` runs every test at bounds
+//! `cargo test -p glommio-core --lib -- window_model` runs every test at bounds
 //! that keep each one to about two seconds in a debug build. In release the
-//! bounds are wider: `cargo test -p glommio --lib --release -- window_model
+//! bounds are wider: `cargo test -p glommio-core --lib --release -- window_model
 //! --nocapture` prints each search's state count and every trace. Deeper
 //! searches of the current rule are opt in: `WINDOW_MODEL_EVENTS=16` with
 //! `--release` takes a few minutes and tens of millions of states.
@@ -175,8 +175,13 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::{self, Write as _},
+    format,
     hash::{BuildHasherDefault, Hash, Hasher},
+    println,
+    string::{String, ToString},
     time::{Duration, Instant},
+    vec,
+    vec::Vec,
 };
 
 const NT: usize = 5;
@@ -2878,114 +2883,115 @@ impl Model {
 /// drift tripwire.
 const SOURCES: [(&str, &str); 6] = [
     ("mod.rs", include_str!("mod.rs")),
+    ("queue.rs", include_str!("queue.rs")),
     ("context.rs", include_str!("context.rs")),
     ("multitask.rs", include_str!("multitask.rs")),
+    ("task/raw.rs", include_str!("../task/raw.rs")),
     ("task/task_impl.rs", include_str!("../task/task_impl.rs")),
-    (
-        "glommio-core/src/task/raw.rs",
-        glommio_core::__private::task::RAW_SOURCE,
-    ),
-    (
-        "glommio-core/src/task/task_impl.rs",
-        glommio_core::__private::task::TASK_IMPL_SOURCE,
-    ),
 ];
 
 /// The items the model mirrors: the file, the text the item's line starts
 /// with, and the fingerprint of its source with layout and docs stripped.
 /// `mirrored_code_is_unchanged` fails when any of them changes.
 const MIRRORED: &[(&str, &str, u64)] = &[
-    ("mod.rs", "fn account_vruntime(", 0x1d605a39500b0b33),
-    ("mod.rs", "impl Ord for TaskQueue {", 0xf179e133f428dbaa),
-    ("mod.rs", "struct Held {", 0x42c70e03b6beb9e3),
-    ("mod.rs", "struct Preempted {", 0x7e738adafadfe413),
-    ("mod.rs", "impl Preempted {", 0x22a14af581d732b3),
-    ("mod.rs", "struct ExecutorQueues {", 0xcfb304a09e9183b1),
-    ("mod.rs", "fn take_from_back(", 0x732cace583b2d394),
-    ("mod.rs", "fn preempted_inline(", 0x659550d6696aad80),
-    ("mod.rs", "fn preempted_last(", 0x3e1893d3a36eba17),
-    ("mod.rs", "fn close_window(", 0xd4f1f318e1f4ce02),
-    ("mod.rs", "fn hold(", 0xf22897a9a550a04c),
-    ("mod.rs", "fn activation_vruntime(", 0xd7c963cdb438af51),
-    ("mod.rs", "fn maybe_activate(", 0x8454b04ddcb9cc66),
-    ("mod.rs", "fn push_runnable(", 0x2ae660fc8bfd81a5),
-    ("mod.rs", "fn run_task_queues(", 0x363e25d32b9ddd91),
-    ("mod.rs", "fn run_one_task_queue(", 0xe6d45c8bf45b7845),
-    ("mod.rs", "fn finish_task_queue_run(", 0x369084b8815a33ab),
-    ("mod.rs", "pub fn run<T>(", 0x8f7f879465687c90),
+    ("queue.rs", "pub fn account_vruntime(", 0x6db6aa0bc1dac284),
+    (
+        "queue.rs",
+        "impl<B: ExecutorBackend> Ord for TaskQueue<B> {",
+        0x132ae825c5ee1a9d,
+    ),
+    ("queue.rs", "pub struct Held {", 0xc38f7f43e47601a9),
+    ("queue.rs", "pub struct Preempted {", 0x89596963fc9314cb),
+    ("queue.rs", "impl Preempted {", 0xa9d2bc25ac8fa902),
+    (
+        "queue.rs",
+        "pub struct ExecutorQueues<B: ExecutorBackend> {",
+        0xf82ba23ae59362b1,
+    ),
+    ("queue.rs", "fn take_from_back(", 0x94a211130ba5b2ad),
+    (
+        "queue.rs",
+        "pub(crate) fn preempted_inline(",
+        0x8b653c627568af02,
+    ),
+    (
+        "queue.rs",
+        "pub(crate) fn preempted_last(",
+        0x126006a970a5d800,
+    ),
+    (
+        "queue.rs",
+        "pub(crate) fn close_window(",
+        0x9028c47ccae06e92,
+    ),
+    ("queue.rs", "pub fn hold(", 0x53128f69e2336c52),
+    (
+        "queue.rs",
+        "pub fn activation_vruntime(",
+        0xa33453bc9e1ab8c9,
+    ),
+    ("queue.rs", "pub fn maybe_activate(", 0xe6e001e5bde5a7f7),
+    ("queue.rs", "pub fn push_runnable(", 0xce80e5600ec5669a),
+    ("mod.rs", "fn run_task_queues(", 0xcea9ef204cb3ab20),
+    ("mod.rs", "fn run_one_task_queue(", 0x8f220c3f37579e4a),
+    (
+        "mod.rs",
+        "pub(crate) fn finish_task_queue_run(",
+        0xbe156652944ace2d,
+    ),
+    ("mod.rs", "pub fn run<T>(", 0x20f8c635bf4c8084),
     (
         "context.rs",
-        "pub(super) fn with_cleanup<T>(",
-        0xf6db0da5d75f6489,
+        "pub(crate) fn with_cleanup<T>(",
+        0xcced6bdc0c4583f3,
     ),
     (
         "context.rs",
-        "pub(super) fn schedule_cleanup(",
-        0xe209b8eacea650ba,
+        "pub(crate) fn schedule_cleanup(",
+        0x885a26ca1a5f8c29,
     ),
-    ("context.rs", "pub(super) fn schedule(", 0xcdab855177f815a2),
-    ("context.rs", "pub(super) fn requeue(", 0x04909e000a2653ee),
+    ("context.rs", "pub(crate) fn schedule(", 0x5b66514c627fd882),
+    ("context.rs", "pub(crate) fn requeue(", 0xe5913b8fb601035f),
     (
         "context.rs",
-        "pub(super) fn end_preempted_window(",
-        0x78df80de4e7b65c7,
-    ),
-    (
-        "context.rs",
-        "pub(super) fn spawn_internal<T: 'static>(",
-        0x6efc29e2f98c26e7,
+        "pub(crate) fn end_preempted_window(",
+        0x2545d1a2940dd38e,
     ),
     (
         "context.rs",
-        "pub(super) unsafe fn spawn_internal_unchecked<T>(",
-        0xa1016f94ed2f77f2,
+        "pub fn spawn_internal<T: 'static>(",
+        0x6c531e3da9f8fa5e,
+    ),
+    (
+        "context.rs",
+        "pub unsafe fn spawn_internal_unchecked<T>(",
+        0xb9de4a4c093de715,
     ),
     (
         "multitask.rs",
         "fn schedule(&self, runnable: Runnable)",
-        0x507c1e64bc2b0975,
+        0x87327dc0e3437175,
     ),
-    ("multitask.rs", "fn schedule_inactive(", 0xad3ecbd1cc2686cd),
+    ("multitask.rs", "fn schedule_inactive(", 0x573eba48772d1e37),
     (
         "multitask.rs",
         "pub(crate) unsafe fn spawn_and_run_unchecked<T>(",
-        0x096eb07a35eebba4,
+        0xeb2aed4eac829ce9,
     ),
+    ("task/raw.rs", "unsafe fn do_wake(", 0x6cea6325d180efeb),
+    ("task/raw.rs", "unsafe fn cancel(ptr", 0xdc7d5a5b06e5f53f),
+    ("task/raw.rs", "unsafe fn run(ptr", 0x597be6465e69c934),
     (
-        "glommio-core/src/task/raw.rs",
-        "unsafe fn do_wake(",
-        0x6cea6325d180efeb,
-    ),
-    (
-        "glommio-core/src/task/raw.rs",
-        "unsafe fn cancel(ptr",
-        0xdc7d5a5b06e5f53f,
-    ),
-    (
-        "glommio-core/src/task/raw.rs",
-        "unsafe fn run(ptr",
-        0x597be6465e69c934,
-    ),
-    (
-        "glommio-core/src/task/raw.rs",
+        "task/raw.rs",
         "impl<F, R, S, H> Drop for PollGuard<F, R, S, H>",
         0x3a1e6092cb61ab3a,
     ),
     (
         "context.rs",
-        "pub(super) fn forget_preempted(",
-        0x0b92e177536eb2dd,
+        "pub(crate) fn forget_preempted(",
+        0x490e68db1e2348bf,
     ),
-    (
-        "task/task_impl.rs",
-        "pub(crate) fn address(",
-        0x22eb5667003ea4f6,
-    ),
-    (
-        "glommio-core/src/task/task_impl.rs",
-        "pub fn address(",
-        0xcb0f3441b1f2703e,
-    ),
+    ("task/task_impl.rs", "pub fn address(", 0xcb0f3441b1f2703e),
 ];
 
 /// What a span of Rust source is, as far as the tripwire needs to know.

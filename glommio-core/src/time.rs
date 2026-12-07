@@ -15,7 +15,14 @@ use core::{fmt, time::Duration};
 /// and deadline comparisons avoid tick-to-nanosecond scaling.
 pub trait MonotonicInstant: Copy + Ord + fmt::Debug {
     /// Returns `Some(self + duration)` if the result is representable by this
-    /// timestamp type, or `None` on overflow.
+    /// timestamp type, or `None` on overflow or if `duration` cannot be
+    /// represented by this instant's resolution.
+    ///
+    /// Hardware-counter backends whose tick period is coarser than 1 ms should
+    /// normally quantize representable durations within range (for example,
+    /// flooring or rounding to the nearest counter tick) so intermediate
+    /// offsets remain representable; callers such as the timing wheel also
+    /// fall back gracefully if `None` is returned.
     fn checked_add(self, duration: Duration) -> Option<Self>;
 
     /// Returns `Some(self - duration)` if the result is representable by this

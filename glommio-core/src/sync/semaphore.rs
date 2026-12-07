@@ -371,9 +371,10 @@ impl Drop for Semaphore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{boxed::Box, sync::Arc};
     use core::{
-        cell::Cell,
         pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
         task::{RawWaker, RawWakerVTable},
     };
     use std::panic::{self, AssertUnwindSafe};
@@ -383,43 +384,77 @@ mod tests {
     /// deducted units must be refunded instead of leaked.
     #[test]
     fn panicking_prepared_waker_drop_refunds_acquired_units() {
-        struct Hook {
-            sem: Rc<Semaphore>,
-            signaled: Cell<bool>,
-            panic_next_drop: Cell<bool>,
+        std::thread_local! {
+            static ON_CLONE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         }
 
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(
-            |ptr| unsafe {
-                let hook = ptr as *const Hook;
-                Rc::increment_strong_count(hook);
-                if !(*hook).signaled.replace(true) {
-                    (*hook).sem.signal(1);
-                    (*hook).panic_next_drop.set(true);
-                }
-                RawWaker::new(ptr, &VTABLE)
-            },
-            |ptr| unsafe {
-                drop(Rc::from_raw(ptr as *const Hook));
-            },
-            |_| {},
-            |ptr| unsafe {
-                let hook = Rc::from_raw(ptr as *const Hook);
-                let should_panic = hook.panic_next_drop.replace(false);
-                drop(hook);
-                if should_panic {
-                    panic!("prepared waker drop panic");
-                }
-            },
-        );
+        /// Clones the thread-safe `Arc<AtomicBool>` waker state and fires the
+        /// scoped thread-local clone hook on the test thread.
+        ///
+        /// # Safety
+        /// `ptr` must originate from `Arc::into_raw` for `AtomicBool` and
+        /// remain live for the duration of the `RawWaker`.
+        unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
+            let flag = ptr as *const AtomicBool;
+            Arc::increment_strong_count(flag);
+            let hook = ON_CLONE
+                .try_with(|slot| slot.borrow_mut().take())
+                .ok()
+                .flatten();
+            if let Some(hook) = hook {
+                hook();
+                (*flag).store(true, Ordering::Release);
+            }
+            RawWaker::new(ptr, &VTABLE)
+        }
+
+        /// Consumes one strong `Arc<AtomicBool>` reference on `wake`.
+        ///
+        /// # Safety
+        /// `ptr` must transfer ownership of one strong `Arc<AtomicBool>` count.
+        unsafe fn raw_wake(ptr: *const ()) {
+            drop(Arc::from_raw(ptr as *const AtomicBool));
+        }
+
+        /// No-op `wake_by_ref` for the test waker.
+        unsafe fn raw_wake_by_ref(_ptr: *const ()) {}
+
+        /// Releases one strong `Arc<AtomicBool>` reference and triggers the
+        /// test panic on the cloned prepared waker's drop.
+        ///
+        /// # Safety
+        /// `ptr` must transfer ownership of one strong `Arc<AtomicBool>` count.
+        unsafe fn raw_drop(ptr: *const ()) {
+            let flag = Arc::from_raw(ptr as *const AtomicBool);
+            let should_panic = flag.swap(false, Ordering::AcqRel);
+            drop(flag);
+            if should_panic {
+                panic!("prepared waker drop panic");
+            }
+        }
+
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+
+        /// Constructs a thread-safe `Waker` backed by `flag`.
+        ///
+        /// # Safety
+        /// `VTABLE` upholds `RawWakerVTable`'s thread-safety and reference
+        /// counting contracts using `Arc<AtomicBool>` and `thread_local!`.
+        fn make_waker(flag: Arc<AtomicBool>) -> Waker {
+            unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(flag).cast(), &VTABLE)) }
+        }
+
+        let _clear = scopeguard::guard((), |()| {
+            let _ = ON_CLONE.try_with(|slot| slot.borrow_mut().take());
+        });
 
         let sem = Rc::new(Semaphore::new(0));
-        let hook = Rc::new(Hook {
-            sem: sem.clone(),
-            signaled: Cell::new(false),
-            panic_next_drop: Cell::new(false),
+        let sem_for_clone = sem.clone();
+        ON_CLONE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || sem_for_clone.signal(1)));
         });
-        let waker = unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(hook).cast(), &VTABLE)) };
+        let waker = make_waker(Arc::new(AtomicBool::new(false)));
 
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let mut fut = pin!(sem.acquire_permit(1));

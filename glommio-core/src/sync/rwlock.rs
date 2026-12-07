@@ -594,73 +594,129 @@ mod tests {
     /// unwinds, the lock count must be released instead of wedging the lock.
     #[test]
     fn panicking_prepared_waker_drop_releases_acquired_lock() {
-        use alloc::rc::Rc;
+        use alloc::sync::Arc;
         use core::{
-            cell::{Cell, RefCell},
+            cell::Cell,
             pin::pin,
+            sync::atomic::{AtomicBool, Ordering},
             task::{RawWaker, RawWakerVTable},
         };
         use std::panic::{self, AssertUnwindSafe};
 
-        struct Hook<'a> {
-            release: RefCell<Option<RwLockWriteGuard<'a, u32>>>,
-            panic_next_drop: Cell<bool>,
+        type ReleaseHook = (unsafe fn(*mut ()), *mut ());
+
+        std::thread_local! {
+            static ON_CLONE: Cell<Option<ReleaseHook>> = const { Cell::new(None) };
         }
 
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(
-            |ptr| unsafe {
-                let hook = ptr as *const Hook<'_>;
-                Rc::increment_strong_count(hook);
-                if let Some(guard) = (*hook).release.borrow_mut().take() {
-                    drop(guard);
-                    (*hook).panic_next_drop.set(true);
-                }
-                RawWaker::new(ptr, &VTABLE)
-            },
-            |ptr| unsafe {
-                drop(Rc::from_raw(ptr as *const Hook<'_>));
-            },
-            |_| {},
-            |ptr| unsafe {
-                let hook = Rc::from_raw(ptr as *const Hook<'_>);
-                let should_panic = hook.panic_next_drop.replace(false);
-                drop(hook);
-                if should_panic {
-                    panic!("prepared waker drop panic");
-                }
-            },
-        );
+        /// Drops a stack-resident `RefCell<Option<RwLockWriteGuard<'_, u32>>>`.
+        ///
+        /// # Safety
+        /// `slot` must point to a live `RefCell<Option<RwLockWriteGuard<'_, u32>>>`
+        /// on the test thread's stack while `ON_CLONE` is active.
+        unsafe fn release_guard(slot: *mut ()) {
+            let slot = &*(slot as *const RefCell<Option<RwLockWriteGuard<'_, u32>>>);
+            drop(slot.borrow_mut().take());
+        }
+
+        /// Clones the thread-safe `Arc<AtomicBool>` waker state and fires the
+        /// scoped thread-local release hook on the test thread.
+        ///
+        /// # Safety
+        /// `ptr` must originate from `Arc::into_raw` for `AtomicBool` and
+        /// remain live for the duration of the `RawWaker`.
+        unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
+            let flag = ptr as *const AtomicBool;
+            Arc::increment_strong_count(flag);
+            let hook = ON_CLONE.try_with(Cell::take).ok().flatten();
+            if let Some((f, arg)) = hook {
+                f(arg);
+                (*flag).store(true, Ordering::Release);
+            }
+            RawWaker::new(ptr, &VTABLE)
+        }
+
+        /// Consumes one strong `Arc<AtomicBool>` reference on `wake`.
+        ///
+        /// # Safety
+        /// `ptr` must transfer ownership of one strong `Arc<AtomicBool>` count.
+        unsafe fn raw_wake(ptr: *const ()) {
+            drop(Arc::from_raw(ptr as *const AtomicBool));
+        }
+
+        /// No-op `wake_by_ref` for the test waker.
+        unsafe fn raw_wake_by_ref(_ptr: *const ()) {}
+
+        /// Releases one strong `Arc<AtomicBool>` reference and panics once on
+        /// the cloned prepared waker's drop.
+        ///
+        /// # Safety
+        /// `ptr` must transfer ownership of one strong `Arc<AtomicBool>` count.
+        unsafe fn raw_drop(ptr: *const ()) {
+            let flag = Arc::from_raw(ptr as *const AtomicBool);
+            let should_panic = flag.swap(false, Ordering::AcqRel);
+            drop(flag);
+            if should_panic {
+                panic!("prepared waker drop panic");
+            }
+        }
+
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+
+        /// Constructs a thread-safe `Waker` backed by `flag`.
+        ///
+        /// # Safety
+        /// `VTABLE` upholds `RawWakerVTable`'s thread-safety and reference
+        /// counting contracts via `Arc<AtomicBool>` and `thread_local!`.
+        fn make_waker(flag: Arc<AtomicBool>) -> Waker {
+            unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(flag).cast(), &VTABLE)) }
+        }
 
         let rw = RwLock::new(5u32);
-        let guard = rw.try_write().unwrap();
-        let hook = Rc::new(Hook {
-            release: RefCell::new(Some(guard)),
-            panic_next_drop: Cell::new(false),
-        });
-        let waker = unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(hook).cast(), &VTABLE)) };
-        let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut fut = pin!(rw.write());
-            let mut cx = Context::from_waker(&waker);
-            let _ = fut.as_mut().poll(&mut cx);
-        }));
-        assert!(res.is_err());
+        {
+            let guard_slot = RefCell::new(Some(rw.try_write().unwrap()));
+            let _clear = scopeguard::guard((), |()| {
+                let _ = ON_CLONE.try_with(Cell::take);
+            });
+            ON_CLONE.with(|slot| {
+                slot.set(Some((
+                    release_guard,
+                    (&guard_slot as *const RefCell<Option<RwLockWriteGuard<'_, u32>>>) as *mut (),
+                )));
+            });
+            let waker = make_waker(Arc::new(AtomicBool::new(false)));
+            let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut fut = pin!(rw.write());
+                let mut cx = Context::from_waker(&waker);
+                let _ = fut.as_mut().poll(&mut cx);
+            }));
+            assert!(res.is_err());
+        }
         assert_eq!(
             *rw.try_write().expect("writer count must be rolled back"),
             5
         );
 
-        let guard = rw.try_write().unwrap();
-        let hook = Rc::new(Hook {
-            release: RefCell::new(Some(guard)),
-            panic_next_drop: Cell::new(false),
-        });
-        let waker = unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(hook).cast(), &VTABLE)) };
-        let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut fut = pin!(rw.read());
-            let mut cx = Context::from_waker(&waker);
-            let _ = fut.as_mut().poll(&mut cx);
-        }));
-        assert!(res.is_err());
+        {
+            let guard_slot = RefCell::new(Some(rw.try_write().unwrap()));
+            let _clear = scopeguard::guard((), |()| {
+                let _ = ON_CLONE.try_with(Cell::take);
+            });
+            ON_CLONE.with(|slot| {
+                slot.set(Some((
+                    release_guard,
+                    (&guard_slot as *const RefCell<Option<RwLockWriteGuard<'_, u32>>>) as *mut (),
+                )));
+            });
+            let waker = make_waker(Arc::new(AtomicBool::new(false)));
+            let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut fut = pin!(rw.read());
+                let mut cx = Context::from_waker(&waker);
+                let _ = fut.as_mut().poll(&mut cx);
+            }));
+            assert!(res.is_err());
+        }
         assert_eq!(
             *rw.try_write().expect("reader count must be rolled back"),
             5

@@ -538,8 +538,13 @@ impl<T> LocalReceiver<T> {
     }
 
     /// Receives an item if one is queued, without waiting.
+    ///
+    /// Releases the internal `RefCell` borrow before waking any blocked sender
+    /// so a synchronous sender waker can reenter the channel without a borrow
+    /// conflict.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        match self.channel.state.borrow_mut().recv_one() {
+        let result = self.channel.state.borrow_mut().recv_one();
+        match result {
             PollResult::Ready(Some((item, mw))) => {
                 mw.wake();
                 Ok(item)
@@ -574,11 +579,24 @@ mod tests {
     fn spurious_recv_poll_preserves_wakeup_when_sender_waker_reenters() {
         use alloc::sync::Arc;
         use core::{
-            cell::Cell,
             pin::pin,
             sync::atomic::{AtomicUsize, Ordering},
         };
         use std::task::Wake;
+
+        std::thread_local! {
+            static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        }
+
+        struct ScopedWake;
+        impl Wake for ScopedWake {
+            fn wake(self: Arc<Self>) {
+                let callback = ON_WAKE.with(|slot| slot.borrow_mut().take());
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+        }
 
         struct CountWake(AtomicUsize);
         impl Wake for CountWake {
@@ -587,17 +605,20 @@ mod tests {
             }
         }
 
+        let _clear = scopeguard::guard((), |()| {
+            ON_WAKE.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        });
+
         let (sender, receiver) = new_bounded::<u8>(1);
-        type RecvFut<'a> = Pin<Box<dyn Future<Output = Option<u8>> + 'a>>;
-        type SendFut<'a> = Pin<Box<dyn Future<Output = Result<(), SendError<u8>>> + 'a>>;
+        let sender = Rc::new(sender);
+        let receiver = Rc::new(receiver);
 
-        let a_box: Rc<RefCell<Option<RecvFut<'_>>>> = Rc::new(RefCell::new(None));
-        let send_y_box: Rc<RefCell<Option<SendFut<'_>>>> = Rc::new(RefCell::new(None));
-
-        let mut fut_a: RecvFut<'_> = Box::pin(receiver.recv());
+        let r_a = receiver.clone();
+        let mut fut_a = Box::pin(async move { r_a.recv().await });
         let mut cx_noop = Context::from_waker(Waker::noop());
         assert!(fut_a.as_mut().poll(&mut cx_noop).is_pending());
-        *a_box.borrow_mut() = Some(fut_a);
 
         let mut fut_b = pin!(receiver.recv());
         assert!(fut_b.as_mut().poll(&mut cx_noop).is_pending());
@@ -610,49 +631,19 @@ mod tests {
 
         sender.try_send(1).unwrap();
 
-        struct ReentrantSenderWaker<'a> {
-            a_box: Rc<RefCell<Option<RecvFut<'a>>>>,
-            send_y_box: Rc<RefCell<Option<SendFut<'a>>>>,
-            ran: Cell<bool>,
-        }
-
-        const VTABLE: core::task::RawWakerVTable = core::task::RawWakerVTable::new(
-            |ptr| unsafe {
-                Rc::increment_strong_count(ptr as *const ReentrantSenderWaker<'_>);
-                core::task::RawWaker::new(ptr, &VTABLE)
-            },
-            |ptr| unsafe {
-                let this = Rc::from_raw(ptr as *const ReentrantSenderWaker<'_>);
-                if !this.ran.replace(true) {
-                    drop(this.a_box.borrow_mut().take());
-                    if let Some(mut send_y) = this.send_y_box.borrow_mut().take() {
-                        let mut cx = Context::from_waker(Waker::noop());
-                        let res = send_y.as_mut().poll(&mut cx);
-                        assert!(matches!(res, Poll::Ready(Ok(()))));
-                    }
-                }
-            },
-            |_| {},
-            |ptr| unsafe {
-                drop(Rc::from_raw(ptr as *const ReentrantSenderWaker<'_>));
-            },
-        );
-
-        let mut send_y: SendFut<'_> = Box::pin(sender.send(2));
-        let reentrant = Rc::new(ReentrantSenderWaker {
-            a_box: a_box.clone(),
-            send_y_box: send_y_box.clone(),
-            ran: Cell::new(false),
-        });
-        let sy_waker = unsafe {
-            Waker::from_raw(core::task::RawWaker::new(
-                Rc::into_raw(reentrant).cast(),
-                &VTABLE,
-            ))
-        };
+        let s_y = sender.clone();
+        let mut send_y = Box::pin(async move { s_y.send(2).await });
+        let sy_waker = Waker::from(Arc::new(ScopedWake));
         let mut cx_sy = Context::from_waker(&sy_waker);
         assert!(send_y.as_mut().poll(&mut cx_sy).is_pending());
-        *send_y_box.borrow_mut() = Some(send_y);
+
+        ON_WAKE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                drop(fut_a);
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(send_y.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            }));
+        });
 
         assert_eq!(fut_b.as_mut().poll(&mut cx_noop), Poll::Ready(Some(1)));
         assert_eq!(
@@ -661,6 +652,55 @@ mod tests {
             "receiver C must be woken for Y instead of losing the wakeup on B"
         );
         assert_eq!(fut_c.as_mut().poll(&mut cx_c), Poll::Ready(Some(2)));
-        drop(sy_waker);
+    }
+
+    /// Regression test: `try_recv` must release its `RefCell` borrow before
+    /// waking a blocked sender so a synchronous sender waker can immediately
+    /// poll `send()` without panicking with a borrow conflict.
+    #[test]
+    fn try_recv_releases_channel_borrow_before_waking_sender() {
+        use alloc::sync::Arc;
+        use std::task::Wake;
+
+        std::thread_local! {
+            static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        }
+
+        struct ScopedWake;
+        impl Wake for ScopedWake {
+            fn wake(self: Arc<Self>) {
+                let callback = ON_WAKE.with(|slot| slot.borrow_mut().take());
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+        }
+
+        let _clear = scopeguard::guard((), |()| {
+            ON_WAKE.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        });
+
+        let (sender, receiver) = new_bounded::<u8>(1);
+        let sender = Rc::new(sender);
+        sender.try_send(10).unwrap();
+
+        let s_y = sender.clone();
+        let mut send_y = Box::pin(async move { s_y.send(20).await });
+        let sy_waker = Waker::from(Arc::new(ScopedWake));
+        let mut cx_sy = Context::from_waker(&sy_waker);
+        assert!(send_y.as_mut().poll(&mut cx_sy).is_pending());
+
+        ON_WAKE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(send_y.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            }));
+        });
+
+        assert_eq!(receiver.try_recv(), Ok(10));
+        assert_eq!(receiver.try_recv(), Ok(20));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     }
 }

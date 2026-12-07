@@ -159,11 +159,14 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
     ///
     /// Quantised, so it is at or before [`TimingWheel::last_advanced`]. The
     /// wheel never reads a clock; both of these come from what
-    /// [`TimingWheel::advance_to`] was told.
+    /// [`TimingWheel::advance_to`] was told. If the instant type cannot
+    /// represent the whole-millisecond offset from `start` (for example, a
+    /// coarse hardware counter that returns `None` from `checked_add` for
+    /// non-multiple offsets), this falls back to [`TimingWheel::last_advanced`].
     pub fn current_time(&self) -> I {
         self.start
             .checked_add(Duration::from_millis(self.current_tick))
-            .expect("timing wheel current time overflowed timestamp")
+            .unwrap_or(self.advanced_to)
     }
 
     /// The instant last handed to [`TimingWheel::advance_to`].
@@ -1086,5 +1089,56 @@ mod tests {
         wheel.insert(deadline, ());
         let next = wheel.next_expiry().expect("entry must be reported");
         assert!(next <= deadline);
+    }
+
+    /// Regression test: a coarse `MonotonicInstant` (for example, a 1.5 ms
+    /// hardware tick counter) whose `checked_add` returns `None` for
+    /// unrepresentable whole-millisecond offsets must not panic in
+    /// `current_time` or `next_expiry`.
+    #[test]
+    fn coarse_instant_unrepresentable_millisecond_offset_does_not_panic() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct CoarseTick(u64);
+
+        const TICK_MICROS: u128 = 1_500;
+
+        impl MonotonicInstant for CoarseTick {
+            fn checked_add(self, duration: Duration) -> Option<Self> {
+                let nanos = duration.as_nanos();
+                let step_nanos = TICK_MICROS * 1_000;
+                if !nanos.is_multiple_of(step_nanos) {
+                    return None;
+                }
+                let ticks = u64::try_from(nanos / step_nanos).ok()?;
+                self.0.checked_add(ticks).map(Self)
+            }
+
+            fn checked_sub(self, duration: Duration) -> Option<Self> {
+                let nanos = duration.as_nanos();
+                let step_nanos = TICK_MICROS * 1_000;
+                if !nanos.is_multiple_of(step_nanos) {
+                    return None;
+                }
+                let ticks = u64::try_from(nanos / step_nanos).ok()?;
+                self.0.checked_sub(ticks).map(Self)
+            }
+
+            fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
+                let diff = self.0.checked_sub(earlier.0)?;
+                Some(Duration::from_micros(diff.checked_mul(TICK_MICROS as u64)?))
+            }
+        }
+
+        let start = CoarseTick(0);
+        let mut wheel: TimingWheel<u8, Millis, CoarseTick> = TimingWheel::starting_at(start);
+        wheel.insert(CoarseTick(1), 1);
+        wheel.insert(CoarseTick(100), 2);
+        wheel.advance_to(CoarseTick(1));
+
+        assert_eq!(wheel.current_time(), CoarseTick(1));
+        assert_eq!(wheel.next_expiry(), Some(CoarseTick(1)));
+        let expired: Vec<u8> = wheel.drain_expired().map(|(_, v)| v).collect();
+        assert_eq!(expired, vec![1]);
+        assert_eq!(wheel.next_expiry(), Some(CoarseTick(100)));
     }
 }

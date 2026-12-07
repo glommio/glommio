@@ -1837,71 +1837,106 @@ mod test {
             let mut fut_b = Box::pin(async move { qb.push_work(item_b).await });
 
             type PushFut = Pin<Box<dyn Future<Output = io::Result<u32>>>>;
-            struct CloneTriggersC {
-                queue: Rc<DeadlineQueue<u32>>,
-                started: Rc<RefCell<Vec<u32>>>,
-                fut_c: RefCell<Option<PushFut>>,
-                wakes_b: std::sync::Arc<WakeCounter>,
-                wakes_c: std::sync::Arc<WakeCounter>,
-                triggered: Cell<bool>,
+
+            std::thread_local! {
+                static ON_CLONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
             }
 
-            const VTABLE: std::task::RawWakerVTable = std::task::RawWakerVTable::new(
-                |ptr| unsafe {
-                    let hook = ptr as *const CloneTriggersC;
-                    Rc::increment_strong_count(hook);
-                    if !(*hook).triggered.replace(true) {
-                        let q = (*hook).queue.clone();
-                        let item_c = Controlled::immediate(
-                            5,
-                            Duration::from_secs(50),
-                            (*hook).started.clone(),
-                        );
-                        let mut fut_c: PushFut = Box::pin(async move { q.push_work(item_c).await });
-                        let waker_c = std::task::Waker::from((*hook).wakes_c.clone());
-                        let mut cx_c = std::task::Context::from_waker(&waker_c);
-                        assert!(fut_c.as_mut().poll(&mut cx_c).is_pending());
-                        *(*hook).fut_c.borrow_mut() = Some(fut_c);
-                    }
-                    std::task::RawWaker::new(ptr, &VTABLE)
-                },
-                |ptr| unsafe {
-                    let hook = Rc::from_raw(ptr as *const CloneTriggersC);
-                    hook.wakes_b
-                        .0
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                },
-                |ptr| unsafe {
-                    let hook = &*(ptr as *const CloneTriggersC);
-                    hook.wakes_b
-                        .0
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                },
-                |ptr| unsafe {
-                    drop(Rc::from_raw(ptr as *const CloneTriggersC));
-                },
-            );
+            /// Clones the thread-safe `Arc<WakeCounter>` waker data and runs
+            /// the scoped thread-local reentrant clone hook once on the test
+            /// thread. If the hook panics after incrementing the strong count,
+            /// that extra count leaks harmlessly without risking use-after-free.
+            ///
+            /// # Safety
+            /// `ptr` must originate from `Arc::into_raw` for `WakeCounter` and
+            /// remain valid while any cloned `RawWaker` is live.
+            unsafe fn raw_clone(ptr: *const ()) -> std::task::RawWaker {
+                let counter = ptr as *const WakeCounter;
+                std::sync::Arc::increment_strong_count(counter);
+                let hook = ON_CLONE
+                    .try_with(|slot| slot.borrow_mut().take())
+                    .ok()
+                    .flatten();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                std::task::RawWaker::new(ptr, &VTABLE)
+            }
+
+            /// Consumes one `Arc<WakeCounter>` reference and records a wake.
+            ///
+            /// # Safety
+            /// `ptr` must transfer ownership of one strong `Arc<WakeCounter>`
+            /// reference created by `Arc::into_raw` or `raw_clone`.
+            unsafe fn raw_wake(ptr: *const ()) {
+                let counter = std::sync::Arc::from_raw(ptr as *const WakeCounter);
+                counter.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            /// Records a wake without consuming the `Arc<WakeCounter>` reference.
+            ///
+            /// # Safety
+            /// `ptr` must point to a live `WakeCounter` managed by `Arc`.
+            unsafe fn raw_wake_by_ref(ptr: *const ()) {
+                let counter = &*(ptr as *const WakeCounter);
+                counter.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            /// Releases one `Arc<WakeCounter>` reference on waker drop.
+            ///
+            /// # Safety
+            /// `ptr` must transfer ownership of one strong `Arc<WakeCounter>`
+            /// reference created by `Arc::into_raw` or `raw_clone`.
+            unsafe fn raw_drop(ptr: *const ()) {
+                drop(std::sync::Arc::from_raw(ptr as *const WakeCounter));
+            }
+
+            static VTABLE: std::task::RawWakerVTable =
+                std::task::RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+
+            /// Builds a thread-safe `Waker` backed by `Arc<WakeCounter>` whose
+            /// `clone` triggers the scoped thread-local `ON_CLONE` hook.
+            ///
+            /// # Safety
+            /// `VTABLE` satisfies `RawWakerVTable`'s thread-safety and
+            /// reference-counting contracts via `Arc<WakeCounter>` and
+            /// `thread_local!`.
+            fn make_waker(counter: std::sync::Arc<WakeCounter>) -> std::task::Waker {
+                unsafe {
+                    std::task::Waker::from_raw(std::task::RawWaker::new(
+                        std::sync::Arc::into_raw(counter).cast(),
+                        &VTABLE,
+                    ))
+                }
+            }
+
+            let _clear = scopeguard::guard((), |()| {
+                let _ = ON_CLONE.try_with(|slot| slot.borrow_mut().take());
+            });
 
             let wakes_b = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
             let wakes_c = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
-            let hook = Rc::new(CloneTriggersC {
-                queue: queue.clone(),
-                started: started.clone(),
-                fut_c: RefCell::new(None),
-                wakes_b: wakes_b.clone(),
-                wakes_c: wakes_c.clone(),
-                triggered: Cell::new(false),
-            });
-            let waker_b = unsafe {
-                std::task::Waker::from_raw(std::task::RawWaker::new(
-                    Rc::into_raw(hook.clone()).cast(),
-                    &VTABLE,
-                ))
-            };
+            let fut_c_slot: Rc<RefCell<Option<PushFut>>> = Rc::new(RefCell::new(None));
+            {
+                let q = queue.clone();
+                let started_c = started.clone();
+                let slot_c = fut_c_slot.clone();
+                let wakes_c = wakes_c.clone();
+                ON_CLONE.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        let item_c = Controlled::immediate(5, Duration::from_secs(50), started_c);
+                        let mut fut_c: PushFut = Box::pin(async move { q.push_work(item_c).await });
+                        let waker_c = std::task::Waker::from(wakes_c);
+                        let mut cx_c = std::task::Context::from_waker(&waker_c);
+                        assert!(fut_c.as_mut().poll(&mut cx_c).is_pending());
+                        *slot_c.borrow_mut() = Some(fut_c);
+                    }));
+                });
+            }
+            let waker_b = make_waker(wakes_b.clone());
             let mut cx_b = std::task::Context::from_waker(&waker_b);
             assert!(fut_b.as_mut().poll(&mut cx_b).is_pending());
-            let fut_c = hook
-                .fut_c
+            let fut_c = fut_c_slot
                 .borrow_mut()
                 .take()
                 .expect("B's Waker::clone must have polled C");

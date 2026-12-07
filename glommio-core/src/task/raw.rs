@@ -581,10 +581,10 @@ where
         abort_on_panic(|| (raw.schedule as *mut S).drop_in_place());
         Header::notify(&(*header).awaiter, None);
 
-        H::on_detach(ptr);
         if !(*header).prev_link.is_null() {
             TaskRegistry::<()>::remove(header);
         }
+        abort_on_panic(|| H::on_detach(ptr));
         true
     }
 
@@ -734,7 +734,7 @@ where
         abort_on_panic(|| header.drop_in_place());
         let layout = Self::task_layout().layout;
         alloc::alloc::dealloc(ptr as *mut u8, layout);
-        drop(dealloc_guard);
+        abort_on_panic(|| drop(dealloc_guard));
     }
 
     /// Polls once while holding the runnable reference, transferring it when a

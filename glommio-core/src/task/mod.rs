@@ -67,6 +67,9 @@ pub use crate::task::{
 /// 3. [`ForeignWake::queue_foreign_wake`] must not synchronously drop a
 ///    freshly created cleanup waker while continuing to accept foreign wakes
 ///    for the same `executor_id`, as re-entering waker drop would recurse.
+/// 4. [`ForeignWake::current_executor_id`] must be a pure identity query that
+///    does not reenter task operations (such as waking, canceling, running, or
+///    dropping tasks or handles).
 pub unsafe trait ForeignWake: 'static {
     /// Returns the identifier of the executor currently executing on this core
     /// or thread, or `None` when no executor is active.

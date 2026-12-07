@@ -19,6 +19,13 @@ use crate::task::{
 /// awaits its result. Futures of 2048 bytes or larger are automatically boxed
 /// on the heap to avoid excessive stack copies during task allocation.
 ///
+/// # Panics
+///
+/// Panics if `W::current_executor_id()` does not return `Some(executor_id)`.
+/// Passing an `executor_id` owned by another thread would allow that thread to
+/// execute `!Send` local wake and cleanup paths; use [`spawn_local_unchecked`]
+/// when spawning onto an executor that is not currently active on this thread.
+///
 /// Non-`'static` futures, outputs, or schedule closures are rejected at compile
 /// time; use [`spawn_local_unchecked`] for scoped tasks whose lifetime is
 /// externally bounded:
@@ -72,20 +79,30 @@ where
 }
 
 /// Creates a new local task without requiring `'static` bounds on `F`, `R`, or
-/// `S`.
+/// `S`, and without requiring `executor_id` to be currently active on this
+/// thread.
 ///
 /// # Safety
 ///
-/// Because [`Task`] and [`JoinHandle`] type-erase `F`, `R`, and `S`, the caller
-/// must guarantee that the task's future, any stored output `R`, and its
-/// `schedule` closure are completely dropped before any non-`'static`
-/// references captured by `F`, `R`, or `S` become invalid. In particular,
-/// before those borrows expire, the task must either:
+/// Callers must uphold both of the following invariants:
 ///
-/// - run to completion and have its [`JoinHandle`] awaited or dropped, or
-/// - be canceled and complete owner cleanup (for example via
-///   [`JoinHandle::cancel_in_place`], running its cleanup runnable, or
-///   shutting down and draining its owning [`TaskRegistry`]).
+/// 1. **Owning executor identity:** `executor_id` must identify the single
+///    thread or core that owns `registry` and on which the returned [`Task`],
+///    [`JoinHandle`], and owner cleanup will run — never an executor owned by
+///    another thread or core.
+/// 2. **Borrowed lifetimes:** Because [`Task`] and [`JoinHandle`] type-erase
+///    `F`, `R`, and `S`, the caller must guarantee that the task's future, any
+///    stored output `R`, and its `schedule` closure are completely dropped
+///    before any non-`'static` references captured by `F`, `R`, or `S` become
+///    invalid. In particular, before those borrows expire, the task must
+///    either:
+///    - run to completion and have its [`JoinHandle`] awaited or dropped, or
+///    - be canceled and complete owner cleanup (for example by running or
+///      dropping the cleanup runnable that cancellation queues, or by shutting
+///      down and draining its owning [`TaskRegistry`]).
+///      [`JoinHandle::cancel_in_place`] drops the future (unless it is being
+///      polled) and may queue that cleanup runnable, but it does not drop the
+///      schedule closure.
 ///
 /// Once owner cleanup has dropped `F`, `R`, and `S`, surviving [`Waker`]s may
 /// safely outlive those borrows and free the remaining header allocation from
@@ -119,8 +136,16 @@ where
 
 /// Creates a new `'static` local task with custom internal [`TaskHooks`].
 ///
+/// # Panics
+///
+/// Panics if `H::current_executor_id()` does not return `Some(executor_id)`.
+/// Use [`spawn_local_with_hooks_unchecked`] when spawning onto an executor that
+/// is not currently active on this thread.
+///
 /// # Safety
-/// Internal invariant: the `'static` bounds on `F`, `R`, and `S` trivially
+/// Internal invariant: verifying `H::current_executor_id() == Some(executor_id)`
+/// proves by [`ForeignWake`]'s safety contract that the calling thread owns
+/// `executor_id`, and the `'static` bounds on `F`, `R`, and `S` trivially
 /// satisfy [`spawn_local_with_hooks_unchecked`]'s lifetime contract.
 pub fn spawn_local_with_hooks<F, R, S, H, C>(
     executor_id: usize,
@@ -136,6 +161,12 @@ where
     S: Fn(Task) + 'static,
     H: TaskHooks,
 {
+    assert_eq!(
+        H::current_executor_id(),
+        Some(executor_id),
+        "safe spawn_local requires executor_id to match the active executor on this thread; \
+         use spawn_local_unchecked when spawning without an active executor"
+    );
     unsafe {
         spawn_local_with_hooks_unchecked::<F, R, S, H, C>(
             executor_id,
@@ -149,13 +180,14 @@ where
 }
 
 /// Creates a new local task with custom internal [`TaskHooks`] and without
-/// requiring `'static` bounds on `F`, `R`, or `S`.
+/// requiring `'static` bounds or an active matching executor on this thread.
 ///
 /// # Safety
-/// The caller must uphold the lifetime contract documented on
-/// [`spawn_local_unchecked`]: `future`, any stored output `R`, and `schedule`
-/// must be dropped before any non-`'static` references they capture become
-/// invalid.
+/// The caller must uphold both invariants documented on
+/// [`spawn_local_unchecked`]: `executor_id` must belong exclusively to the
+/// calling thread/core owning `registry`, and `future`, any stored output `R`,
+/// and `schedule` must be dropped before any non-`'static` references they
+/// capture become invalid.
 pub unsafe fn spawn_local_with_hooks_unchecked<F, R, S, H, C>(
     executor_id: usize,
     task_queue_index: usize,
@@ -334,9 +366,8 @@ impl fmt::Debug for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ptr = self.raw_task.as_ptr();
         let header = ptr as *const Header;
+        let snapshot = unsafe { Header::snapshot(header) };
 
-        f.debug_struct("Task")
-            .field("header", unsafe { &(*header) })
-            .finish()
+        f.debug_struct("Task").field("header", &snapshot).finish()
     }
 }

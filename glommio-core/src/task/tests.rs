@@ -268,6 +268,18 @@ fn cancel_and_cancel_in_place_drop_future_without_repolling() {
 
 #[test]
 fn self_waker_registered_and_notified_on_cancel() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     let _owner = OwnerScope::enter(0);
     let registry = pin!(TaskRegistry::<()>::default());
     let sink: Collected = Default::default();
@@ -299,6 +311,42 @@ fn self_waker_registered_and_notified_on_cancel() {
     cleanup.run();
     assert_eq!(poll_once(&mut handle), Poll::Ready(None));
     assert_eq!(polls.get(), 1);
+
+    let polls2 = Rc::new(Cell::new(0));
+    let saved2 = Rc::new(RefCell::new(None));
+    let future2 = PendingFuture::<0> {
+        polls: polls2.clone(),
+        saved_waker: saved2.clone(),
+        _drop: DropFlag(Rc::new(Cell::new(0))),
+        _pad: [],
+    };
+    let s = sink.clone();
+    let (runnable2, mut handle2) = spawn_local::<_, _, _, TestWake, _>(
+        0,
+        0,
+        registry.as_ref(),
+        future2,
+        move |t| s.borrow_mut().push(t),
+        false,
+    );
+    runnable2.run();
+
+    let awaiter_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+    let awaiter_waker = Waker::from(awaiter_wakes.clone());
+    let mut cx_awaiter = Context::from_waker(&awaiter_waker);
+    assert_eq!(Pin::new(&mut handle2).poll(&mut cx_awaiter), Poll::Pending);
+
+    handle2.cancel();
+    assert_eq!(
+        awaiter_wakes.0.load(Ordering::Relaxed),
+        1,
+        "join awaiter must be notified immediately on cancel before cleanup runs"
+    );
+    let cleanup2 = sink.borrow_mut().pop().expect("cleanup scheduled");
+    cleanup2.run();
+    assert_eq!(poll_once(&mut handle2), Poll::Ready(None));
+    assert_eq!(polls2.get(), 1);
+    drop(saved2.borrow_mut().take());
 }
 
 #[test]
@@ -882,4 +930,19 @@ fn spawn_local_unchecked_supports_non_static_borrows() {
     assert_eq!(future_drops.get(), 1);
     assert_eq!(poll_once(&mut handle), Poll::Ready(Some(&local_value)));
     drop(handle);
+}
+
+#[test]
+#[should_panic(expected = "safe spawn_local requires executor_id to match")]
+fn spawn_local_rejects_inactive_executor() {
+    let registry = pin!(TaskRegistry::<()>::default());
+    let _ = spawn_local::<_, _, _, TestWake, _>(0, 0, registry.as_ref(), async {}, drop, false);
+}
+
+#[test]
+#[should_panic(expected = "safe spawn_local requires executor_id to match")]
+fn spawn_local_rejects_mismatched_executor_id() {
+    let _owner = OwnerScope::enter(1);
+    let registry = pin!(TaskRegistry::<()>::default());
+    let _ = spawn_local::<_, _, _, TestWake, _>(2, 0, registry.as_ref(), async {}, drop, false);
 }

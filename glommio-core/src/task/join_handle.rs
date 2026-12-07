@@ -157,9 +157,10 @@ impl<R> fmt::Debug for JoinHandle<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ptr = self.raw_task.as_ptr();
         let header = ptr as *const Header;
+        let snapshot = unsafe { Header::snapshot(header) };
 
         f.debug_struct("JoinHandle")
-            .field("header", unsafe { &(*header) })
+            .field("header", &snapshot)
             .finish()
     }
 }

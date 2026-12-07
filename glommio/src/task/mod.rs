@@ -85,13 +85,14 @@ pub(crate) struct LinuxTaskHooks;
 
 /// # Safety
 ///
-/// `current_executor_id` reads thread-local executor identity (`LOCAL_EX`, or
-/// the thread-local test override `test_executor_id`), so it returns
-/// `Some(id)` exclusively on the single OS thread that owns executor `id`.
-/// `queue_foreign_wake` checks `notifier.accepts_foreign_wakes()` before
-/// calling `make_waker` at most once and queuing the resulting waker onto the
-/// target executor's foreign wake queue (which stops accepting before shutdown
-/// drains it).
+/// `current_executor_id` is a pure thread-local identity query (`LOCAL_EX`, or
+/// the thread-local test override `test_executor_id`) that never reenters task
+/// operations and returns `Some(id)` exclusively on the single OS thread that
+/// owns executor `id`.
+/// `queue_foreign_wake` delegates to `SleepNotifier::queue_waker_with`, which
+/// serializes the admission check and `make_waker` call under
+/// `foreign_wakes_lock` against `close_foreign_wakes`, invoking `make_waker`
+/// at most once and only while the target executor accepts foreign wakes.
 unsafe impl ForeignWake for LinuxTaskHooks {
     #[inline]
     fn current_executor_id() -> Option<usize> {
@@ -107,10 +108,8 @@ unsafe impl ForeignWake for LinuxTaskHooks {
         latency_matters: bool,
         make_waker: impl FnOnce() -> Waker,
     ) {
-        if let Some(notifier) = crate::sys::get_sleep_notifier_for(executor_id)
-            .filter(|notifier| notifier.accepts_foreign_wakes())
-        {
-            notifier.queue_waker(make_waker(), latency_matters);
+        if let Some(notifier) = crate::sys::get_sleep_notifier_for(executor_id) {
+            notifier.queue_waker_with(make_waker, latency_matters);
         }
     }
 }

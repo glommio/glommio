@@ -7,7 +7,7 @@
 
 use core::{cell::Cell, marker::PhantomPinned, pin::Pin, ptr};
 
-use super::header::Header;
+use super::{header::Header, utils::abort_on_panic};
 
 /// An executor's intrusive list of tasks requiring owner-thread cleanup.
 ///
@@ -137,7 +137,7 @@ impl<C> Drop for TaskRegistry<C> {
         }
         self.shutting_down.set(true);
         let prev = self.cleanup_active.replace(true);
-        while self.shutdown_next() {}
+        abort_on_panic(|| while self.shutdown_next() {});
         self.cleanup_active.set(prev);
     }
 }

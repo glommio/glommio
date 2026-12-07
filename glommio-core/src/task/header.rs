@@ -126,24 +126,50 @@ impl Header {
     }
 }
 
-impl fmt::Debug for Header {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.state;
-        let refcount = self.references.load(Ordering::Relaxed);
+/// Point-in-time diagnostic copy of a [`Header`]'s fields.
+///
+/// Capturing the fields through a raw pointer after calling
+/// `vtable.current_executor_id` ensures no `&Header` reference is held across
+/// backend code.
+pub(crate) struct HeaderSnapshot {
+    ptr: *const Header,
+    current_thread_id: usize,
+    executor_id: usize,
+    state: u8,
+    refcount: RefCount,
+}
 
+impl Header {
+    /// Captures a diagnostic snapshot of `header` without holding `&Header`
+    /// across `vtable.current_executor_id`.
+    ///
+    /// # Safety
+    /// `header` must point to a live [`Header`] on the owning core/thread.
+    pub(crate) unsafe fn snapshot(header: *const Header) -> HeaderSnapshot {
+        let current_executor_id = (*header).vtable.current_executor_id;
+        let current_thread_id = current_executor_id().unwrap_or(usize::MAX);
+        HeaderSnapshot {
+            ptr: header,
+            current_thread_id,
+            executor_id: (*header).executor_id,
+            state: (*header).state,
+            refcount: (*header).references.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl fmt::Debug for HeaderSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Header")
-            .field("ptr", &(self as *const Self))
-            .field(
-                "current_thread_id",
-                &(self.vtable.current_executor_id)().unwrap_or(usize::MAX),
-            )
+            .field("ptr", &self.ptr)
+            .field("current_thread_id", &self.current_thread_id)
             .field("thread_id", &self.executor_id)
-            .field("scheduled", &(state & SCHEDULED != 0))
-            .field("running", &(state & RUNNING != 0))
-            .field("completed", &(state & COMPLETED != 0))
-            .field("closed", &(state & CLOSED != 0))
-            .field("handle", &(state & HANDLE != 0))
-            .field("refcount", &refcount)
+            .field("scheduled", &(self.state & SCHEDULED != 0))
+            .field("running", &(self.state & RUNNING != 0))
+            .field("completed", &(self.state & COMPLETED != 0))
+            .field("closed", &(self.state & CLOSED != 0))
+            .field("handle", &(self.state & HANDLE != 0))
+            .field("refcount", &self.refcount)
             .finish()
     }
 }

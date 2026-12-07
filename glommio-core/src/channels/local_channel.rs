@@ -354,9 +354,14 @@ impl<T> LocalSender<T> {
     }
 
     /// Sends data into this channel once room is available.
-    pub async fn send(&self, item: T) -> Result<(), SendError<T>> {
-        Waiter::new(WaiterKind::Sender, || self.wait_for_room(), &self.channel).await;
-        self.try_send(item)
+    pub async fn send(&self, mut item: T) -> Result<(), SendError<T>> {
+        loop {
+            Waiter::new(WaiterKind::Sender, || self.wait_for_room(), &self.channel).await;
+            match self.try_send(item) {
+                Err(SendError::WouldBlock(returned)) => item = returned,
+                result => return result,
+            }
+        }
     }
 
     /// Checks whether a bounded channel has reached capacity.
@@ -701,6 +706,90 @@ mod tests {
 
         assert_eq!(receiver.try_recv(), Ok(10));
         assert_eq!(receiver.try_recv(), Ok(20));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    /// Regression test: if a stale waker's `Drop` refills the bounded channel
+    /// between `Waiter` observing room and `LocalSender::send` calling
+    /// `try_send`, `send` must loop and wait again instead of surfacing
+    /// `SendError::WouldBlock`.
+    #[test]
+    fn send_retries_when_waker_drop_refills_channel_before_push() {
+        use alloc::sync::Arc;
+        use core::{
+            pin::pin,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::Wake;
+
+        std::thread_local! {
+            static ON_DROP: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        }
+
+        struct DropWake;
+        impl Wake for DropWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for DropWake {
+            fn drop(&mut self) {
+                let callback = ON_DROP.with(|slot| slot.borrow_mut().take());
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+        }
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _clear = scopeguard::guard((), |()| {
+            ON_DROP.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        });
+
+        let (sender, receiver) = new_bounded::<u8>(2);
+        let sender = Rc::new(sender);
+        sender.try_send(1).unwrap();
+        sender.try_send(2).unwrap();
+
+        let mut cx_noop = Context::from_waker(Waker::noop());
+        let mut send_a = pin!(sender.send(10));
+        assert!(send_a.as_mut().poll(&mut cx_noop).is_pending());
+
+        let drop_waker = Waker::from(Arc::new(DropWake));
+        let mut cx_drop = Context::from_waker(&drop_waker);
+        let mut send_b = pin!(sender.send(3));
+        assert!(send_b.as_mut().poll(&mut cx_drop).is_pending());
+        drop(drop_waker);
+
+        assert_eq!(receiver.try_recv(), Ok(1));
+
+        let refiller = sender.clone();
+        ON_DROP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                refiller.try_send(99).unwrap();
+            }));
+        });
+
+        let b_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let b_waker = Waker::from(b_wakes.clone());
+        let mut cx_b = Context::from_waker(&b_waker);
+        assert!(send_b.as_mut().poll(&mut cx_b).is_pending());
+
+        assert_eq!(receiver.try_recv(), Ok(2));
+        assert_eq!(b_wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            send_b.as_mut().poll(&mut cx_b),
+            Poll::Ready(Ok(()))
+        ));
+
+        assert_eq!(receiver.try_recv(), Ok(99));
+        assert_eq!(receiver.try_recv(), Ok(3));
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     }
 }

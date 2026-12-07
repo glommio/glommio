@@ -80,6 +80,12 @@ pub struct TimingWheel<T, P: Policy, I: MonotonicInstant> {
     advanced_to: I,
     slab: Slab<Entry<T, I>>,
     expired: Vec<SlotIndex>,
+    /// Cached earliest deadline among entries sitting in `expired`.
+    ///
+    /// `None` means unknown (or empty), matching [`Level::earliest`]: removing
+    /// the entry that supplied the cached minimum invalidates it so the next
+    /// [`TimingWheel::next_expiry`] rescans and re-populates the cache lazily.
+    earliest_expired: Cell<Option<I>>,
     levels: Vec<Level<I>>,
     overflow: BTreeMap<I, Vec<SlotIndex>>,
     /// Ticks in one full revolution of the coarsest level, which is everything
@@ -138,6 +144,7 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
             advanced_to: start,
             slab: Slab::new(),
             expired: Vec::new(),
+            earliest_expired: Cell::new(None),
             levels,
             overflow: BTreeMap::new(),
             reach,
@@ -237,17 +244,26 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
 
     /// Withdraws an entry, handing back its payload.
     ///
-    /// Forgets its slot's cached minimum only when this entry supplied it.
+    /// Forgets the slot's or pending-expired list's cached minimum only when
+    /// this entry supplied it.
     pub fn remove(&mut self, key: Key) -> Option<T> {
         let entry = self.slab.get(key)?;
         let at = entry.at;
         let expires_at = entry.expires_at;
-        if let Position::Slot { level, slot, .. } = at {
-            if let Some(cell) = self.earliest_cell(level, slot) {
-                if cell.get() == Some(expires_at) {
-                    cell.set(None);
+        match at {
+            Position::Slot { level, slot, .. } => {
+                if let Some(cell) = self.earliest_cell(level, slot) {
+                    if cell.get() == Some(expires_at) {
+                        cell.set(None);
+                    }
                 }
             }
+            Position::Expired { .. } => {
+                if self.earliest_expired.get() == Some(expires_at) {
+                    self.earliest_expired.set(None);
+                }
+            }
+            Position::Overflow { .. } | Position::Unplaced => {}
         }
         self.unlink(at, key.slot());
         self.slab.remove(key).map(|entry| entry.payload)
@@ -301,10 +317,10 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
             .expires_at;
 
         let Some(deadline) = deadline else {
-            return self.mark_expired(key);
+            return self.push_expired(key, expires_at);
         };
         if deadline <= self.current_tick {
-            return self.mark_expired(key);
+            return self.push_expired(key, expires_at);
         }
 
         let remaining = deadline - self.current_tick;
@@ -343,7 +359,17 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
         self.record(key, Position::Slot { level, slot, index });
     }
 
-    fn mark_expired(&mut self, key: Key) {
+    /// Records an entry in `self.expired`, tightening `earliest_expired` when
+    /// known (or initialising it when `self.expired` was empty). An unknown
+    /// cache on a non-empty list stays unknown so a later entry cannot mask an
+    /// earlier pending one.
+    fn push_expired(&mut self, key: Key, expires_at: I) {
+        let was_empty = self.expired.is_empty();
+        match self.earliest_expired.get() {
+            Some(current) => self.earliest_expired.set(Some(current.min(expires_at))),
+            None if was_empty => self.earliest_expired.set(Some(expires_at)),
+            None => {}
+        }
         self.expired.push(key.slot());
         let at = Position::Expired {
             index: self.expired.len() - 1,
@@ -394,6 +420,9 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
                 }
                 assert_eq!(self.expired.get(index).copied(), Some(expect));
                 self.expired.swap_remove(index);
+                if self.expired.is_empty() {
+                    self.earliest_expired.set(None);
+                }
                 (
                     self.expired.get(index).copied(),
                     Position::Expired { index },
@@ -435,13 +464,17 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
     /// early rather than exact.
     pub fn next_expiry(&self) -> Option<I> {
         if !self.expired.is_empty() {
-            let earliest_expired = self
-                .expired
-                .iter()
-                .filter_map(|index| self.slab.id_at(*index))
-                .filter_map(|key| self.slab.get(key))
-                .map(|entry| entry.expires_at)
-                .min();
+            let earliest_expired = self.earliest_expired.get().or_else(|| {
+                let computed = self
+                    .expired
+                    .iter()
+                    .filter_map(|index| self.slab.id_at(*index))
+                    .filter_map(|key| self.slab.get(key))
+                    .map(|entry| entry.expires_at)
+                    .min();
+                self.earliest_expired.set(computed);
+                computed
+            });
             return Some(match earliest_expired {
                 Some(earliest) => earliest.min(self.current_time()),
                 None => self.current_time(),
@@ -654,12 +687,10 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
             cell.set(None);
         }
         for &index in &due {
-            self.expired.push(index);
-            let at = Position::Expired {
-                index: self.expired.len() - 1,
-            };
             if let Some(key) = self.slab.id_at(index) {
-                self.record(key, at);
+                if let Some(expires_at) = self.slab.get(key).map(|e| e.expires_at) {
+                    self.push_expired(key, expires_at);
+                }
             }
         }
         self.return_buffer(0, slot, &mut due);
@@ -761,11 +792,7 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
                 continue;
             };
             if expires_at <= now {
-                self.expired.push(index);
-                let at = Position::Expired {
-                    index: self.expired.len() - 1,
-                };
-                self.record(key, at);
+                self.push_expired(key, expires_at);
                 continue;
             }
             survivor_min = Some(survivor_min.map_or(expires_at, |m| m.min(expires_at)));
@@ -848,6 +875,7 @@ impl<T, P: Policy, I: MonotonicInstant> TimingWheel<T, P, I> {
             "the pending list grew while draining"
         );
         self.expired.clear();
+        self.earliest_expired.set(None);
     }
 
     /// Takes everything that has come due.
@@ -1140,5 +1168,63 @@ mod tests {
         let expired: Vec<u8> = wheel.drain_expired().map(|(_, v)| v).collect();
         assert_eq!(expired, vec![1]);
         assert_eq!(wheel.next_expiry(), Some(CoarseTick(100)));
+    }
+
+    /// Verifies that `earliest_expired` stays exact across out-of-order
+    /// expiration, non-minimum and minimum removals, pushes while invalidated,
+    /// lazy recomputation in `next_expiry`, and `drain_expired`.
+    #[test]
+    fn earliest_expired_cache_tracks_pushes_removals_and_drain() {
+        let start = NanosInstant::from_nanos(10_000_000);
+        let mut wheel: TimingWheel<u8, Millis, NanosInstant> = TimingWheel::starting_at(start);
+        assert_eq!(wheel.earliest_expired.get(), None);
+
+        let t_mid = sub(start, ms(5));
+        let t_early = sub(start, ms(8));
+        let t_late = sub(start, ms(2));
+        let t_later = sub(start, ms(1));
+
+        let k_mid = wheel.insert(t_mid, 1);
+        assert_eq!(wheel.earliest_expired.get(), Some(t_mid));
+
+        let k_early = wheel.insert(t_early, 2);
+        assert_eq!(wheel.earliest_expired.get(), Some(t_early));
+
+        let k_late = wheel.insert(t_late, 3);
+        assert_eq!(wheel.earliest_expired.get(), Some(t_early));
+        assert_eq!(wheel.next_expiry(), Some(t_early));
+
+        assert_eq!(wheel.remove(k_late), Some(3));
+        assert_eq!(wheel.earliest_expired.get(), Some(t_early));
+
+        assert_eq!(wheel.remove(k_early), Some(2));
+        assert_eq!(wheel.earliest_expired.get(), None);
+
+        let k_later = wheel.insert(t_later, 4);
+        assert_eq!(
+            wheel.earliest_expired.get(),
+            None,
+            "pushing while invalidated must not mask an earlier pending entry"
+        );
+        assert_eq!(wheel.next_expiry(), Some(t_mid));
+        assert_eq!(wheel.earliest_expired.get(), Some(t_mid));
+
+        assert_eq!(wheel.remove(k_mid), Some(1));
+        assert_eq!(wheel.remove(k_later), Some(4));
+        assert_eq!(wheel.earliest_expired.get(), None);
+        assert_eq!(wheel.next_expiry(), None);
+
+        let t_slot = add(start, ms(2));
+        let t_sub = add(start, ms(2) + Duration::from_micros(400));
+        wheel.insert(t_slot, 5);
+        wheel.insert(t_sub, 6);
+        wheel.advance_to(add(start, ms(2) + Duration::from_micros(500)));
+        assert_eq!(wheel.earliest_expired.get(), Some(t_slot));
+        assert_eq!(wheel.next_expiry(), Some(t_slot));
+
+        let drained: Vec<u8> = wheel.drain_expired().map(|(_, v)| v).collect();
+        assert_eq!(drained, vec![5, 6]);
+        assert_eq!(wheel.earliest_expired.get(), None);
+        assert_eq!(wheel.next_expiry(), None);
     }
 }

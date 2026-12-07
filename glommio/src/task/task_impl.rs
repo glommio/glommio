@@ -9,6 +9,8 @@ use core::{
     mem::{self, ManuallyDrop},
 };
 
+#[cfg(test)]
+use glommio_core::__private::task::spawn_local_with_hooks;
 use glommio_core::__private::task::spawn_local_with_hooks_unchecked;
 
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
     task::{registry::TaskRegistry, JoinHandle, LinuxTaskHooks},
 };
 
-/// Creates a new local task.
+/// Creates a new `'static` local task on the currently active executor.
 ///
 /// This constructor returns a [`Task`] reference that runs the future and a
 /// [`JoinHandle`] that awaits its result.
@@ -24,20 +26,51 @@ use crate::{
 /// When run, the task polls `future`. When woken up, it gets scheduled for
 /// running by the `schedule` function.
 ///
-/// # Safety
+/// # Panics
 ///
-/// Crate-internal callers (`multitask::Scheduler`) spawn both `'static` tasks
-/// (`glommio::spawn_local`, `glommio::spawn_local_into`) and non-`'static`
-/// tasks (`LocalExecutor::run`, `unsafe fn spawn_scoped_local`,
-/// `unsafe fn spawn_scoped_local_into`, and the pre-existing
-/// `LocalExecutor::spawn` signature retained unchanged here for 0-diff
-/// `public-api.txt` compatibility during Stage 1b; tightening
-/// `LocalExecutor::spawn` to `+ 'static` and separating safe/unchecked
-/// executor spawn paths is tracked as a dedicated follow-up).
+/// Panics if `executor_id` does not match the executor currently active on
+/// this thread.
 ///
 /// [`Task`]: struct.Task.html
 /// [`JoinHandle`]: struct.JoinHandle.html
+#[cfg(test)]
 pub(crate) fn spawn_local<F, R, S>(
+    executor_id: usize,
+    task_queue_index: usize,
+    registry: &TaskRegistry,
+    future: F,
+    schedule: S,
+    latency_matters: bool,
+) -> (Task, JoinHandle<R>)
+where
+    F: Future<Output = R> + 'static,
+    R: 'static,
+    S: Fn(Task) + 'static,
+{
+    let (task, handle) = spawn_local_with_hooks::<F, R, _, LinuxTaskHooks, _>(
+        executor_id,
+        task_queue_index,
+        registry.as_core(),
+        future,
+        move |inner| schedule(Task::from_core(inner)),
+        latency_matters,
+    );
+
+    (Task::from_core(task), JoinHandle::from_core(handle))
+}
+
+/// Creates a new local task without requiring `'static` bounds or an active
+/// matching executor in thread-local storage.
+///
+/// # Safety
+///
+/// The caller must uphold both invariants of
+/// [`glommio_core::task::spawn_local_unchecked`]:
+/// 1. `executor_id` must belong exclusively to the calling OS thread that owns
+///    `registry`.
+/// 2. `future`, any stored output `R`, and `schedule` must be dropped before
+///    any non-`'static` references they capture become invalid.
+pub(crate) unsafe fn spawn_local_unchecked<F, R, S>(
     executor_id: usize,
     task_queue_index: usize,
     registry: &TaskRegistry,
@@ -49,16 +82,14 @@ where
     F: Future<Output = R>,
     S: Fn(Task),
 {
-    let (task, handle) = unsafe {
-        spawn_local_with_hooks_unchecked::<F, R, _, LinuxTaskHooks, _>(
-            executor_id,
-            task_queue_index,
-            registry.as_core(),
-            future,
-            move |inner| schedule(Task::from_core(inner)),
-            latency_matters,
-        )
-    };
+    let (task, handle) = spawn_local_with_hooks_unchecked::<F, R, _, LinuxTaskHooks, _>(
+        executor_id,
+        task_queue_index,
+        registry.as_core(),
+        future,
+        move |inner| schedule(Task::from_core(inner)),
+        latency_matters,
+    );
 
     (Task::from_core(task), JoinHandle::from_core(handle))
 }

@@ -5,7 +5,7 @@
 //!
 //! An executor for running async tasks.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 
 use crate::{
@@ -160,13 +160,44 @@ impl Scheduler {
         }
     }
 
-    /// Transfers the caller's scheduler reference into a new task.
-    fn spawn<T>(
+    /// Transfers the caller's scheduler reference into a new `'static` task.
+    ///
+    /// # Safety
+    /// Internal invariant: `Scheduler` is `!Send + !Sync` and created on the
+    /// owning thread of `self.owner_id`, `spawn_unchecked` verifies `registry`
+    /// matches `self.owner`, and `future`, `T`, and the schedule closure
+    /// (`Rc<Self>`) are all `'static`.
+    #[cfg(test)]
+    fn spawn<T: 'static>(
+        self: Rc<Self>,
+        registry: &TaskRegistry,
+        tq: Rc<RefCell<TaskQueue>>,
+        future: impl Future<Output = T> + 'static,
+    ) -> (Runnable, JoinHandle<T>) {
+        #[allow(unsafe_code)]
+        unsafe {
+            self.spawn_unchecked(registry, tq, future)
+        }
+    }
+
+    /// Transfers the caller's scheduler reference into a new task without
+    /// requiring `'static` bounds on `future` or `T`.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `future` and any stored output `T` are
+    /// dropped before any non-`'static` references they capture become invalid
+    /// (the schedule closure captures only `'static` `Rc<Self>`).
+    #[allow(unsafe_code)]
+    unsafe fn spawn_unchecked<T>(
         self: Rc<Self>,
         registry: &TaskRegistry,
         tq: Rc<RefCell<TaskQueue>>,
         future: impl Future<Output = T>,
     ) -> (Runnable, JoinHandle<T>) {
+        assert!(
+            std::ptr::eq(self.owner.as_ptr(), registry),
+            "scheduler registry does not match owning executor"
+        );
         let (latency_matters, task_queue_index) = {
             let tq = tq.borrow();
             let latency_matters = match tq.io_requirements.latency_req {
@@ -178,7 +209,7 @@ impl Scheduler {
         let owner_id = self.owner_id;
         let schedule = move |runnable: Runnable| self.schedule(runnable);
 
-        task_impl::spawn_local(
+        task_impl::spawn_local_unchecked(
             owner_id,
             task_queue_index,
             registry,
@@ -191,37 +222,50 @@ impl Scheduler {
     /// Spawns a task without running or scheduling it, handing back its
     /// runnable, for tests that drive the scheduler's queues by hand.
     #[cfg(test)]
-    pub(crate) fn spawn_unscheduled<T>(
+    pub(crate) fn spawn_unscheduled<T: 'static>(
         self: Rc<Self>,
         registry: &TaskRegistry,
         tq: Rc<RefCell<TaskQueue>>,
-        future: impl Future<Output = T>,
+        future: impl Future<Output = T> + 'static,
     ) -> (Runnable, JoinHandle<T>) {
         self.spawn(registry, tq, future)
     }
 
-    /// Spawns a task and polls it once, returning the task and its address.
+    /// Spawns a task without `'static` bounds and polls it once, returning the
+    /// task and its address.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(crate) fn spawn_and_run<T>(
+    ///
+    /// # Safety
+    /// The caller must guarantee that `future` and any stored output `T` are
+    /// dropped before any non-`'static` references they capture become invalid.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn spawn_and_run_unchecked<T>(
         self: Rc<Self>,
         registry: &TaskRegistry,
         tq: Rc<RefCell<TaskQueue>>,
         future: impl Future<Output = T>,
     ) -> (Task<T>, usize) {
-        let (runnable, handle) = self.spawn(registry, tq, future);
+        let (runnable, handle) = self.spawn_unchecked(registry, tq, future);
         let address = runnable.address();
         runnable.run();
         (Task(Some(handle)), address)
     }
 
-    pub(crate) fn spawn_and_schedule<T>(
+    /// Spawns a task without `'static` bounds and schedules it on its queue
+    /// without polling inline.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `future` and any stored output `T` are
+    /// dropped before any non-`'static` references they capture become invalid.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn spawn_and_schedule_unchecked<T>(
         self: Rc<Self>,
         registry: &TaskRegistry,
         tq: Rc<RefCell<TaskQueue>>,
         future: impl Future<Output = T>,
     ) -> Task<T> {
-        let (runnable, handle) = self.spawn(registry, tq, future);
+        let (runnable, handle) = self.spawn_unchecked(registry, tq, future);
         runnable.schedule();
         Task(Some(handle))
     }

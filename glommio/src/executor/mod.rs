@@ -42,7 +42,6 @@ use crate::{
     GlommioError, IoRequirements, IoStats, Latency, Shares,
 };
 use ahash::AHashMap;
-use futures_lite::pin;
 use latch::{Latch, LatchState};
 use log::warn;
 pub use placement::{CpuSet, Placement, PoolPlacement};
@@ -2196,9 +2195,25 @@ impl LocalExecutor {
     /// assert_eq!(result, 3);
     /// ```
     ///
+    /// Non-`'static` futures are rejected at compile time (use
+    /// [`ExecutorProxy::spawn_scoped_local`] inside [`run`] when spawning
+    /// scoped futures):
+    ///
+    /// ```compile_fail
+    /// use glommio::LocalExecutor;
+    ///
+    /// let executor = LocalExecutor::default();
+    /// let local = String::from("hello");
+    /// let borrowed = &local;
+    /// let _task = executor.spawn(async move { borrowed.len() });
+    /// ```
+    ///
     /// [`spawn_local`]: crate::spawn_local
     /// [`run`]: LocalExecutor::run
-    pub fn spawn<T>(&self, future: impl Future<Output = T>) -> Task<T> {
+    pub fn spawn<T>(&self, future: impl Future<Output = T> + 'static) -> Task<T>
+    where
+        T: 'static,
+    {
         Task(self.context.spawn_internal(future))
     }
 
@@ -2438,23 +2453,44 @@ impl LocalExecutor {
     ///
     /// The main future can't be canceled, and its join handle is `None` only
     /// upon cancellation or panic, so in case of panic this just propagates.
+    ///
+    /// # Safety
+    /// Internal invariant: `spawn_into_unchecked` spawns the non-`'static` root
+    /// future onto the default queue. On both normal return and unwind,
+    /// `_window` closes any open preempted window first, then `future`'s guard
+    /// enters `with_cleanup(None, ...)` (so destructors that query
+    /// `current_task_queue` or spawn work see the default queue with
+    /// `in_slice = false`), calls `cancel_in_place` to drop `F` synchronously
+    /// (the root task is never `RUNNING` once execution returns or unwinds
+    /// here, because `PollGuard::drop` clears `RUNNING` and drops `F` before
+    /// unwinding), and drops the `JoinHandle` to synchronously extract and drop
+    /// any unread output `T`. The schedule closure captures only `'static`
+    /// `Rc<Scheduler>`, so no non-`'static` references can outlive `run`.
+    ///
+    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
         let run = |this: &Self| {
-            let _window = scopeguard::guard((), |()| this.context.end_preempted_window());
             let cx = &mut Context::from_waker(Waker::noop());
 
             let spin_before_park = self.spin_before_park().unwrap_or_default();
 
-            let future = this
-                .context
-                .spawn_into(future, TaskQueueHandle::default())
-                .unwrap()
-                .detach();
-            pin!(future);
+            let future = unsafe {
+                this.context
+                    .spawn_into_unchecked(future, TaskQueueHandle::default())
+            }
+            .unwrap()
+            .detach();
+            let mut future = scopeguard::guard(future, |future| {
+                this.context.with_cleanup(None, || {
+                    future.cancel_in_place();
+                    drop(future);
+                });
+            });
+            let _window = scopeguard::guard((), |()| this.context.end_preempted_window());
 
             let mut pre_time = Instant::now();
             loop {
-                if let Poll::Ready(t) = future.as_mut().poll(cx) {
+                if let Poll::Ready(t) = Pin::new(&mut *future).poll(cx) {
                     let cur_time = Instant::now();
                     this.context.queues.borrow_mut().stats.total_runtime += cur_time - pre_time;
                     break t.unwrap();
@@ -2471,7 +2507,7 @@ impl LocalExecutor {
                 this.context.queues.borrow_mut().stats.total_runtime += cur_time - pre_time;
                 pre_time = cur_time;
                 if queues == TaskQueueRun::Idle {
-                    if let Poll::Ready(t) = future.as_mut().poll(cx) {
+                    if let Poll::Ready(t) = Pin::new(&mut *future).poll(cx) {
                         break t.unwrap();
                     } else {
                         while !this.context.reactor.spin_poll_io().unwrap() {
@@ -3842,15 +3878,19 @@ impl ExecutorProxy {
         future: impl Future<Output = T> + 'a,
     ) -> ScopedTask<'a, T> {
         #[cfg(any(not(nightly), not(feature = "native-tls")))]
-        return LOCAL_EX
-            .with(|local_ex| ScopedTask::<'a, T>(local_ex.spawn_internal(future), PhantomData));
+        return LOCAL_EX.with(|local_ex| {
+            ScopedTask::<'a, T>(
+                unsafe { local_ex.spawn_internal_unchecked(future) },
+                PhantomData,
+            )
+        });
 
         #[cfg(all(nightly, feature = "native-tls"))]
         return ScopedTask::<'a, T>(
             LOCAL_EX
                 .as_ref()
                 .expect("this thread doesn't have a LocalExecutor running")
-                .spawn_internal(future),
+                .spawn_internal_unchecked(future),
             PhantomData,
         );
     }
@@ -3895,8 +3935,7 @@ impl ExecutorProxy {
     ) -> Result<ScopedTask<'a, T>> {
         #[cfg(any(not(nightly), not(feature = "native-tls")))]
         return LOCAL_EX.with(|local_ex| {
-            local_ex
-                .spawn_into(future, handle)
+            unsafe { local_ex.spawn_into_unchecked(future, handle) }
                 .map(|x| ScopedTask::<'a, T>(x, PhantomData))
         });
 
@@ -3904,7 +3943,7 @@ impl ExecutorProxy {
         return LOCAL_EX
             .as_ref()
             .expect("this thread doesn't have a LocalExecutor running")
-            .spawn_into(future, handle)
+            .spawn_into_unchecked(future, handle)
             .map(|x| ScopedTask::<'a, T>(x, PhantomData));
     }
 
@@ -9975,5 +10014,227 @@ mod test {
             Ok(99),
             "LocalExecutor::run livelocked when need_preempt() fired before the first poll"
         );
+    }
+
+    /// Regression test for #312: when a sibling task panics and unwinds
+    /// `LocalExecutor::run` while the non-`'static` root future is still
+    /// pending, `LocalExecutor::run` must synchronously drop the root future
+    /// before unwinding so no borrowed stack references outlive the call.
+    #[test]
+    fn run_unwind_from_sibling_panic_drops_borrowed_root_future_before_return() {
+        struct BorrowGuard<'a> {
+            data: &'a str,
+            dropped: &'a Cell<bool>,
+        }
+
+        impl Drop for BorrowGuard<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.data, "stack-local");
+                self.dropped.set(true);
+            }
+        }
+
+        let ex = LocalExecutor::default();
+        {
+            let local = String::from("stack-local");
+            let dropped = Cell::new(false);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ex.run(async {
+                    let _guard = BorrowGuard {
+                        data: &local,
+                        dropped: &dropped,
+                    };
+                    crate::spawn_local_into(
+                        async {
+                            panic!("intentional sibling panic");
+                        },
+                        TaskQueueHandle::default(),
+                    )
+                    .unwrap()
+                    .detach();
+                    std::future::pending::<()>().await;
+                });
+            }));
+            assert!(res.is_err());
+            assert!(
+                dropped.get(),
+                "non-'static root future must be dropped before LocalExecutor::run unwinds"
+            );
+        }
+        assert_eq!(ex.run(async { 42 }), 42);
+    }
+
+    /// Regression test for #312: when the non-`'static` root future completes
+    /// with a borrowed output `T` in the same slice before a sibling task
+    /// panics, `LocalExecutor::run` must drop the unread output before
+    /// unwinding so no borrowed stack references remain inside the executor.
+    #[test]
+    fn run_unwind_from_sibling_panic_drops_borrowed_root_output_before_return() {
+        struct BorrowedOutput<'a> {
+            data: &'a str,
+            dropped: &'a Cell<bool>,
+        }
+
+        impl Drop for BorrowedOutput<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.data, "output-local");
+                self.dropped.set(true);
+            }
+        }
+
+        let ex = LocalExecutor::default();
+        {
+            let local = String::from("output-local");
+            let output_dropped = Cell::new(false);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _out = ex.run(async {
+                    crate::spawn_local_into(
+                        async {
+                            panic!("sibling panic after root completed");
+                        },
+                        TaskQueueHandle::default(),
+                    )
+                    .unwrap()
+                    .detach();
+                    BorrowedOutput {
+                        data: &local,
+                        dropped: &output_dropped,
+                    }
+                });
+            }));
+            assert!(res.is_err());
+            assert!(
+                output_dropped.get(),
+                "unread non-'static root output must be dropped before LocalExecutor::run unwinds"
+            );
+        }
+        assert_eq!(ex.run(async { 7 }), 7);
+    }
+
+    /// Design guard for #312: when the non-`'static` root future itself
+    /// panics during poll, it is dropped before `LocalExecutor::run` unwinds
+    /// and the executor remains usable afterwards.
+    #[test]
+    fn run_unwind_when_root_future_panics_drops_borrowed_root_future_before_return() {
+        struct BorrowGuard<'a> {
+            data: &'a str,
+            dropped: &'a Cell<bool>,
+        }
+
+        impl Drop for BorrowGuard<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.data, "root-local");
+                self.dropped.set(true);
+            }
+        }
+
+        let ex = LocalExecutor::default();
+        {
+            let local = String::from("root-local");
+            let dropped = Cell::new(false);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ex.run(async {
+                    let _guard = BorrowGuard {
+                        data: &local,
+                        dropped: &dropped,
+                    };
+                    panic!("intentional root panic");
+                });
+            }));
+            assert!(res.is_err());
+            assert!(
+                dropped.get(),
+                "panicking non-'static root future must be dropped before LocalExecutor::run unwinds"
+            );
+        }
+        assert_eq!(ex.run(async { 9 }), 9);
+    }
+
+    /// Regression test for #312: when a sibling panic unwinds
+    /// `LocalExecutor::run` while the root future is pending, the root
+    /// future's destructor runs inside a cleanup context with the default task
+    /// queue active so calls such as `executor().current_task_queue()` succeed
+    /// instead of panicking inside `abort_on_panic`.
+    #[test]
+    fn run_unwind_from_sibling_panic_drops_root_future_with_cleanup_context() {
+        struct QueueQueryGuard<'a> {
+            observed_queue: &'a Cell<Option<TaskQueueHandle>>,
+            spawned_ran: Rc<Cell<bool>>,
+        }
+
+        impl Drop for QueueQueryGuard<'_> {
+            fn drop(&mut self) {
+                self.observed_queue
+                    .set(Some(crate::executor().current_task_queue()));
+                let ran = self.spawned_ran.clone();
+                crate::spawn_local(async move {
+                    ran.set(true);
+                })
+                .detach();
+            }
+        }
+
+        let ex = LocalExecutor::default();
+        let observed_queue = Cell::new(None);
+        let spawned_ran = Rc::new(Cell::new(false));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ex.run(async {
+                let _guard = QueueQueryGuard {
+                    observed_queue: &observed_queue,
+                    spawned_ran: spawned_ran.clone(),
+                };
+                crate::spawn_local_into(
+                    async {
+                        panic!("sibling panic with root destructor querying queue");
+                    },
+                    TaskQueueHandle::default(),
+                )
+                .unwrap()
+                .detach();
+                std::future::pending::<()>().await;
+            });
+        }));
+        assert!(res.is_err());
+        assert_eq!(observed_queue.get(), Some(TaskQueueHandle::default()));
+        assert!(spawned_ran.get());
+        assert_eq!(ex.run(async { 11 }), 11);
+    }
+
+    /// Regression test for #312: when the root future completes in the same
+    /// slice before a sibling task panics, the unread output's destructor also
+    /// runs inside a cleanup context with the default task queue active.
+    #[test]
+    fn run_unwind_from_sibling_panic_drops_root_output_with_cleanup_context() {
+        struct QueueQueryOutput<'a> {
+            observed_queue: &'a Cell<Option<TaskQueueHandle>>,
+        }
+
+        impl Drop for QueueQueryOutput<'_> {
+            fn drop(&mut self) {
+                self.observed_queue
+                    .set(Some(crate::executor().current_task_queue()));
+            }
+        }
+
+        let ex = LocalExecutor::default();
+        let observed_queue = Cell::new(None);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _out = ex.run(async {
+                crate::spawn_local_into(
+                    async {
+                        panic!("sibling panic after root completed with queue-querying output");
+                    },
+                    TaskQueueHandle::default(),
+                )
+                .unwrap()
+                .detach();
+                QueueQueryOutput {
+                    observed_queue: &observed_queue,
+                }
+            });
+        }));
+        assert!(res.is_err());
+        assert_eq!(observed_queue.get(), Some(TaskQueueHandle::default()));
+        assert_eq!(ex.run(async { 13 }), 13);
     }
 }

@@ -156,6 +156,11 @@ fn owned_schedule_after_shutdown<const N: usize>() {
 }
 
 /// A scheduling closure can release its runnable while the closure is being destroyed.
+/// # Safety
+/// `ex` is a `!Send` `LocalExecutor` owned by this test thread and both
+/// `future` and the schedule closure are `'static`, so calling
+/// `task_impl::spawn_local_unchecked` while `ex` is idle satisfies its
+/// executor-ownership and lifetime invariants.
 fn schedule_destructor_reenters_cleanup<const N: usize>() {
     struct ReleaseRunnable {
         runnable: RefCell<Option<task_impl::Task>>,
@@ -198,14 +203,16 @@ fn schedule_destructor_reenters_cleanup<const N: usize>() {
             reschedule,
             _guard: schedule_drops.guard(),
         };
-        let (task, handle) = task_impl::spawn_local(
-            ex.id(),
-            0,
-            ex.task_registry(),
-            future,
-            move |task| guard.schedule(task),
-            false,
-        );
+        let (task, handle) = unsafe {
+            task_impl::spawn_local_unchecked(
+                ex.id(),
+                0,
+                ex.task_registry(),
+                future,
+                move |task| guard.schedule(task),
+                false,
+            )
+        };
         let allocation = AllocationProbe::track_handle(&handle);
         task.schedule();
         drop(ex);

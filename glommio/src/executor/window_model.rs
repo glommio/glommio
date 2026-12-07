@@ -107,6 +107,12 @@
 //!
 //! - Up to five task addresses, three queues and three nested inline polls.
 //!   The main future is abstract: `run` may return wherever it is polled.
+//!   When `run` exits or unwinds, `_window` closes any open window first and
+//!   then the root handle guard cancels the root task and drops its handle
+//!   inside `with_cleanup(None, ...)`. Any root future or unread output
+//!   destructor therefore runs after `end_preempted_window`, with
+//!   `in_slice = false` and no window open, so it cannot reopen a window or
+//!   strand a held runnable.
 //! - `need_preempt` is set only by the preempt timer or by a latency timer's
 //!   timeout on the latency ring, both the model's Timer event, and cleared
 //!   only by `react`. `react` repeats its pass when a latency timer fires
@@ -2903,7 +2909,7 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     ("mod.rs", "fn run_task_queues(", 0x363e25d32b9ddd91),
     ("mod.rs", "fn run_one_task_queue(", 0xe6d45c8bf45b7845),
     ("mod.rs", "fn finish_task_queue_run(", 0x369084b8815a33ab),
-    ("mod.rs", "pub fn run<T>(", 0xe42fa887fcd45e87),
+    ("mod.rs", "pub fn run<T>(", 0x8f7f879465687c90),
     (
         "context.rs",
         "pub(super) fn with_cleanup<T>(",
@@ -2923,8 +2929,13 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     ),
     (
         "context.rs",
-        "pub(super) fn spawn_internal<T>(",
-        0x465ae9c1fe18b181,
+        "pub(super) fn spawn_internal<T: 'static>(",
+        0x6efc29e2f98c26e7,
+    ),
+    (
+        "context.rs",
+        "pub(super) unsafe fn spawn_internal_unchecked<T>(",
+        0xa1016f94ed2f77f2,
     ),
     (
         "multitask.rs",
@@ -2934,8 +2945,8 @@ const MIRRORED: &[(&str, &str, u64)] = &[
     ("multitask.rs", "fn schedule_inactive(", 0xad3ecbd1cc2686cd),
     (
         "multitask.rs",
-        "pub(crate) fn spawn_and_run<T>(",
-        0xb423fb780c8c866d,
+        "pub(crate) unsafe fn spawn_and_run_unchecked<T>(",
+        0x096eb07a35eebba4,
     ),
     (
         "glommio-core/src/task/raw.rs",

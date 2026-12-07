@@ -412,7 +412,7 @@ impl TaskQueue {
             scheduler: Rc::new(multitask::Scheduler::new(owner_id, registry)),
             runnables: VecDeque::new(),
             active: false,
-            stats: TaskQueueStats::new(index, shares.reciprocal_shares()),
+            stats: TaskQueueStats::new(index, crate::shares::reciprocal_shares(&shares)),
             shares,
             vruntime: 0,
             entry: 0,
@@ -465,7 +465,7 @@ impl TaskQueue {
         if let Some((bm, last_adjustment)) = dynamic_shares {
             let updated = if now.saturating_duration_since(last_adjustment) > bm.adjustment_period()
             {
-                Some(Shares::Dynamic(bm).reciprocal_shares())
+                Some(crate::shares::reciprocal_shares(&Shares::Dynamic(bm)))
             } else {
                 None
             };

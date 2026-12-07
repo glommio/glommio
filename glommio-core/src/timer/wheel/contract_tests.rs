@@ -9,7 +9,9 @@
 //! with no clock behind it: an answer one tick late is a deadline missed.
 
 use super::{CoarseQuery, Key, Millis, Overflow, Policy, Rounding, TimingWheel};
-use std::time::{Duration, Instant};
+use crate::time::{MonotonicInstant, NanosInstant};
+use alloc::vec::Vec;
+use core::time::Duration;
 
 struct Exact;
 impl Policy for Exact {
@@ -60,12 +62,16 @@ fn xorshift(state: &mut u64) -> u64 {
 /// millisecond and the far end of the wheel. Each expiry is held to the
 /// earliness its rounding promises: none rounding up, at most a tick rounding
 /// down, and half a tick to the nearest, for which a tick is a safe bound.
-fn contract_holds<P: Policy>(name: &str, seeds: u64) {
+fn contract_holds<P: Policy, I: MonotonicInstant>(
+    name: &str,
+    seeds: u64,
+    make_start: impl Fn() -> I,
+) {
     for seed in 1..=seeds {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let start = Instant::now();
-        let mut wheel: TimingWheel<u64, P> = TimingWheel::starting_at(start);
-        let mut live: Vec<(Key, Instant)> = Vec::new();
+        let start = make_start();
+        let mut wheel: TimingWheel<u64, P, I> = TimingWheel::starting_at(start);
+        let mut live: Vec<(Key, I)> = Vec::new();
         let mut now = start;
 
         for step in 0..400 {
@@ -76,7 +82,7 @@ fn contract_holds<P: Policy>(name: &str, seeds: u64) {
                         1 => xorshift(&mut rng) % 90_000_000,
                         _ => xorshift(&mut rng) % 200_000_000_000,
                     };
-                    let deadline = now + Duration::from_micros(micros);
+                    let deadline = now.checked_add(Duration::from_micros(micros)).unwrap();
                     if let Some(key) = wheel.try_insert(deadline, micros) {
                         live.push((key, deadline));
                     }
@@ -92,7 +98,7 @@ fn contract_holds<P: Policy>(name: &str, seeds: u64) {
                         1 => xorshift(&mut rng) % 50_000,
                         _ => xorshift(&mut rng) % 3_000_000,
                     };
-                    now += Duration::from_micros(step_us);
+                    now = now.checked_add(Duration::from_micros(step_us)).unwrap();
                     wheel.advance_to(now);
 
                     let drained: Vec<_> = wheel.drain_expired().collect();
@@ -100,7 +106,7 @@ fn contract_holds<P: Policy>(name: &str, seeds: u64) {
                         assert!(
                             next > now,
                             "{name} seed {seed} step {step}: next_expiry is {:?} in the PAST",
-                            now.duration_since(next)
+                            now.saturating_duration_since(next)
                         );
                     }
                     for (key, _) in drained {
@@ -112,10 +118,10 @@ fn contract_holds<P: Policy>(name: &str, seeds: u64) {
                                 Rounding::Nearest => Duration::from_millis(1),
                             };
                             assert!(
-                                deadline <= now + allowed_early,
+                                deadline <= now.checked_add(allowed_early).unwrap(),
                                 "{name} seed {seed} step {step}: expired {:?} EARLY, \
                                  more than {allowed_early:?}",
-                                deadline.duration_since(now)
+                                deadline.saturating_duration_since(now)
                             );
                         }
                     }
@@ -128,7 +134,7 @@ fn contract_holds<P: Policy>(name: &str, seeds: u64) {
                 assert!(
                     next <= truth,
                     "{name} seed {seed} step {step}: next_expiry is {:?} LATER than a live deadline",
-                    next.duration_since(truth)
+                    next.saturating_duration_since(truth)
                 );
             }
         }
@@ -137,33 +143,39 @@ fn contract_holds<P: Policy>(name: &str, seeds: u64) {
 
 #[test]
 fn reactor_policy_holds_its_contract() {
-    contract_holds::<Millis>("Millis", 200);
+    contract_holds::<Millis, NanosInstant>("Millis", 200, || NanosInstant::ZERO);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn reactor_policy_holds_its_contract_on_std_instant() {
+    contract_holds::<Millis, std::time::Instant>("Millis/std", 50, std::time::Instant::now);
 }
 
 #[test]
 fn exact_minimum_holds_the_same_contract() {
-    contract_holds::<Exact>("ExactMinimum", 200);
+    contract_holds::<Exact, NanosInstant>("ExactMinimum", 200, || NanosInstant::ZERO);
 }
 
 #[test]
 fn a_two_level_wheel_holds_it_too() {
-    contract_holds::<TwoLevel>("two-level", 200);
+    contract_holds::<TwoLevel, NanosInstant>("two-level", 200, || NanosInstant::ZERO);
 }
 
 #[test]
 fn rounding_down_never_expires_more_than_a_tick_early() {
-    contract_holds::<NeverLate>("Rounding::Down", 200);
+    contract_holds::<NeverLate, NanosInstant>("Rounding::Down", 200, || NanosInstant::ZERO);
 }
 
 #[test]
 fn rounding_to_the_nearest_tick_holds_the_contract() {
-    contract_holds::<Closest>("Rounding::Nearest", 200);
+    contract_holds::<Closest, NanosInstant>("Rounding::Nearest", 200, || NanosInstant::ZERO);
 }
 
 #[test]
 fn rejecting_overflow_refuses_what_it_cannot_hold_and_nothing_else() {
-    let start = Instant::now();
-    let mut wheel: TimingWheel<u64, Bounded> = TimingWheel::starting_at(start);
+    let start = NanosInstant::from_nanos(1_000_000_000);
+    let mut wheel: TimingWheel<u64, Bounded, NanosInstant> = TimingWheel::starting_at(start);
 
     let reach = Duration::from_millis(
         Bounded::RESOLUTION[Bounded::RESOLUTION.len() - 1]
@@ -172,16 +184,27 @@ fn rejecting_overflow_refuses_what_it_cannot_hold_and_nothing_else() {
 
     assert!(
         wheel
-            .try_insert(start + reach - Duration::from_millis(1), 1)
+            .try_insert(
+                start
+                    .checked_add(reach)
+                    .unwrap()
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap(),
+                1
+            )
             .is_some(),
         "a deadline inside the wheel's reach was refused"
     );
     assert!(
-        wheel.try_insert(start + reach, 2).is_none(),
+        wheel
+            .try_insert(start.checked_add(reach).unwrap(), 2)
+            .is_none(),
         "a deadline at the wheel's reach was accepted"
     );
     assert!(
-        wheel.try_insert(start + reach * 2, 3).is_none(),
+        wheel
+            .try_insert(start.checked_add(reach * 2).unwrap(), 3)
+            .is_none(),
         "a deadline well past the wheel's reach was accepted"
     );
     assert_eq!(wheel.len(), 1, "a refused insertion left something behind");

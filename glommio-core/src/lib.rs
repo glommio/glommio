@@ -1,0 +1,92 @@
+//! Unless explicitly stated otherwise all files in this repository are licensed
+//! under the MIT/Apache-2.0 License, at your convenience.
+//!
+//! # `glommio-core`
+//!
+//! OS-agnostic `#![no_std]` + `alloc` building blocks for Glommio's cooperative
+//! thread-per-core runtime.
+//!
+//! > **Unstable `0.x` API:** This crate is extracted incrementally under
+//! > [issue #281](https://github.com/glommio/glommio/issues/281) to support
+//! > bare-metal, unikernel, microkernel, and deterministic simulation backends
+//! > alongside Linux `glommio`. Its traits and module layout may evolve across
+//! > `0.x` releases while keeping the user-facing `glommio` crate stable.
+
+#![no_std]
+#![warn(missing_docs, missing_debug_implementations, rust_2018_idioms)]
+#![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
+
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
+mod byte_slice_ext;
+/// OS-agnostic channel primitives (`local_channel`, `spsc_queue`, `TryRecvError`).
+pub mod channels;
+/// Control-theory traits and status enums shared across runtimes.
+pub mod controllers;
+/// Lean `no_std + alloc` error types and shared resource/queue error kinds.
+pub mod error;
+mod free_list;
+mod shares;
+/// Single-core `!Send` async synchronization primitives.
+pub mod sync;
+/// Monotonic clock and timestamp traits (`MonotonicInstant`, `Clock`, `NanosInstant`).
+pub mod time;
+/// Hierarchical timing wheel and dual-wheel reactor timer adapter.
+pub mod timer;
+
+pub use crate::{
+    byte_slice_ext::{ByteSliceExt, ByteSliceMutExt},
+    error::{
+        ExecutorErrorKind, GateError, LockError, QueueErrorKind, ResourceType, SemaphoreError,
+        SendError, TimedOut,
+    },
+    shares::{Shares, SharesManager},
+};
+
+/// Internal helpers consumed privately by sibling workspace crates (such as
+/// `glommio`) without adding inherent items or trait impls to public types.
+#[doc(hidden)]
+pub mod __private {
+    pub mod free_list {
+        pub use crate::free_list::{FreeList, Idx};
+    }
+
+    pub mod shares {
+        use crate::Shares;
+
+        /// Computes the fixed-point reciprocal shares factor for vruntime
+        /// accounting.
+        pub fn reciprocal_shares(shares: &Shares) -> u64 {
+            crate::shares::reciprocal_shares(shares)
+        }
+    }
+
+    pub mod spsc {
+        pub use crate::channels::spsc_queue::internal::{
+            clone_consumer, clone_producer, consumer_capacity, consumer_connect,
+            consumer_disconnect_peer, consumer_peer_id, consumer_size, consumer_try_pop_shared,
+            producer_capacity, producer_connect, producer_disconnect_peer, producer_disconnected,
+            producer_peer_id, producer_size, producer_try_push_shared,
+        };
+    }
+
+    pub mod wait_queue {
+        pub use crate::sync::wait_queue::{wake_all, wake_each, Pick, WaitNode, WaitQueue, Wakers};
+    }
+
+    pub mod sync {
+        use crate::sync::{RwLock, Semaphore};
+
+        /// Returns the number of queued waiters on a [`Semaphore`].
+        pub fn semaphore_waiters_count(semaphore: &Semaphore) -> usize {
+            semaphore.waiters_count()
+        }
+
+        /// Returns the number of queued waiters on an [`RwLock`].
+        pub fn rwlock_waiters_count<T>(rw: &RwLock<T>) -> usize {
+            rw.waiters_count()
+        }
+    }
+}

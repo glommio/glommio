@@ -11,15 +11,8 @@
 //!
 //! [`PID controller`]: https://en.wikipedia.org/wiki/PID_controller
 
-/// The status of a particular controller. In some situations it is useful
-/// to disable the controller and use static shares instead.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum ControllerStatus {
-    /// Controller Enabled. Shares are automatically determined
-    Enabled,
-    /// Controller Disabled. The parameter of the enum item represents
-    Disabled(usize),
-}
+#[doc(inline)]
+pub use glommio_core::controllers::ControllerStatus;
 
 mod deadline_queue;
 pub use self::deadline_queue::*;

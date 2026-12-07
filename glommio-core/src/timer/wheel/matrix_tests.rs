@@ -11,10 +11,9 @@
 //! every layout.
 
 use super::{CoarseQuery, Key, Overflow, Policy, Rounding, TimingWheel};
-use std::{
-    marker::PhantomData,
-    time::{Duration, Instant},
-};
+use crate::time::{MonotonicInstant, NanosInstant};
+use alloc::{format, string::String, vec::Vec};
+use core::{marker::PhantomData, time::Duration};
 
 trait Layout {
     const NAME: &'static str;
@@ -130,9 +129,10 @@ fn exercise<L: Layout, R: Round, Q: Query, S: Spill>(seeds: u64) {
 
     for seed in 1..=seeds {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let start = Instant::now();
-        let mut wheel: TimingWheel<u64, P<L, R, Q, S>> = TimingWheel::starting_at(start);
-        let mut live: Vec<(Key, Instant)> = Vec::new();
+        let start = NanosInstant::ZERO;
+        let mut wheel: TimingWheel<u64, P<L, R, Q, S>, NanosInstant> =
+            TimingWheel::starting_at(start);
+        let mut live: Vec<(Key, NanosInstant)> = Vec::new();
         let mut now = start;
 
         for step in 0..200 {
@@ -144,7 +144,7 @@ fn exercise<L: Layout, R: Round, Q: Query, S: Spill>(seeds: u64) {
                         2 => (reach * 1_000).saturating_sub(xorshift(&mut rng) % 2_000),
                         _ => xorshift(&mut rng) % (reach * 4_000).max(2),
                     };
-                    let deadline = now + Duration::from_micros(micros);
+                    let deadline = now.checked_add(Duration::from_micros(micros)).unwrap();
                     if let Some(key) = wheel.try_insert(deadline, micros) {
                         live.push((key, deadline));
                     }
@@ -160,7 +160,7 @@ fn exercise<L: Layout, R: Round, Q: Query, S: Spill>(seeds: u64) {
                         1 => xorshift(&mut rng) % (reach * 200).max(2),
                         _ => xorshift(&mut rng) % (reach * 2_000).max(2),
                     };
-                    now += Duration::from_micros(step_us);
+                    now = now.checked_add(Duration::from_micros(step_us)).unwrap();
                     wheel.advance_to(now);
 
                     let drained: Vec<_> = wheel.drain_expired().collect();
@@ -168,7 +168,7 @@ fn exercise<L: Layout, R: Round, Q: Query, S: Spill>(seeds: u64) {
                         assert!(
                             next > now,
                             "{label} seed {seed} step {step}: next_expiry is {:?} in the PAST",
-                            now.duration_since(next)
+                            now.saturating_duration_since(next)
                         );
                     }
                     let allowed_early = match R::VALUE {
@@ -179,9 +179,9 @@ fn exercise<L: Layout, R: Round, Q: Query, S: Spill>(seeds: u64) {
                         if let Some(pos) = live.iter().position(|(k, _)| *k == key) {
                             let (_, deadline) = live.swap_remove(pos);
                             assert!(
-                                deadline <= now + allowed_early,
+                                deadline <= now.checked_add(allowed_early).unwrap(),
                                 "{label} seed {seed} step {step}: expired {:?} EARLY",
-                                deadline.duration_since(now)
+                                deadline.saturating_duration_since(now)
                             );
                         }
                     }
@@ -195,7 +195,7 @@ fn exercise<L: Layout, R: Round, Q: Query, S: Spill>(seeds: u64) {
                     next <= truth,
                     "{label} seed {seed} step {step}: next_expiry is {:?} LATER than a live \
                      deadline",
-                    next.duration_since(truth)
+                    next.saturating_duration_since(truth)
                 );
             }
         }

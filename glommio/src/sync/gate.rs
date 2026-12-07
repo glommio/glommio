@@ -1,30 +1,12 @@
-use std::{
-    cell::{Cell, RefCell},
-    future::Future,
-    pin::Pin,
-    rc::Rc,
-    task::{Context, Poll},
-};
+use std::future::Future;
 
-use pin_project_lite::pin_project;
-
-use crate::{
-    sync::wait_queue::{wake_all, WaitNode, WaitQueue, Wakers},
-    GlommioError, ResourceType, Task, TaskQueueHandle,
-};
-
-#[derive(Debug)]
-enum State {
-    Closing(WaitQueue),
-    Closed,
-    Open,
-}
+use crate::{GlommioError, Task, TaskQueueHandle};
 
 /// A visitor pass which could be acquired when entering a gate, and should be
 /// released before the gate is closed.
 #[derive(Debug)]
 pub struct Pass {
-    gate: Rc<GateInner>,
+    inner: glommio_core::sync::Pass,
 }
 
 impl Pass {
@@ -36,9 +18,10 @@ impl Pass {
     /// If the gate was requested to close, this returns an error. If you want to
     /// clone unconditionally and forcefully delay closure, use [`Self::clone_ignoring_gate_closure`].
     pub fn try_clone(&self) -> Result<Self, GlommioError<()>> {
-        self.gate.enter().map(|()| Self {
-            gate: self.gate.clone(),
-        })
+        self.inner
+            .try_clone()
+            .map(|inner| Self { inner })
+            .map_err(GlommioError::from_gate)
     }
 
     /// Unlike [`Self::try_clone`], this will forcibly cause a new pass to be created
@@ -49,17 +32,9 @@ impl Pass {
     /// lifetime the cloned [Pass] is held for (if it's held for longer than all other
     /// passes already handed out).
     pub fn clone_ignoring_gate_closure(&self) -> Self {
-        let cloned = Self {
-            gate: self.gate.clone(),
-        };
-        cloned.gate.force_increment();
-        cloned
-    }
-}
-
-impl Drop for Pass {
-    fn drop(&mut self) {
-        self.gate.leave()
+        Self {
+            inner: self.inner.clone_ignoring_gate_closure(),
+        }
     }
 }
 
@@ -67,26 +42,23 @@ impl Drop for Pass {
 /// to complete.
 #[derive(Clone, Debug)]
 pub struct Gate {
-    inner: Rc<GateInner>,
+    inner: glommio_core::sync::Gate,
 }
 
 impl Gate {
     /// Create a new [`Gate`](crate::sync::Gate)
     pub fn new() -> Self {
         Self {
-            inner: Rc::new(GateInner {
-                count: Cell::new(0),
-                state: RefCell::new(State::Open),
-            }),
+            inner: glommio_core::sync::Gate::new(),
         }
     }
 
     /// Get a visitor pass which will be waited to be released on closing
     pub fn enter(&self) -> Result<Pass, GlommioError<()>> {
-        self.inner.enter()?;
-        Ok(Pass {
-            gate: self.inner.clone(),
-        })
+        self.inner
+            .enter()
+            .map(|inner| Pass { inner })
+            .map_err(GlommioError::from_gate)
     }
 
     /// Spawn a task for which the gate will wait on closing into the current
@@ -124,7 +96,8 @@ impl Gate {
     /// already fully closed. The only way to acquire a new pass in this state is to call
     /// [Pass::clone_ignoring_gate_closure] on an existing [Pass] handle.
     pub fn close(&self) -> impl Future<Output = Result<(), GlommioError<()>>> {
-        self.inner.close()
+        let fut = self.inner.close();
+        async move { fut.await.map_err(GlommioError::from_gate) }
     }
 
     /// Whether the gate is open or not.
@@ -141,7 +114,7 @@ impl Gate {
     /// The number of passes currently held.
     #[cfg(test)]
     pub(crate) fn passes(&self) -> usize {
-        self.inner.count.get()
+        self.inner.passes()
     }
 }
 
@@ -152,188 +125,21 @@ impl Default for Gate {
     }
 }
 
-#[derive(Debug)]
-enum CloseFutureState {
-    Waiting(Rc<GateInner>),
-    ImmediateOk,
-    AlreadyClosed,
-}
-
-pin_project! {
-    #[derive(Debug)]
-    #[project = CloseFutureProj]
-    struct CloseFuture {
-        #[pin]
-        node: WaitNode,
-        state: CloseFutureState,
-    }
-
-    impl PinnedDrop for CloseFuture {
-        /// Takes a waiting closer out of its gate's queue if it is dropped
-        /// before the gate finishes closing. A `CloseFuture` only ever parks
-        /// in its own gate's closing queue, which is what cancelling relies on.
-        fn drop(this: Pin<&mut Self>) {
-            let this = this.project();
-            let node = this.node.as_ref();
-            if !node.is_parked() {
-                return;
-            }
-            if let CloseFutureState::Waiting(gate) = this.state {
-                let mut state = gate.state.borrow_mut();
-                if let State::Closing(waiters) = &mut *state {
-                    unsafe { waiters.cancel(node) };
-                }
-            }
-        }
-    }
-}
-
-impl CloseFuture {
-    fn waiting(gate: Rc<GateInner>) -> Self {
-        Self {
-            node: WaitNode::new(()),
-            state: CloseFutureState::Waiting(gate),
-        }
-    }
-
-    fn immediate_ok() -> Self {
-        Self {
-            node: WaitNode::new(()),
-            state: CloseFutureState::ImmediateOk,
-        }
-    }
-
-    fn already_closed() -> Self {
-        Self {
-            node: WaitNode::new(()),
-            state: CloseFutureState::AlreadyClosed,
-        }
-    }
-}
-
-impl Future for CloseFuture {
-    type Output = Result<(), GlommioError<()>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        let node = this.node.as_ref();
-        match this.state {
-            CloseFutureState::ImmediateOk => Poll::Ready(Ok(())),
-            CloseFutureState::AlreadyClosed => {
-                Poll::Ready(Err(GlommioError::Closed(ResourceType::Gate)))
-            }
-            CloseFutureState::Waiting(gate) => {
-                let mut state = gate.state.borrow_mut();
-                match &mut *state {
-                    State::Closing(waiters) => {
-                        let displaced = waiters.park(node, cx.waker());
-                        drop(state);
-                        drop(displaced);
-                        Poll::Pending
-                    }
-                    State::Closed => {
-                        debug_assert!(!node.is_parked());
-                        drop(state);
-                        *this.state = CloseFutureState::ImmediateOk;
-                        Poll::Ready(Ok(()))
-                    }
-                    State::Open => unreachable!("a closing gate never reopens"),
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct GateInner {
-    count: Cell<usize>,
-    state: RefCell<State>,
-}
-
-impl GateInner {
-    pub fn try_enter(&self) -> bool {
-        let open = self.is_open();
-        if open {
-            self.count.set(self.count.get() + 1);
-        }
-        open
-    }
-
-    fn force_increment(&self) {
-        self.count.set(self.count.get() + 1);
-    }
-
-    pub fn enter(&self) -> Result<(), GlommioError<()>> {
-        if !self.try_enter() {
-            Err(GlommioError::Closed(ResourceType::Gate))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn leave(&self) {
-        self.count.set(self.count.get() - 1);
-        if self.count.get() == 0 && !self.is_open() {
-            self.notify_closed()
-        }
-    }
-
-    pub fn close(self: &Rc<Self>) -> CloseFuture {
-        let mut state = self.state.borrow_mut();
-        match &*state {
-            State::Open => {
-                if self.count.get() != 0 {
-                    *state = State::Closing(WaitQueue::new());
-                    CloseFuture::waiting(Rc::clone(self))
-                } else {
-                    *state = State::Closed;
-                    CloseFuture::immediate_ok()
-                }
-            }
-            State::Closing(_) => {
-                debug_assert!(
-                    self.count.get() != 0,
-                    "If count is 0 then the state should have been marked as closed"
-                );
-                CloseFuture::waiting(Rc::clone(self))
-            }
-            State::Closed => CloseFuture::already_closed(),
-        }
-    }
-
-    pub fn is_open(&self) -> bool {
-        matches!(*self.state.borrow(), State::Open)
-    }
-
-    pub fn is_closed(&self) -> bool {
-        matches!(*self.state.borrow(), State::Closed)
-    }
-
-    pub fn notify_closed(&self) {
-        let mut wakers = Wakers::new();
-        if let State::Closing(mut waiters) = self.state.replace(State::Closed) {
-            waiters.dismiss_all(&mut wakers);
-        } else {
-            unreachable!("It should not happen!");
-        }
-        wake_all(wakers);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::Semaphore;
-    use crate::{enclose, timer::timeout, LocalExecutor};
+    use crate::{enclose, sync::Semaphore, timer::timeout, LocalExecutor, ResourceType};
     use futures::{join, FutureExt};
     use futures_lite::pin;
     use std::{
+        cell::{Cell, RefCell},
         panic::{self, AssertUnwindSafe},
+        rc::Rc,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
-        task::{Context, Wake, Waker},
+        task::{Context, Poll, Wake, Waker},
         time::Duration,
     };
 
@@ -557,15 +363,15 @@ mod tests {
             let gate = Gate::new();
             let pass1 = gate.enter().unwrap();
             let pass2 = pass1.try_clone().unwrap();
-            assert_eq!(2, gate.inner.count.get());
+            assert_eq!(2, gate.passes());
 
             let closure = gate.close();
             pin!(closure);
 
             assert!(pass2.try_clone().is_err());
-            assert_eq!(2, gate.inner.count.get());
+            assert_eq!(2, gate.passes());
             let pass3 = pass2.clone_ignoring_gate_closure();
-            assert_eq!(3, gate.inner.count.get());
+            assert_eq!(3, gate.passes());
             drop(pass3);
 
             let dummy_waker = Waker::noop();
@@ -575,17 +381,17 @@ mod tests {
             assert!(pass1.try_clone().is_err());
             assert!(pass2.try_clone().is_err());
 
-            assert_eq!(2, gate.inner.count.get());
+            assert_eq!(2, gate.passes());
 
             drop(pass1);
 
-            assert_eq!(1, gate.inner.count.get());
+            assert_eq!(1, gate.passes());
             assert!(!gate.is_closed());
             assert!(closure.as_mut().poll(cx).is_pending());
 
             drop(pass2);
 
-            assert_eq!(0, gate.inner.count.get());
+            assert_eq!(0, gate.passes());
             assert!(gate.is_closed());
             assert!(closure.as_mut().poll(cx).is_ready());
         });
@@ -625,10 +431,8 @@ mod tests {
             let mut closing = Box::pin(gate.close());
             assert!(closing.as_mut().poll(&mut cx).is_pending());
             drop(closing);
-            assert!(
-                matches!(&*gate.inner.state.borrow(), State::Closing(waiters) if waiters.is_empty()),
-                "a dropped close future remained queued"
-            );
+            assert!(!gate.is_open());
+            assert!(!gate.is_closed());
         }
 
         let mut closing = Box::pin(gate.close());

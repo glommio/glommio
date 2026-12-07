@@ -5,10 +5,13 @@ permissions:
 
 on:
   pull_request:
-    branches: [main]
     types: [opened, synchronize, reopened]
   push:
     branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   doc:
@@ -42,7 +45,9 @@ jobs:
           cargo doc --workspace --all-features --locked
 
       - name: Validate links
-        run: cargo deadlinks --dir target/doc/glommio
+        run: |
+          cargo deadlinks --dir target/doc/glommio
+          cargo deadlinks --dir target/doc/glommio_core
 
   lint:
     name: Lint
@@ -210,6 +215,35 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: .github/scripts/run-tests.sh "${TARGET}"
+
+  no-std:
+    name: Bare-metal no_std (glommio-core)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Use Rust MSRV
+        run: rustup override set 1.92.0
+
+      - name: Install bare-metal target
+        run: rustup target add x86_64-unknown-none
+
+      - name: Cache setup
+        uses: ./.github/actions/cache-setup
+
+      - name: Check glommio-core on x86_64-unknown-none
+        run: cargo check -p glommio-core --no-default-features --target x86_64-unknown-none --locked
+
+      - name: Test glommio-core (no default features)
+        run: cargo test -p glommio-core --no-default-features --locked
+
+      - name: Test glommio-core (all features)
+        run: cargo test -p glommio-core --all-features --locked
 
   conventional-commit-check:
     name: Conventional commit check

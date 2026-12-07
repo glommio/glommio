@@ -14,47 +14,8 @@ use std::{
 /// Result type alias that all Glommio public API functions can use.
 pub type Result<T, V = ()> = std::result::Result<T, GlommioError<V>>;
 
-/// Resource Type used for errors that `WouldBlock` and includes extra
-/// diagnostic data for richer error messages.
-#[derive(Debug)]
-pub enum ResourceType<T> {
-    /// Semaphore resource that includes the requested and available shares
-    /// as debugging metadata for the [`Semaphore`](crate::sync::Semaphore)
-    /// type.
-    Semaphore {
-        /// Requested shares
-        requested: u64,
-        /// Available semaphore shares
-        available: u64,
-    },
-
-    /// Lock variant for reporting errors from the
-    /// [`RwLock`](crate::sync::RwLock) type.
-    RwLock,
-
-    /// Channel variant for reporting errors from
-    /// [`local_channel`](crate::channels::local_channel) and
-    /// [`shared_channel`](crate::channels::shared_channel) channel types.
-    Channel(T),
-
-    /// File variant used for reporting errors for the Buffered
-    /// ([`BufferedFile`](crate::io::BufferedFile)) and Direct
-    /// ([`DmaFile`](crate::io::DmaFile)) file I/O variants.
-    File(String),
-
-    /// Gate variant used for reporting errors for the
-    /// [`Gate`](crate::sync::Gate) type.
-    Gate,
-}
-
-/// Error variants for executor queues.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum QueueErrorKind {
-    /// Queue is still active
-    StillActive,
-    /// Queue is not found
-    NotFound,
-}
+#[doc(inline)]
+pub use glommio_core::{ExecutorErrorKind, QueueErrorKind, ResourceType};
 
 /// Errors coming from the reactor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,34 +38,6 @@ impl fmt::Display for ReactorErrorKind {
                 f,
                 "The memlock resource limit is too low: {max} (recommended {min})"
             ),
-        }
-    }
-}
-
-/// Error types that can be created by the executor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutorErrorKind {
-    /// Error variants for executor queues.
-    QueueError {
-        /// index of the queue
-        index: usize,
-
-        /// the kind of error encountered
-        kind: QueueErrorKind,
-    },
-    /// The executor Id is invalid
-    InvalidId(usize),
-}
-
-impl fmt::Display for ExecutorErrorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ExecutorErrorKind::QueueError { index, kind } => {
-                write!(f, "Queue #{index} is {kind}")
-            }
-            ExecutorErrorKind::InvalidId(x) => {
-                write!(f, "indexing executor with id {x}, which is invalid")
-            }
         }
     }
 }
@@ -385,29 +318,52 @@ impl<T> GlommioError<T> {
             _ => None,
         }
     }
-}
-
-impl fmt::Display for QueueErrorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            QueueErrorKind::StillActive => f.write_str("still active"),
-            QueueErrorKind::NotFound => f.write_str("not found"),
+    pub(crate) fn from_send(err: glommio_core::SendError<T>) -> Self {
+        match err {
+            glommio_core::SendError::Closed(item) => {
+                GlommioError::Closed(ResourceType::Channel(item))
+            }
+            glommio_core::SendError::WouldBlock(item) => {
+                GlommioError::WouldBlock(ResourceType::Channel(item))
+            }
         }
     }
 }
 
-/// Note this is a tricky impl in the sense that you will not get the
-/// information you expect from just using this display impl on a value. On the
-/// other hand the display impl for the entire error will give correct results.
-impl<T> fmt::Display for ResourceType<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ResourceType::Semaphore { .. } => "Semaphore",
-            ResourceType::RwLock => "RwLock",
-            ResourceType::Channel(_) => "Channel",
-            ResourceType::File(_) => "File",
-            ResourceType::Gate => "Gate",
-        })
+impl GlommioError<()> {
+    pub(crate) fn from_semaphore(err: glommio_core::SemaphoreError) -> Self {
+        match err {
+            glommio_core::SemaphoreError::Closed {
+                requested,
+                available,
+            } => GlommioError::Closed(ResourceType::Semaphore {
+                requested,
+                available,
+            }),
+            glommio_core::SemaphoreError::WouldBlock {
+                requested,
+                available,
+            } => GlommioError::WouldBlock(ResourceType::Semaphore {
+                requested,
+                available,
+            }),
+        }
+    }
+
+    pub(crate) fn from_lock(err: glommio_core::LockError) -> Self {
+        match err {
+            glommio_core::LockError::Closed => GlommioError::Closed(ResourceType::RwLock),
+            glommio_core::LockError::WouldBlock => GlommioError::WouldBlock(ResourceType::RwLock),
+            glommio_core::LockError::CanNotBeClosed(reason) => {
+                GlommioError::CanNotBeClosed(ResourceType::RwLock, reason)
+            }
+        }
+    }
+
+    pub(crate) fn from_gate(err: glommio_core::GateError) -> Self {
+        match err {
+            glommio_core::GateError::Closed => GlommioError::Closed(ResourceType::Gate),
+        }
     }
 }
 

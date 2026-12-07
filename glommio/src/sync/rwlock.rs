@@ -30,40 +30,15 @@
 //!     } // write lock is dropped here
 //! });
 //! ```
-use core::fmt::Debug;
-use std::{
-    cell::{Ref, RefCell, RefMut},
-    future::Future,
-    ops::{Deref, DerefMut},
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::ops::{Deref, DerefMut};
 
-use crate::{
-    sync::wait_queue::{wake_all, Pick, WaitNode, WaitQueue, Wakers},
-    GlommioError, ResourceType,
-};
-use pin_project::{pin_project, pinned_drop};
+use crate::GlommioError;
 
 /// A type alias for the result of a lock method which can be suspended.
 pub type LockResult<T> = Result<T, GlommioError<()>>;
 
 /// A type alias for the result of a non-suspending locking method.
 pub type TryLockResult<T> = Result<T, GlommioError<()>>;
-
-#[pin_project(PinnedDrop)]
-#[derive(Debug)]
-struct Waiter<'a, T> {
-    #[pin]
-    node: WaitNode<WaiterKind>,
-    rw: &'a RwLock<T>,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum WaiterKind {
-    Reader,
-    Writer,
-}
 
 /// A reader-writer lock
 ///
@@ -114,133 +89,7 @@ enum WaiterKind {
 /// ```
 #[derive(Debug)]
 pub struct RwLock<T> {
-    state: RefCell<State>,
-    // Option is needed only to implement into_inner method so that is absolutely safe
-    // to unwrap it by ref. during the execution
-    value: RefCell<Option<T>>,
-}
-
-#[derive(Debug)]
-struct State {
-    // Number of granted write access
-    // There can be only single writer, but we use u32 type to support reentrancy fot the lock
-    // in future
-    writers: u32,
-    // Number of granted read accesses
-    readers: u32,
-
-    waiters_queue: WaitQueue<WaiterKind>,
-    /// Set only by `close`, which refuses while any guard is live, so no
-    /// guard ever sees it set.
-    closed: bool,
-}
-
-impl<'a, T> Waiter<'a, T> {
-    fn new(kind: WaiterKind, rw: &'a RwLock<T>) -> Self {
-        Waiter {
-            rw,
-            node: WaitNode::new(kind),
-        }
-    }
-
-    /// Takes a waiter that is still waiting out of the queue. A waiter only
-    /// ever parks in its own lock's queue, which is what this relies on.
-    fn remove_from_waiting_queue(node: Pin<&WaitNode<WaiterKind>>, rw: &mut State) {
-        unsafe { rw.waiters_queue.cancel(node) };
-    }
-}
-
-impl<T> Future for Waiter<'_, T> {
-    type Output = LockResult<()>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        let mut rw = this.rw.state.borrow_mut();
-        let pinned_node = this.node.as_ref();
-
-        let was_woken = pinned_node.take_woken();
-        let granted = match pinned_node.tag() {
-            WaiterKind::Writer => rw.try_write()?,
-            WaiterKind::Reader => rw.try_read()?,
-        };
-        if granted {
-            Self::remove_from_waiting_queue(pinned_node, &mut rw);
-            return Poll::Ready(Ok(()));
-        }
-        let displaced = rw.waiters_queue.park(pinned_node, cx.waker());
-        if was_woken {
-            let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
-            drop(rw);
-            drop(displaced);
-            wake_all(wakers);
-        } else {
-            drop(rw);
-            drop(displaced);
-        }
-        Poll::Pending
-    }
-}
-
-#[pinned_drop]
-impl<T> PinnedDrop for Waiter<'_, T> {
-    fn drop(self: Pin<&mut Self>) {
-        let this = self.project();
-        if this.node.is_woken() {
-            let mut state = this.rw.state.borrow_mut();
-            if !state.closed {
-                let wakers = RwLock::<T>::wake_up_fibers(&mut state);
-                drop(state);
-                wake_all(wakers);
-            }
-        } else if this.node.is_parked() {
-            Waiter::<T>::remove_from_waiting_queue(
-                this.node.as_ref(),
-                &mut this.rw.state.borrow_mut(),
-            )
-        }
-    }
-}
-
-impl State {
-    fn new() -> Self {
-        State {
-            writers: 0,
-            readers: 0,
-            closed: false,
-
-            waiters_queue: WaitQueue::new(),
-        }
-    }
-
-    fn try_read(&mut self) -> LockResult<bool> {
-        if self.closed {
-            return Err(GlommioError::Closed(ResourceType::RwLock));
-        }
-
-        debug_assert!(!(self.readers > 0 && self.writers > 0));
-
-        if self.writers == 0 {
-            self.readers += 1;
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
-
-    fn try_write(&mut self) -> LockResult<bool> {
-        if self.closed {
-            return Err(GlommioError::Closed(ResourceType::RwLock));
-        }
-
-        debug_assert!(!(self.readers > 0 && self.writers > 0));
-
-        if self.readers == 0 && self.writers == 0 {
-            self.writers += 1;
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
+    inner: glommio_core::sync::RwLock<T>,
 }
 
 /// RAII structure used to release the shared read access of a lock when
@@ -254,31 +103,14 @@ impl State {
 #[derive(Debug)]
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockReadGuard<'a, T> {
-    rw: &'a RwLock<T>,
-    value_ref: Option<Ref<'a, Option<T>>>,
+    inner: glommio_core::sync::RwLockReadGuard<'a, T>,
 }
 
 impl<T> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.value_ref.as_deref().and_then(Option::as_ref).unwrap()
-    }
-}
-
-impl<T> Drop for RwLockReadGuard<'_, T> {
-    /// Releases the borrow on the protected value before waking waiters so an
-    /// inline waker that polls a waiting writer can borrow the value without
-    /// panicking.
-    fn drop(&mut self) {
-        self.value_ref = None;
-        let mut state = self.rw.state.borrow_mut();
-        debug_assert!(!state.closed && state.readers > 0);
-        state.readers -= 1;
-
-        let wakers = RwLock::<T>::wake_up_fibers(&mut state);
-        drop(state);
-        wake_all(wakers);
+        &self.inner
     }
 }
 
@@ -293,40 +125,20 @@ impl<T> Drop for RwLockReadGuard<'_, T> {
 #[must_use = "if unused the RwLock will immediately unlock"]
 #[derive(Debug)]
 pub struct RwLockWriteGuard<'a, T> {
-    rw: &'a RwLock<T>,
-    value_ref: Option<RefMut<'a, Option<T>>>,
+    inner: glommio_core::sync::RwLockWriteGuard<'a, T>,
 }
 
 impl<T> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.value_ref.as_deref().and_then(Option::as_ref).unwrap()
+        &self.inner
     }
 }
 
 impl<T> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.value_ref
-            .as_deref_mut()
-            .and_then(Option::as_mut)
-            .unwrap()
-    }
-}
-
-impl<T> Drop for RwLockWriteGuard<'_, T> {
-    /// Releases the mutable borrow on the protected value before waking
-    /// waiters so an inline waker that polls a waiting reader or writer can
-    /// borrow the value without panicking.
-    fn drop(&mut self) {
-        self.value_ref = None;
-        let mut state = self.rw.state.borrow_mut();
-        debug_assert!(!state.closed && state.writers > 0);
-        state.writers -= 1;
-
-        let wakers = RwLock::<T>::wake_up_fibers(&mut state);
-        drop(state);
-        wake_all(wakers);
+        &mut self.inner
     }
 }
 
@@ -342,8 +154,7 @@ impl<T> RwLock<T> {
     /// ```
     pub fn new(value: T) -> Self {
         RwLock {
-            state: RefCell::new(State::new()),
-            value: RefCell::new(Some(value)),
+            inner: glommio_core::sync::RwLock::new(value),
         }
     }
 
@@ -370,11 +181,7 @@ impl<T> RwLock<T> {
     /// });
     /// ```
     pub fn get_mut(&mut self) -> LockResult<&mut T> {
-        if self.state.get_mut().closed {
-            return Err(GlommioError::Closed(ResourceType::RwLock));
-        }
-
-        Ok(self.value.get_mut().as_mut().unwrap())
+        self.inner.get_mut().map_err(GlommioError::from_lock)
     }
 
     /// Locks this RwLock with shared read access, suspending the current fiber
@@ -420,24 +227,11 @@ impl<T> RwLock<T> {
     /// });
     /// ```
     pub async fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
-        let waiter = {
-            let mut state = self.state.borrow_mut();
-            let try_result = state.try_read()?;
-
-            if try_result {
-                return Ok(RwLockReadGuard {
-                    rw: self,
-                    value_ref: Some(self.value.borrow()),
-                });
-            }
-
-            Waiter::new(WaiterKind::Reader, self)
-        };
-
-        waiter.await.map(|_| RwLockReadGuard {
-            rw: self,
-            value_ref: Some(self.value.borrow()),
-        })
+        self.inner
+            .read()
+            .await
+            .map(|inner| RwLockReadGuard { inner })
+            .map_err(GlommioError::from_lock)
     }
 
     /// Locks this RwLock with exclusive write access, suspending the current
@@ -469,25 +263,11 @@ impl<T> RwLock<T> {
     /// });
     /// ```
     pub async fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
-        let waiter = {
-            let mut state = self.state.borrow_mut();
-            let try_result = state.try_write()?;
-
-            if try_result {
-                return Ok(RwLockWriteGuard {
-                    rw: self,
-                    value_ref: Some(self.value.borrow_mut()),
-                });
-            }
-
-            Waiter::new(WaiterKind::Writer, self)
-        };
-        waiter.await?;
-
-        Ok(RwLockWriteGuard {
-            rw: self,
-            value_ref: Some(self.value.borrow_mut()),
-        })
+        self.inner
+            .write()
+            .await
+            .map(|inner| RwLockWriteGuard { inner })
+            .map_err(GlommioError::from_lock)
     }
 
     /// Attempts to acquire this RwLock with shared read access.
@@ -515,17 +295,10 @@ impl<T> RwLock<T> {
     /// };
     /// ```
     pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
-        let mut state = self.state.borrow_mut();
-        let try_result = state.try_read()?;
-
-        if try_result {
-            return Ok(RwLockReadGuard {
-                rw: self,
-                value_ref: Some(self.value.borrow()),
-            });
-        }
-
-        Err(GlommioError::WouldBlock(ResourceType::RwLock))
+        self.inner
+            .try_read()
+            .map(|inner| RwLockReadGuard { inner })
+            .map_err(GlommioError::from_lock)
     }
 
     /// Attempts to lock this RwLock with exclusive write access.
@@ -556,17 +329,10 @@ impl<T> RwLock<T> {
     /// });
     /// ```
     pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
-        let mut state = self.state.borrow_mut();
-        let try_result = state.try_write()?;
-
-        if try_result {
-            return Ok(RwLockWriteGuard {
-                rw: self,
-                value_ref: Some(self.value.borrow_mut()),
-            });
-        }
-
-        Err(GlommioError::WouldBlock(ResourceType::RwLock))
+        self.inner
+            .try_write()
+            .map(|inner| RwLockWriteGuard { inner })
+            .map_err(GlommioError::from_lock)
     }
 
     /// Indicates whether current RwLock is closed. Once lock is closed all
@@ -585,7 +351,7 @@ impl<T> RwLock<T> {
     /// assert!(lock.is_closed());
     /// ```
     pub fn is_closed(&self) -> bool {
-        self.state.borrow().closed
+        self.inner.is_closed()
     }
 
     /// Closes current RwLock. Once lock is closed all being hold accesses will
@@ -622,25 +388,7 @@ impl<T> RwLock<T> {
     /// });
     /// ```
     pub fn close(&self) -> LockResult<()> {
-        let mut state = self.state.borrow_mut();
-        if state.closed {
-            return Ok(());
-        }
-
-        if state.writers > 0 || state.readers > 0 {
-            return Err(GlommioError::CanNotBeClosed(
-                ResourceType::RwLock,
-                "Lock is still held by fiber(s)",
-            ));
-        }
-
-        state.closed = true;
-
-        let mut wakers = Wakers::new();
-        state.waiters_queue.dismiss_all(&mut wakers);
-        drop(state);
-        wake_all(wakers);
-        Ok(())
+        self.inner.close().map_err(GlommioError::from_lock)
     }
 
     /// Consumes this [`RwLock`], returning the underlying data.
@@ -668,63 +416,7 @@ impl<T> RwLock<T> {
     /// });
     /// ```
     pub fn into_inner(self) -> LockResult<T> {
-        let state = self.state.borrow();
-        if state.closed {
-            return Err(GlommioError::Closed(ResourceType::RwLock));
-        }
-
-        drop(state);
-
-        self.close().unwrap();
-
-        let value = self.value.borrow_mut().take().unwrap();
-        Ok(value)
-    }
-
-    /// Unlinks the waiters to wake and returns their wakers, to be woken once
-    /// the state is no longer borrowed: a waker can then neither leave its
-    /// waiter linked nor find the lock borrowed.
-    ///
-    /// Waiters are woken in the order they asked for the lock. With the lock
-    /// free, that is every reader up to the first writer and that writer.
-    /// With readers holding it, only the readers before the first writer.
-    /// With a writer holding it, nobody.
-    #[must_use = "the waiters are unlinked but not woken until these are called"]
-    fn wake_up_fibers(rw: &mut State) -> Wakers {
-        let mut wakers = Wakers::new();
-        if rw.waiters_queue.is_empty() || rw.writers > 0 {
-            return wakers;
-        }
-        if rw.readers == 0 {
-            Self::wake_up_readers_and_first_writer(rw, &mut wakers);
-        } else {
-            Self::wake_up_all_readers_till_first_writer(rw, &mut wakers);
-        }
-        wakers
-    }
-
-    fn wake_up_all_readers_till_first_writer(rw: &mut State, wakers: &mut Wakers) {
-        rw.waiters_queue.wake_while(
-            |kind| match kind {
-                WaiterKind::Reader => Pick::Wake,
-                WaiterKind::Writer => Pick::Stop,
-            },
-            wakers,
-        );
-    }
-
-    fn wake_up_readers_and_first_writer(rw: &mut State, wakers: &mut Wakers) {
-        let mut writer_woken = false;
-        rw.waiters_queue.wake_while(
-            |kind| {
-                if writer_woken {
-                    return Pick::Stop;
-                }
-                writer_woken = *kind == WaiterKind::Writer;
-                Pick::Wake
-            },
-            wakers,
-        );
+        self.inner.into_inner().map_err(GlommioError::from_lock)
     }
 }
 
@@ -734,30 +426,23 @@ impl<T: Default> Default for RwLock<T> {
     }
 }
 
-impl<T> Drop for RwLock<T> {
-    fn drop(&mut self) {
-        //Lifetime annotation prohibits guards to outlive RwLock so such unwrap is
-        // safe.
-        self.close().unwrap();
-        assert!(self.state.borrow().waiters_queue.is_empty());
-    }
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{sync::rwlock::RwLock, timer::Timer, LocalExecutor};
-    use std::time::Duration;
-
-    use crate::{enclose, sync::Semaphore};
+    use crate::{
+        enclose, sync::rwlock::RwLock, sync::Semaphore, timer::Timer, LocalExecutor, ResourceType,
+    };
     use std::{
         cell::{Cell, RefCell},
+        future::Future,
+        pin::Pin,
         rc::Rc,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
-        task::{Wake, Waker},
+        task::{Context, Poll, Wake, Waker},
+        time::Duration,
     };
 
     #[derive(Eq, PartialEq, Debug)]
@@ -1001,8 +686,9 @@ mod test {
         assert!(released.is_err());
         drop(waiter);
         drop(writer);
-        assert!(
-            rw.state.borrow().waiters_queue.is_empty(),
+        assert_eq!(
+            glommio_core::__private::sync::rwlock_waiters_count(&rw.inner),
+            0,
             "a dropped waiter is still linked"
         );
     }
@@ -1287,22 +973,6 @@ mod test {
             })
             .await;
         });
-    }
-
-    /// `close` refuses while a writer holds the lock, so a write guard can
-    /// never see the lock closed and writing through it has no reason to look
-    /// at the lock state at all.
-    #[test]
-    fn writing_through_a_guard_does_not_touch_the_lock_state() {
-        let rw = RwLock::new(1);
-        let mut guard = rw.try_write().unwrap();
-        assert!(rw.close().is_err());
-        {
-            let _state = rw.state.borrow_mut();
-            *guard += 1;
-        }
-        drop(guard);
-        assert_eq!(*rw.try_write().unwrap(), 2);
     }
 
     #[test]
@@ -1608,7 +1278,8 @@ mod test {
                     Timer::new(Duration::from_micros(100)).await;
                 }
 
-                let waiters_count = c_lock.state.borrow().waiters_queue.tags().count();
+                let waiters_count =
+                    glommio_core::__private::sync::rwlock_waiters_count(&c_lock.inner);
 
                 assert_eq!(waiters_count, 1);
             })

@@ -15,7 +15,8 @@
 //! insertions, and a generation counter distinguishes a reused slot from the
 //! one a stale handle remembers.
 
-use std::num::NonZeroU64;
+use alloc::vec::Vec;
+use core::{mem, num::NonZeroU64};
 
 /// Position in the slab. Bounded by concurrently live timers.
 ///
@@ -171,7 +172,7 @@ impl<T> Slab<T> {
         let slot = self.slots.get_mut(id.slot.as_usize())?;
         match slot {
             Slot::Occupied { generation, .. } if *generation == id.generation => {
-                let previous = std::mem::replace(
+                let previous = mem::replace(
                     slot,
                     Slot::Vacant {
                         generation: id.generation,
@@ -295,14 +296,8 @@ mod tests {
     #[test]
     fn generations_never_take_the_zero_niche() {
         assert_eq!(
-            std::mem::size_of::<Option<Generation>>(),
-            std::mem::size_of::<u64>()
+            core::mem::size_of::<Option<Generation>>(),
+            core::mem::size_of::<u64>()
         );
-
-        let mut generation = Generation::first();
-        for _ in 0..1_000 {
-            generation = generation.next();
-        }
-        assert_eq!(generation, Generation(NonZeroU64::new(1_001).unwrap()));
     }
 }

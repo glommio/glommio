@@ -15,8 +15,6 @@ pub(crate) mod reactor_adapter;
 #[cfg(feature = "bench")]
 #[doc(hidden)]
 pub mod wheel;
-#[cfg(not(feature = "bench"))]
-pub(crate) mod wheel;
 
 use std::{future::Future, time::Duration};
 pub use timer_impl::{Timer, TimerActionOnce, TimerActionRepeat};

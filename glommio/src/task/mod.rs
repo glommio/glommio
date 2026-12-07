@@ -71,6 +71,7 @@ mod ownership_tests;
 mod payload_tests;
 #[cfg(test)]
 mod public_spawn_tests;
+#[cfg(test)]
 pub(crate) mod registry;
 pub(crate) mod task_impl;
 #[cfg(test)]
@@ -85,7 +86,7 @@ pub(crate) struct LinuxTaskHooks;
 
 /// # Safety
 ///
-/// `current_executor_id` is a pure thread-local identity query (`LOCAL_EX`, or
+/// `current_executor_id` is a pure thread-local identity query (`LinuxSlot`, or
 /// the thread-local test override `test_executor_id`) that never reenters task
 /// operations and returns `Some(id)` exclusively on the single OS thread that
 /// owns executor `id`.
@@ -125,6 +126,11 @@ impl TaskHooks for LinuxTaskHooks {
     #[cfg(not(test))]
     type DeallocGuard = ();
 
+    #[cfg(feature = "debugging")]
+    type ScopeGuard = debugging::DebugScopeGuard;
+    #[cfg(not(feature = "debugging"))]
+    type ScopeGuard = ();
+
     #[inline]
     fn create_meta() -> Self::Meta {
         #[cfg(feature = "debugging")]
@@ -150,6 +156,14 @@ impl TaskHooks for LinuxTaskHooks {
         #[cfg(test)]
         {
             test_support::before_dealloc(_ptr)
+        }
+    }
+
+    #[inline(always)]
+    fn enter_scope(_ptr: *const (), _op: &'static str) -> Self::ScopeGuard {
+        #[cfg(feature = "debugging")]
+        {
+            debugging::TaskDebugger::enter_guard(_ptr, _op)
         }
     }
 }

@@ -2,10 +2,14 @@ pub mod glommio
 pub use glommio::ByteSliceExt
 pub use glommio::ByteSliceMutExt
 pub use glommio::ExecutorErrorKind
+pub use glommio::ExecutorStats
+pub use glommio::Latency
 pub use glommio::QueueErrorKind
 pub use glommio::ResourceType
 pub use glommio::Shares
 pub use glommio::SharesManager
+pub use glommio::TaskQueueHandle
+pub use glommio::TaskQueueStats
 pub use glommio::defer
 pub use glommio::enclose
 pub use glommio::main
@@ -657,7 +661,7 @@ pub fn glommio::controllers::DeadlineQueue<T>::enable(&self)
 pub fn glommio::controllers::DeadlineQueue<T>::new(name: &'static str, adjustment_period: core::time::Duration) -> glommio::controllers::DeadlineQueue<T>
 pub async fn glommio::controllers::DeadlineQueue<T>::push_work(&self, source: alloc::rc::Rc<dyn glommio_core::controllers::DeadlineSource<Output = T>>) -> std::io::error::Result<T>
 pub fn glommio::controllers::DeadlineQueue<T>::status(&self) -> glommio_core::controllers::ControllerStatus
-pub fn glommio::controllers::DeadlineQueue<T>::task_queue(&self) -> glommio::TaskQueueHandle
+pub fn glommio::controllers::DeadlineQueue<T>::task_queue(&self) -> glommio_core::executor::TaskQueueHandle
 impl<T: core::fmt::Debug> core::fmt::Debug for glommio::controllers::DeadlineQueue<T>
 pub fn glommio::controllers::DeadlineQueue<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<T> core::marker::Freeze for glommio::controllers::DeadlineQueue<T>
@@ -3391,8 +3395,13 @@ pub async fn glommio::net::lookup_host<A: glommio::net::ToSocketAddrs>(addr: A) 
 pub mod glommio::prelude
 pub use glommio::prelude::ByteSliceExt
 pub use glommio::prelude::ByteSliceMutExt
+pub use glommio::prelude::Latency
 pub use glommio::prelude::Shares
+pub use glommio::prelude::TaskQueueHandle
 pub mod glommio::prelude::executor
+pub use glommio::prelude::executor::ExecutorStats
+pub use glommio::prelude::executor::TaskQueueHandle
+pub use glommio::prelude::executor::TaskQueueStats
 pub enum glommio::prelude::executor::Placement
 pub glommio::prelude::executor::Placement::Fenced(glommio::CpuSet)
 pub glommio::prelude::executor::Placement::Fixed(usize)
@@ -3683,20 +3692,20 @@ impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorJoinHandle<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorJoinHandle<T> where T: ?core::marker::Sized
 pub struct glommio::prelude::executor::ExecutorProxy
 impl glommio::ExecutorProxy
-pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio::TaskQueueStats>
-pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
-pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio::TaskQueueHandle
-pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio::ExecutorStats
+pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio_core::executor::TaskQueueStats>
+pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio_core::executor::Latency, name: &str) -> glommio_core::executor::TaskQueueHandle
+pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio_core::executor::TaskQueueHandle
+pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio_core::executor::ExecutorStats
 pub fn glommio::ExecutorProxy::id(&self) -> usize
 pub fn glommio::ExecutorProxy::io_stats(&self) -> glommio::IoStats
 pub fn glommio::ExecutorProxy::need_preempt(&self) -> bool
 pub fn glommio::ExecutorProxy::spawn_blocking<F, R>(&self, func: F) -> impl core::future::future::Future<Output = R> where F: core::ops::function::FnOnce() -> R + core::marker::Send + 'static, R: core::marker::Send + 'static
 pub fn glommio::ExecutorProxy::spawn_local<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
-pub fn glommio::ExecutorProxy::spawn_local_into<T>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
+pub fn glommio::ExecutorProxy::spawn_local_into<T>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a) -> glommio::ScopedTask<'a, T>
-pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local_into<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
-pub fn glommio::ExecutorProxy::task_queue_io_stats(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::IoStats>
-pub fn glommio::ExecutorProxy::task_queue_stats(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::TaskQueueStats>
+pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local_into<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
+pub fn glommio::ExecutorProxy::task_queue_io_stats(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::IoStats>
+pub fn glommio::ExecutorProxy::task_queue_stats(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio_core::executor::TaskQueueStats>
 pub async fn glommio::ExecutorProxy::yield_if_needed(&self)
 pub async fn glommio::ExecutorProxy::yield_now(&self)
 pub async fn glommio::ExecutorProxy::yield_task_queue_now(&self)
@@ -3737,65 +3746,11 @@ pub unsafe fn glommio::ExecutorProxy::init(init: <T as crossbeam_epoch::atomic::
 impl<T> tracing::instrument::Instrument for glommio::ExecutorProxy
 impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorProxy
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorProxy where T: ?core::marker::Sized
-pub struct glommio::prelude::executor::ExecutorStats
-impl glommio::ExecutorStats
-pub fn glommio::ExecutorStats::executor_runtime(&self) -> core::time::Duration
-pub fn glommio::ExecutorStats::scheduler_runs(&self) -> u64
-pub fn glommio::ExecutorStats::tasks_executed(&self) -> u64
-pub fn glommio::ExecutorStats::total_runtime(&self) -> core::time::Duration
-impl core::clone::Clone for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::clone(&self) -> glommio::ExecutorStats
-impl core::default::Default for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::default() -> glommio::ExecutorStats
-impl core::fmt::Debug for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::ExecutorStats
-impl core::marker::Freeze for glommio::ExecutorStats
-impl core::marker::Send for glommio::ExecutorStats
-impl core::marker::Sync for glommio::ExecutorStats
-impl core::marker::Unpin for glommio::ExecutorStats
-impl core::marker::UnsafeUnpin for glommio::ExecutorStats
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::ExecutorStats
-impl core::panic::unwind_safe::UnwindSafe for glommio::ExecutorStats
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::ExecutorStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::ExecutorStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::ExecutorStats where U: core::convert::From<T>
-pub fn glommio::ExecutorStats::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::ExecutorStats where U: core::convert::Into<T>
-pub type glommio::ExecutorStats::Error = core::convert::Infallible
-pub fn glommio::ExecutorStats::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::ExecutorStats where U: core::convert::TryFrom<T>
-pub type glommio::ExecutorStats::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::ExecutorStats::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::ExecutorStats where T: core::clone::Clone
-pub type glommio::ExecutorStats::Owned = T
-pub fn glommio::ExecutorStats::clone_into(&self, target: &mut T)
-pub fn glommio::ExecutorStats::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::ExecutorStats where T: 'static + ?core::marker::Sized
-pub fn glommio::ExecutorStats::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::ExecutorStats where T: ?core::marker::Sized
-pub fn glommio::ExecutorStats::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::ExecutorStats where T: ?core::marker::Sized
-pub fn glommio::ExecutorStats::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::ExecutorStats where T: core::clone::Clone
-pub unsafe fn glommio::ExecutorStats::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::ExecutorStats
-pub type glommio::ExecutorStats::Init = T
-pub const glommio::ExecutorStats::ALIGN: usize
-pub unsafe fn glommio::ExecutorStats::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::ExecutorStats::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::ExecutorStats::drop(ptr: usize)
-pub unsafe fn glommio::ExecutorStats::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::ExecutorStats
-impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorStats
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorStats where T: ?core::marker::Sized
 pub struct glommio::prelude::executor::LocalExecutor
 impl glommio::LocalExecutor
 pub fn glommio::LocalExecutor::detect_stalls(&self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::id(&self) -> usize
-pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<()>
+pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::run<T>(&self, future: impl core::future::future::Future<Output = T>) -> T
 pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 impl core::default::Default for glommio::LocalExecutor
@@ -4218,123 +4173,14 @@ pub unsafe fn glommio::Task<T>::init(init: <T as crossbeam_epoch::atomic::Pointa
 impl<T> tracing::instrument::Instrument for glommio::Task<T>
 impl<T> tracing::instrument::WithSubscriber for glommio::Task<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::Task<T> where T: ?core::marker::Sized
-pub struct glommio::prelude::executor::TaskQueueHandle
-impl glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::index(&self) -> usize
-impl core::clone::Clone for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::clone(&self) -> glommio::TaskQueueHandle
-impl core::cmp::Eq for glommio::TaskQueueHandle
-impl core::cmp::PartialEq for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::eq(&self, other: &glommio::TaskQueueHandle) -> bool
-impl core::default::Default for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::default() -> glommio::TaskQueueHandle
-impl core::fmt::Debug for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::hash::Hash for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
-impl core::marker::Copy for glommio::TaskQueueHandle
-impl core::marker::StructuralPartialEq for glommio::TaskQueueHandle
-impl core::marker::Freeze for glommio::TaskQueueHandle
-impl core::marker::Send for glommio::TaskQueueHandle
-impl core::marker::Sync for glommio::TaskQueueHandle
-impl core::marker::Unpin for glommio::TaskQueueHandle
-impl core::marker::UnsafeUnpin for glommio::TaskQueueHandle
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::TaskQueueHandle
-impl core::panic::unwind_safe::UnwindSafe for glommio::TaskQueueHandle
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::TaskQueueHandle where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::TaskQueueHandle where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::TaskQueueHandle where U: core::convert::From<T>
-pub fn glommio::TaskQueueHandle::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::TaskQueueHandle where U: core::convert::Into<T>
-pub type glommio::TaskQueueHandle::Error = core::convert::Infallible
-pub fn glommio::TaskQueueHandle::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::TaskQueueHandle where U: core::convert::TryFrom<T>
-pub type glommio::TaskQueueHandle::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::TaskQueueHandle::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::TaskQueueHandle where T: core::clone::Clone
-pub type glommio::TaskQueueHandle::Owned = T
-pub fn glommio::TaskQueueHandle::clone_into(&self, target: &mut T)
-pub fn glommio::TaskQueueHandle::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::TaskQueueHandle where T: 'static + ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::TaskQueueHandle where T: core::clone::Clone
-pub unsafe fn glommio::TaskQueueHandle::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::TaskQueueHandle
-pub type glommio::TaskQueueHandle::Init = T
-pub const glommio::TaskQueueHandle::ALIGN: usize
-pub unsafe fn glommio::TaskQueueHandle::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::TaskQueueHandle::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::TaskQueueHandle::drop(ptr: usize)
-pub unsafe fn glommio::TaskQueueHandle::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::TaskQueueHandle
-impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueHandle
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub struct glommio::prelude::executor::TaskQueueStats
-impl glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::current_shares(&self) -> usize
-pub fn glommio::TaskQueueStats::index(&self) -> glommio::TaskQueueHandle
-pub fn glommio::TaskQueueStats::queue_selected(&self) -> u64
-pub fn glommio::TaskQueueStats::runtime(&self) -> core::time::Duration
-impl core::clone::Clone for glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::clone(&self) -> glommio::TaskQueueStats
-impl core::fmt::Debug for glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::TaskQueueStats
-impl core::marker::Freeze for glommio::TaskQueueStats
-impl core::marker::Send for glommio::TaskQueueStats
-impl core::marker::Sync for glommio::TaskQueueStats
-impl core::marker::Unpin for glommio::TaskQueueStats
-impl core::marker::UnsafeUnpin for glommio::TaskQueueStats
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::TaskQueueStats
-impl core::panic::unwind_safe::UnwindSafe for glommio::TaskQueueStats
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::TaskQueueStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::TaskQueueStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::TaskQueueStats where U: core::convert::From<T>
-pub fn glommio::TaskQueueStats::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::TaskQueueStats where U: core::convert::Into<T>
-pub type glommio::TaskQueueStats::Error = core::convert::Infallible
-pub fn glommio::TaskQueueStats::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::TaskQueueStats where U: core::convert::TryFrom<T>
-pub type glommio::TaskQueueStats::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::TaskQueueStats::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::TaskQueueStats where T: core::clone::Clone
-pub type glommio::TaskQueueStats::Owned = T
-pub fn glommio::TaskQueueStats::clone_into(&self, target: &mut T)
-pub fn glommio::TaskQueueStats::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::TaskQueueStats where T: 'static + ?core::marker::Sized
-pub fn glommio::TaskQueueStats::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::TaskQueueStats where T: ?core::marker::Sized
-pub fn glommio::TaskQueueStats::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::TaskQueueStats where T: ?core::marker::Sized
-pub fn glommio::TaskQueueStats::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::TaskQueueStats where T: core::clone::Clone
-pub unsafe fn glommio::TaskQueueStats::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::TaskQueueStats
-pub type glommio::TaskQueueStats::Init = T
-pub const glommio::TaskQueueStats::ALIGN: usize
-pub unsafe fn glommio::TaskQueueStats::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::TaskQueueStats::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::TaskQueueStats::drop(ptr: usize)
-pub unsafe fn glommio::TaskQueueStats::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::TaskQueueStats
-impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueStats
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueStats where T: ?core::marker::Sized
 pub fn glommio::prelude::executor::allocate_dma_buffer(size: usize) -> glommio::io::DmaBuffer
 pub fn glommio::prelude::executor::allocate_dma_buffer_global(size: usize) -> glommio::io::DmaBuffer
 pub fn glommio::prelude::executor::early_init()
 pub fn glommio::prelude::executor::executor() -> glommio::ExecutorProxy
 pub fn glommio::prelude::executor::spawn_local<T>(future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
-pub fn glommio::prelude::executor::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
+pub fn glommio::prelude::executor::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub unsafe fn glommio::prelude::executor::spawn_scoped_local<'a, T>(future: impl core::future::future::Future<Output = T> + 'a) -> glommio::ScopedTask<'a, T>
-pub unsafe fn glommio::prelude::executor::spawn_scoped_local_into<'a, T>(future: impl core::future::future::Future<Output = T> + 'a, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
+pub unsafe fn glommio::prelude::executor::spawn_scoped_local_into<'a, T>(future: impl core::future::future::Future<Output = T> + 'a, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
 pub async fn glommio::prelude::executor::yield_if_needed()
 pub enum glommio::prelude::GlommioError<T>
 pub glommio::prelude::GlommioError::BuilderError(glommio::BuilderErrorKind)
@@ -4400,61 +4246,6 @@ pub unsafe fn glommio::GlommioError<T>::init(init: <T as crossbeam_epoch::atomic
 impl<T> tracing::instrument::Instrument for glommio::GlommioError<T>
 impl<T> tracing::instrument::WithSubscriber for glommio::GlommioError<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::GlommioError<T> where T: ?core::marker::Sized
-pub enum glommio::prelude::Latency
-pub glommio::prelude::Latency::Matters(core::time::Duration)
-pub glommio::prelude::Latency::NotImportant
-impl core::clone::Clone for glommio::Latency
-pub fn glommio::Latency::clone(&self) -> glommio::Latency
-impl core::cmp::Eq for glommio::Latency
-impl core::cmp::PartialEq for glommio::Latency
-pub fn glommio::Latency::eq(&self, other: &glommio::Latency) -> bool
-impl core::fmt::Debug for glommio::Latency
-pub fn glommio::Latency::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::hash::Hash for glommio::Latency
-pub fn glommio::Latency::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
-impl core::marker::Copy for glommio::Latency
-impl core::marker::StructuralPartialEq for glommio::Latency
-impl core::marker::Freeze for glommio::Latency
-impl core::marker::Send for glommio::Latency
-impl core::marker::Sync for glommio::Latency
-impl core::marker::Unpin for glommio::Latency
-impl core::marker::UnsafeUnpin for glommio::Latency
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::Latency
-impl core::panic::unwind_safe::UnwindSafe for glommio::Latency
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::Latency where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::Latency where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::Latency where U: core::convert::From<T>
-pub fn glommio::Latency::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::Latency where U: core::convert::Into<T>
-pub type glommio::Latency::Error = core::convert::Infallible
-pub fn glommio::Latency::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::Latency where U: core::convert::TryFrom<T>
-pub type glommio::Latency::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::Latency::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::Latency where T: core::clone::Clone
-pub type glommio::Latency::Owned = T
-pub fn glommio::Latency::clone_into(&self, target: &mut T)
-pub fn glommio::Latency::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::Latency where T: 'static + ?core::marker::Sized
-pub fn glommio::Latency::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::Latency where T: ?core::marker::Sized
-pub fn glommio::Latency::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::Latency where T: ?core::marker::Sized
-pub fn glommio::Latency::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::Latency where T: core::clone::Clone
-pub unsafe fn glommio::Latency::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::Latency
-pub fn glommio::Latency::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::Latency
-pub type glommio::Latency::Init = T
-pub const glommio::Latency::ALIGN: usize
-pub unsafe fn glommio::Latency::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::Latency::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::Latency::drop(ptr: usize)
-pub unsafe fn glommio::Latency::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::Latency
-impl<T> tracing::instrument::WithSubscriber for glommio::Latency
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::Latency where T: ?core::marker::Sized
 pub enum glommio::prelude::Placement
 pub glommio::prelude::Placement::Fenced(glommio::CpuSet)
 pub glommio::prelude::Placement::Fixed(usize)
@@ -4578,20 +4369,20 @@ impl<T> tracing::instrument::WithSubscriber for glommio::PoolPlacement
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::PoolPlacement where T: ?core::marker::Sized
 pub struct glommio::prelude::ExecutorProxy
 impl glommio::ExecutorProxy
-pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio::TaskQueueStats>
-pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
-pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio::TaskQueueHandle
-pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio::ExecutorStats
+pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio_core::executor::TaskQueueStats>
+pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio_core::executor::Latency, name: &str) -> glommio_core::executor::TaskQueueHandle
+pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio_core::executor::TaskQueueHandle
+pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio_core::executor::ExecutorStats
 pub fn glommio::ExecutorProxy::id(&self) -> usize
 pub fn glommio::ExecutorProxy::io_stats(&self) -> glommio::IoStats
 pub fn glommio::ExecutorProxy::need_preempt(&self) -> bool
 pub fn glommio::ExecutorProxy::spawn_blocking<F, R>(&self, func: F) -> impl core::future::future::Future<Output = R> where F: core::ops::function::FnOnce() -> R + core::marker::Send + 'static, R: core::marker::Send + 'static
 pub fn glommio::ExecutorProxy::spawn_local<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
-pub fn glommio::ExecutorProxy::spawn_local_into<T>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
+pub fn glommio::ExecutorProxy::spawn_local_into<T>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a) -> glommio::ScopedTask<'a, T>
-pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local_into<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
-pub fn glommio::ExecutorProxy::task_queue_io_stats(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::IoStats>
-pub fn glommio::ExecutorProxy::task_queue_stats(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::TaskQueueStats>
+pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local_into<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
+pub fn glommio::ExecutorProxy::task_queue_io_stats(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::IoStats>
+pub fn glommio::ExecutorProxy::task_queue_stats(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio_core::executor::TaskQueueStats>
 pub async fn glommio::ExecutorProxy::yield_if_needed(&self)
 pub async fn glommio::ExecutorProxy::yield_now(&self)
 pub async fn glommio::ExecutorProxy::yield_task_queue_now(&self)
@@ -4689,7 +4480,7 @@ pub struct glommio::prelude::LocalExecutor
 impl glommio::LocalExecutor
 pub fn glommio::LocalExecutor::detect_stalls(&self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::id(&self) -> usize
-pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<()>
+pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::run<T>(&self, future: impl core::future::future::Future<Output = T>) -> T
 pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 impl core::default::Default for glommio::LocalExecutor
@@ -4943,66 +4734,9 @@ pub unsafe fn glommio::RingIoStats::init(init: <T as crossbeam_epoch::atomic::Po
 impl<T> tracing::instrument::Instrument for glommio::RingIoStats
 impl<T> tracing::instrument::WithSubscriber for glommio::RingIoStats
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::RingIoStats where T: ?core::marker::Sized
-pub struct glommio::prelude::TaskQueueHandle
-impl glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::index(&self) -> usize
-impl core::clone::Clone for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::clone(&self) -> glommio::TaskQueueHandle
-impl core::cmp::Eq for glommio::TaskQueueHandle
-impl core::cmp::PartialEq for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::eq(&self, other: &glommio::TaskQueueHandle) -> bool
-impl core::default::Default for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::default() -> glommio::TaskQueueHandle
-impl core::fmt::Debug for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::hash::Hash for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
-impl core::marker::Copy for glommio::TaskQueueHandle
-impl core::marker::StructuralPartialEq for glommio::TaskQueueHandle
-impl core::marker::Freeze for glommio::TaskQueueHandle
-impl core::marker::Send for glommio::TaskQueueHandle
-impl core::marker::Sync for glommio::TaskQueueHandle
-impl core::marker::Unpin for glommio::TaskQueueHandle
-impl core::marker::UnsafeUnpin for glommio::TaskQueueHandle
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::TaskQueueHandle
-impl core::panic::unwind_safe::UnwindSafe for glommio::TaskQueueHandle
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::TaskQueueHandle where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::TaskQueueHandle where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::TaskQueueHandle where U: core::convert::From<T>
-pub fn glommio::TaskQueueHandle::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::TaskQueueHandle where U: core::convert::Into<T>
-pub type glommio::TaskQueueHandle::Error = core::convert::Infallible
-pub fn glommio::TaskQueueHandle::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::TaskQueueHandle where U: core::convert::TryFrom<T>
-pub type glommio::TaskQueueHandle::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::TaskQueueHandle::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::TaskQueueHandle where T: core::clone::Clone
-pub type glommio::TaskQueueHandle::Owned = T
-pub fn glommio::TaskQueueHandle::clone_into(&self, target: &mut T)
-pub fn glommio::TaskQueueHandle::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::TaskQueueHandle where T: 'static + ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::TaskQueueHandle where T: core::clone::Clone
-pub unsafe fn glommio::TaskQueueHandle::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::TaskQueueHandle
-pub type glommio::TaskQueueHandle::Init = T
-pub const glommio::TaskQueueHandle::ALIGN: usize
-pub unsafe fn glommio::TaskQueueHandle::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::TaskQueueHandle::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::TaskQueueHandle::drop(ptr: usize)
-pub unsafe fn glommio::TaskQueueHandle::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::TaskQueueHandle
-impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueHandle
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueHandle where T: ?core::marker::Sized
 pub fn glommio::prelude::executor() -> glommio::ExecutorProxy
 pub fn glommio::prelude::spawn_local<T>(future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
-pub fn glommio::prelude::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
+pub fn glommio::prelude::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub async fn glommio::prelude::yield_if_needed()
 pub mod glommio::sync
 pub use glommio::sync::OnceCell
@@ -5014,7 +4748,7 @@ pub fn glommio::sync::Gate::is_closed(&self) -> bool
 pub fn glommio::sync::Gate::is_open(&self) -> bool
 pub fn glommio::sync::Gate::new() -> Self
 pub fn glommio::sync::Gate::spawn<T: 'static>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> core::result::Result<glommio::Task<T>, glommio::GlommioError<()>>
-pub fn glommio::sync::Gate::spawn_into<T: 'static>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> core::result::Result<glommio::Task<T>, glommio::GlommioError<()>>
+pub fn glommio::sync::Gate::spawn_into<T: 'static>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> core::result::Result<glommio::Task<T>, glommio::GlommioError<()>>
 impl core::clone::Clone for glommio::sync::Gate
 pub fn glommio::sync::Gate::clone(&self) -> glommio::sync::Gate
 impl core::default::Default for glommio::sync::Gate
@@ -5539,9 +5273,9 @@ impl<T: 'static> glommio::timer::TimerActionOnce<T>
 pub async fn glommio::timer::TimerActionOnce<T>::cancel(self)
 pub fn glommio::timer::TimerActionOnce<T>::destroy(&self)
 pub fn glommio::timer::TimerActionOnce<T>::do_at(when: std::time::Instant, action: impl core::future::future::Future<Output = T> + 'static) -> glommio::timer::TimerActionOnce<T>
-pub fn glommio::timer::TimerActionOnce<T>::do_at_into(when: std::time::Instant, action: impl core::future::future::Future<Output = T> + 'static, tq: glommio::TaskQueueHandle) -> glommio::Result<glommio::timer::TimerActionOnce<T>>
+pub fn glommio::timer::TimerActionOnce<T>::do_at_into(when: std::time::Instant, action: impl core::future::future::Future<Output = T> + 'static, tq: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::timer::TimerActionOnce<T>>
 pub fn glommio::timer::TimerActionOnce<T>::do_in(when: core::time::Duration, action: impl core::future::future::Future<Output = T> + 'static) -> glommio::timer::TimerActionOnce<T>
-pub fn glommio::timer::TimerActionOnce<T>::do_in_into(when: core::time::Duration, action: impl core::future::future::Future<Output = T> + 'static, tq: glommio::TaskQueueHandle) -> glommio::Result<glommio::timer::TimerActionOnce<T>>
+pub fn glommio::timer::TimerActionOnce<T>::do_in_into(when: core::time::Duration, action: impl core::future::future::Future<Output = T> + 'static, tq: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::timer::TimerActionOnce<T>>
 pub async fn glommio::timer::TimerActionOnce<T>::join(self) -> core::option::Option<T>
 pub fn glommio::timer::TimerActionOnce<T>::rearm_at(&self, when: std::time::Instant)
 pub fn glommio::timer::TimerActionOnce<T>::rearm_in(&self, dur: core::time::Duration)
@@ -5588,7 +5322,7 @@ pub async fn glommio::timer::TimerActionRepeat::cancel(self)
 pub fn glommio::timer::TimerActionRepeat::destroy(&self)
 pub async fn glommio::timer::TimerActionRepeat::join(self) -> core::option::Option<()>
 pub fn glommio::timer::TimerActionRepeat::repeat<G, F>(action_gen: G) -> glommio::timer::TimerActionRepeat where G: core::ops::function::FnMut() -> F + 'static, F: core::future::future::Future<Output = core::option::Option<core::time::Duration>> + 'static
-pub fn glommio::timer::TimerActionRepeat::repeat_into<G, F>(action_gen: G, tq: glommio::TaskQueueHandle) -> glommio::Result<glommio::timer::TimerActionRepeat> where G: core::ops::function::FnMut() -> F + 'static, F: core::future::future::Future<Output = core::option::Option<core::time::Duration>> + 'static
+pub fn glommio::timer::TimerActionRepeat::repeat_into<G, F>(action_gen: G, tq: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::timer::TimerActionRepeat> where G: core::ops::function::FnMut() -> F + 'static, F: core::future::future::Future<Output = core::option::Option<core::time::Duration>> + 'static
 impl core::fmt::Debug for glommio::timer::TimerActionRepeat
 pub fn glommio::timer::TimerActionRepeat::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Freeze for glommio::timer::TimerActionRepeat
@@ -5745,61 +5479,6 @@ pub unsafe fn glommio::GlommioError<T>::init(init: <T as crossbeam_epoch::atomic
 impl<T> tracing::instrument::Instrument for glommio::GlommioError<T>
 impl<T> tracing::instrument::WithSubscriber for glommio::GlommioError<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::GlommioError<T> where T: ?core::marker::Sized
-pub enum glommio::Latency
-pub glommio::Latency::Matters(core::time::Duration)
-pub glommio::Latency::NotImportant
-impl core::clone::Clone for glommio::Latency
-pub fn glommio::Latency::clone(&self) -> glommio::Latency
-impl core::cmp::Eq for glommio::Latency
-impl core::cmp::PartialEq for glommio::Latency
-pub fn glommio::Latency::eq(&self, other: &glommio::Latency) -> bool
-impl core::fmt::Debug for glommio::Latency
-pub fn glommio::Latency::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::hash::Hash for glommio::Latency
-pub fn glommio::Latency::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
-impl core::marker::Copy for glommio::Latency
-impl core::marker::StructuralPartialEq for glommio::Latency
-impl core::marker::Freeze for glommio::Latency
-impl core::marker::Send for glommio::Latency
-impl core::marker::Sync for glommio::Latency
-impl core::marker::Unpin for glommio::Latency
-impl core::marker::UnsafeUnpin for glommio::Latency
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::Latency
-impl core::panic::unwind_safe::UnwindSafe for glommio::Latency
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::Latency where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::Latency where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::Latency where U: core::convert::From<T>
-pub fn glommio::Latency::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::Latency where U: core::convert::Into<T>
-pub type glommio::Latency::Error = core::convert::Infallible
-pub fn glommio::Latency::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::Latency where U: core::convert::TryFrom<T>
-pub type glommio::Latency::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::Latency::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::Latency where T: core::clone::Clone
-pub type glommio::Latency::Owned = T
-pub fn glommio::Latency::clone_into(&self, target: &mut T)
-pub fn glommio::Latency::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::Latency where T: 'static + ?core::marker::Sized
-pub fn glommio::Latency::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::Latency where T: ?core::marker::Sized
-pub fn glommio::Latency::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::Latency where T: ?core::marker::Sized
-pub fn glommio::Latency::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::Latency where T: core::clone::Clone
-pub unsafe fn glommio::Latency::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::Latency
-pub fn glommio::Latency::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::Latency
-pub type glommio::Latency::Init = T
-pub const glommio::Latency::ALIGN: usize
-pub unsafe fn glommio::Latency::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::Latency::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::Latency::drop(ptr: usize)
-pub unsafe fn glommio::Latency::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::Latency
-impl<T> tracing::instrument::WithSubscriber for glommio::Latency
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::Latency where T: ?core::marker::Sized
 pub enum glommio::Placement
 pub glommio::Placement::Fenced(glommio::CpuSet)
 pub glommio::Placement::Fixed(usize)
@@ -6168,7 +5847,7 @@ pub fn glommio::DefaultStallDetectionHandler::fmt(&self, f: &mut core::fmt::Form
 impl glommio::StallDetectionHandler for glommio::DefaultStallDetectionHandler
 pub fn glommio::DefaultStallDetectionHandler::signal(&self) -> u8
 pub fn glommio::DefaultStallDetectionHandler::stall(&self, detection: glommio::StallDetection<'_>)
-pub fn glommio::DefaultStallDetectionHandler::threshold(&self, _queue_handle: glommio::TaskQueueHandle, _max_expected_runtime: core::time::Duration) -> core::option::Option<core::time::Duration>
+pub fn glommio::DefaultStallDetectionHandler::threshold(&self, _queue_handle: glommio_core::executor::TaskQueueHandle, _max_expected_runtime: core::time::Duration) -> core::option::Option<core::time::Duration>
 impl core::marker::Freeze for glommio::DefaultStallDetectionHandler
 impl core::marker::Send for glommio::DefaultStallDetectionHandler
 impl core::marker::Sync for glommio::DefaultStallDetectionHandler
@@ -6247,20 +5926,20 @@ impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorJoinHandle<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorJoinHandle<T> where T: ?core::marker::Sized
 pub struct glommio::ExecutorProxy
 impl glommio::ExecutorProxy
-pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio::TaskQueueStats>
-pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
-pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio::TaskQueueHandle
-pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio::ExecutorStats
+pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio_core::executor::TaskQueueStats>
+pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio_core::executor::Latency, name: &str) -> glommio_core::executor::TaskQueueHandle
+pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio_core::executor::TaskQueueHandle
+pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio_core::executor::ExecutorStats
 pub fn glommio::ExecutorProxy::id(&self) -> usize
 pub fn glommio::ExecutorProxy::io_stats(&self) -> glommio::IoStats
 pub fn glommio::ExecutorProxy::need_preempt(&self) -> bool
 pub fn glommio::ExecutorProxy::spawn_blocking<F, R>(&self, func: F) -> impl core::future::future::Future<Output = R> where F: core::ops::function::FnOnce() -> R + core::marker::Send + 'static, R: core::marker::Send + 'static
 pub fn glommio::ExecutorProxy::spawn_local<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
-pub fn glommio::ExecutorProxy::spawn_local_into<T>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
+pub fn glommio::ExecutorProxy::spawn_local_into<T>(&self, future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a) -> glommio::ScopedTask<'a, T>
-pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local_into<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
-pub fn glommio::ExecutorProxy::task_queue_io_stats(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::IoStats>
-pub fn glommio::ExecutorProxy::task_queue_stats(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::TaskQueueStats>
+pub unsafe fn glommio::ExecutorProxy::spawn_scoped_local_into<'a, T>(&self, future: impl core::future::future::Future<Output = T> + 'a, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
+pub fn glommio::ExecutorProxy::task_queue_io_stats(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::IoStats>
+pub fn glommio::ExecutorProxy::task_queue_stats(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio_core::executor::TaskQueueStats>
 pub async fn glommio::ExecutorProxy::yield_if_needed(&self)
 pub async fn glommio::ExecutorProxy::yield_now(&self)
 pub async fn glommio::ExecutorProxy::yield_task_queue_now(&self)
@@ -6301,60 +5980,6 @@ pub unsafe fn glommio::ExecutorProxy::init(init: <T as crossbeam_epoch::atomic::
 impl<T> tracing::instrument::Instrument for glommio::ExecutorProxy
 impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorProxy
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorProxy where T: ?core::marker::Sized
-pub struct glommio::ExecutorStats
-impl glommio::ExecutorStats
-pub fn glommio::ExecutorStats::executor_runtime(&self) -> core::time::Duration
-pub fn glommio::ExecutorStats::scheduler_runs(&self) -> u64
-pub fn glommio::ExecutorStats::tasks_executed(&self) -> u64
-pub fn glommio::ExecutorStats::total_runtime(&self) -> core::time::Duration
-impl core::clone::Clone for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::clone(&self) -> glommio::ExecutorStats
-impl core::default::Default for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::default() -> glommio::ExecutorStats
-impl core::fmt::Debug for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::ExecutorStats
-impl core::marker::Freeze for glommio::ExecutorStats
-impl core::marker::Send for glommio::ExecutorStats
-impl core::marker::Sync for glommio::ExecutorStats
-impl core::marker::Unpin for glommio::ExecutorStats
-impl core::marker::UnsafeUnpin for glommio::ExecutorStats
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::ExecutorStats
-impl core::panic::unwind_safe::UnwindSafe for glommio::ExecutorStats
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::ExecutorStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::ExecutorStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::ExecutorStats where U: core::convert::From<T>
-pub fn glommio::ExecutorStats::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::ExecutorStats where U: core::convert::Into<T>
-pub type glommio::ExecutorStats::Error = core::convert::Infallible
-pub fn glommio::ExecutorStats::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::ExecutorStats where U: core::convert::TryFrom<T>
-pub type glommio::ExecutorStats::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::ExecutorStats::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::ExecutorStats where T: core::clone::Clone
-pub type glommio::ExecutorStats::Owned = T
-pub fn glommio::ExecutorStats::clone_into(&self, target: &mut T)
-pub fn glommio::ExecutorStats::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::ExecutorStats where T: 'static + ?core::marker::Sized
-pub fn glommio::ExecutorStats::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::ExecutorStats where T: ?core::marker::Sized
-pub fn glommio::ExecutorStats::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::ExecutorStats where T: ?core::marker::Sized
-pub fn glommio::ExecutorStats::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::ExecutorStats where T: core::clone::Clone
-pub unsafe fn glommio::ExecutorStats::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::ExecutorStats
-pub fn glommio::ExecutorStats::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::ExecutorStats
-pub type glommio::ExecutorStats::Init = T
-pub const glommio::ExecutorStats::ALIGN: usize
-pub unsafe fn glommio::ExecutorStats::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::ExecutorStats::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::ExecutorStats::drop(ptr: usize)
-pub unsafe fn glommio::ExecutorStats::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::ExecutorStats
-impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorStats
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorStats where T: ?core::marker::Sized
 pub struct glommio::IoStats
 pub glommio::IoStats::latency_ring: glommio::RingIoStats
 pub glommio::IoStats::main_ring: glommio::RingIoStats
@@ -6412,7 +6037,7 @@ pub struct glommio::LocalExecutor
 impl glommio::LocalExecutor
 pub fn glommio::LocalExecutor::detect_stalls(&self, handler: core::option::Option<alloc::boxed::Box<(dyn glommio::StallDetectionHandler + 'static)>>) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::id(&self) -> usize
-pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<()>
+pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::run<T>(&self, future: impl core::future::future::Future<Output = T>) -> T
 pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 impl core::default::Default for glommio::LocalExecutor
@@ -6848,7 +6473,7 @@ pub struct glommio::StallDetection<'a>
 pub glommio::StallDetection::budget: core::time::Duration
 pub glommio::StallDetection::executor: usize
 pub glommio::StallDetection::overage: core::time::Duration
-pub glommio::StallDetection::queue_handle: glommio::TaskQueueHandle
+pub glommio::StallDetection::queue_handle: glommio_core::executor::TaskQueueHandle
 pub glommio::StallDetection::queue_name: &'a str
 pub glommio::StallDetection::trace: backtrace::capture::Backtrace
 impl core::fmt::Debug for glommio::StallDetection<'_>
@@ -6945,130 +6570,21 @@ pub unsafe fn glommio::Task<T>::init(init: <T as crossbeam_epoch::atomic::Pointa
 impl<T> tracing::instrument::Instrument for glommio::Task<T>
 impl<T> tracing::instrument::WithSubscriber for glommio::Task<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::Task<T> where T: ?core::marker::Sized
-pub struct glommio::TaskQueueHandle
-impl glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::index(&self) -> usize
-impl core::clone::Clone for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::clone(&self) -> glommio::TaskQueueHandle
-impl core::cmp::Eq for glommio::TaskQueueHandle
-impl core::cmp::PartialEq for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::eq(&self, other: &glommio::TaskQueueHandle) -> bool
-impl core::default::Default for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::default() -> glommio::TaskQueueHandle
-impl core::fmt::Debug for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::hash::Hash for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
-impl core::marker::Copy for glommio::TaskQueueHandle
-impl core::marker::StructuralPartialEq for glommio::TaskQueueHandle
-impl core::marker::Freeze for glommio::TaskQueueHandle
-impl core::marker::Send for glommio::TaskQueueHandle
-impl core::marker::Sync for glommio::TaskQueueHandle
-impl core::marker::Unpin for glommio::TaskQueueHandle
-impl core::marker::UnsafeUnpin for glommio::TaskQueueHandle
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::TaskQueueHandle
-impl core::panic::unwind_safe::UnwindSafe for glommio::TaskQueueHandle
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::TaskQueueHandle where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::TaskQueueHandle where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::TaskQueueHandle where U: core::convert::From<T>
-pub fn glommio::TaskQueueHandle::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::TaskQueueHandle where U: core::convert::Into<T>
-pub type glommio::TaskQueueHandle::Error = core::convert::Infallible
-pub fn glommio::TaskQueueHandle::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::TaskQueueHandle where U: core::convert::TryFrom<T>
-pub type glommio::TaskQueueHandle::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::TaskQueueHandle::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::TaskQueueHandle where T: core::clone::Clone
-pub type glommio::TaskQueueHandle::Owned = T
-pub fn glommio::TaskQueueHandle::clone_into(&self, target: &mut T)
-pub fn glommio::TaskQueueHandle::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::TaskQueueHandle where T: 'static + ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub fn glommio::TaskQueueHandle::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::TaskQueueHandle where T: core::clone::Clone
-pub unsafe fn glommio::TaskQueueHandle::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::TaskQueueHandle
-pub fn glommio::TaskQueueHandle::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::TaskQueueHandle
-pub type glommio::TaskQueueHandle::Init = T
-pub const glommio::TaskQueueHandle::ALIGN: usize
-pub unsafe fn glommio::TaskQueueHandle::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::TaskQueueHandle::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::TaskQueueHandle::drop(ptr: usize)
-pub unsafe fn glommio::TaskQueueHandle::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::TaskQueueHandle
-impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueHandle
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub struct glommio::TaskQueueStats
-impl glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::current_shares(&self) -> usize
-pub fn glommio::TaskQueueStats::index(&self) -> glommio::TaskQueueHandle
-pub fn glommio::TaskQueueStats::queue_selected(&self) -> u64
-pub fn glommio::TaskQueueStats::runtime(&self) -> core::time::Duration
-impl core::clone::Clone for glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::clone(&self) -> glommio::TaskQueueStats
-impl core::fmt::Debug for glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::TaskQueueStats
-impl core::marker::Freeze for glommio::TaskQueueStats
-impl core::marker::Send for glommio::TaskQueueStats
-impl core::marker::Sync for glommio::TaskQueueStats
-impl core::marker::Unpin for glommio::TaskQueueStats
-impl core::marker::UnsafeUnpin for glommio::TaskQueueStats
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::TaskQueueStats
-impl core::panic::unwind_safe::UnwindSafe for glommio::TaskQueueStats
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::TaskQueueStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::TaskQueueStats where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::TaskQueueStats where U: core::convert::From<T>
-pub fn glommio::TaskQueueStats::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::TaskQueueStats where U: core::convert::Into<T>
-pub type glommio::TaskQueueStats::Error = core::convert::Infallible
-pub fn glommio::TaskQueueStats::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::TaskQueueStats where U: core::convert::TryFrom<T>
-pub type glommio::TaskQueueStats::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::TaskQueueStats::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::TaskQueueStats where T: core::clone::Clone
-pub type glommio::TaskQueueStats::Owned = T
-pub fn glommio::TaskQueueStats::clone_into(&self, target: &mut T)
-pub fn glommio::TaskQueueStats::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::TaskQueueStats where T: 'static + ?core::marker::Sized
-pub fn glommio::TaskQueueStats::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::TaskQueueStats where T: ?core::marker::Sized
-pub fn glommio::TaskQueueStats::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::TaskQueueStats where T: ?core::marker::Sized
-pub fn glommio::TaskQueueStats::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::TaskQueueStats where T: core::clone::Clone
-pub unsafe fn glommio::TaskQueueStats::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::TaskQueueStats
-pub fn glommio::TaskQueueStats::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::TaskQueueStats
-pub type glommio::TaskQueueStats::Init = T
-pub const glommio::TaskQueueStats::ALIGN: usize
-pub unsafe fn glommio::TaskQueueStats::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::TaskQueueStats::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::TaskQueueStats::drop(ptr: usize)
-pub unsafe fn glommio::TaskQueueStats::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::TaskQueueStats
-impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueStats
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueStats where T: ?core::marker::Sized
 pub trait glommio::StallDetectionHandler: core::fmt::Debug + core::marker::Send + core::marker::Sync
 pub fn glommio::StallDetectionHandler::signal(&self) -> u8
 pub fn glommio::StallDetectionHandler::stall(&self, detection: glommio::StallDetection<'_>)
-pub fn glommio::StallDetectionHandler::threshold(&self, _queue_handle: glommio::TaskQueueHandle, _max_expected_runtime: core::time::Duration) -> core::option::Option<core::time::Duration>
+pub fn glommio::StallDetectionHandler::threshold(&self, _queue_handle: glommio_core::executor::TaskQueueHandle, _max_expected_runtime: core::time::Duration) -> core::option::Option<core::time::Duration>
 impl glommio::StallDetectionHandler for glommio::DefaultStallDetectionHandler
 pub fn glommio::DefaultStallDetectionHandler::signal(&self) -> u8
 pub fn glommio::DefaultStallDetectionHandler::stall(&self, detection: glommio::StallDetection<'_>)
-pub fn glommio::DefaultStallDetectionHandler::threshold(&self, _queue_handle: glommio::TaskQueueHandle, _max_expected_runtime: core::time::Duration) -> core::option::Option<core::time::Duration>
+pub fn glommio::DefaultStallDetectionHandler::threshold(&self, _queue_handle: glommio_core::executor::TaskQueueHandle, _max_expected_runtime: core::time::Duration) -> core::option::Option<core::time::Duration>
 pub fn glommio::allocate_dma_buffer(size: usize) -> glommio::io::DmaBuffer
 pub fn glommio::allocate_dma_buffer_global(size: usize) -> glommio::io::DmaBuffer
 pub fn glommio::early_init()
 pub fn glommio::executor() -> glommio::ExecutorProxy
 pub fn glommio::spawn_local<T>(future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
-pub fn glommio::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
+pub fn glommio::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub unsafe fn glommio::spawn_scoped_local<'a, T>(future: impl core::future::future::Future<Output = T> + 'a) -> glommio::ScopedTask<'a, T>
-pub unsafe fn glommio::spawn_scoped_local_into<'a, T>(future: impl core::future::future::Future<Output = T> + 'a, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
+pub unsafe fn glommio::spawn_scoped_local_into<'a, T>(future: impl core::future::future::Future<Output = T> + 'a, handle: glommio_core::executor::TaskQueueHandle) -> glommio::Result<glommio::ScopedTask<'a, T>>
 pub async fn glommio::yield_if_needed()
 pub type glommio::Result<T, V> = core::result::Result<T, glommio::GlommioError<V>>

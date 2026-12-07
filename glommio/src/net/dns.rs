@@ -1589,7 +1589,7 @@ fn clone_cached_result(res: &io::Result<CachedOutcome>) -> io::Result<CachedOutc
     }
 }
 
-/// Zero-allocation lazy holder stored in [`ExecutorContext`](crate::executor::ExecutorContext)
+/// Zero-allocation lazy holder stored in [`LinuxBackend`](crate::executor::LinuxBackend)
 /// so constructing a [`LocalExecutor`](crate::LocalExecutor) performs zero heap
 /// allocations for DNS until the first non-literal hostname lookup runs.
 #[derive(Debug)]
@@ -1655,7 +1655,7 @@ impl Drop for BgReloadGuard {
 }
 
 /// Shard-local DNS resolver owned by an executor's
-/// [`ExecutorContext`](crate::executor::ExecutorContext).
+/// [`LinuxBackend`](crate::executor::LinuxBackend).
 ///
 /// All borrows through `RefCell<ShardDnsResolver>` are strictly synchronous and
 /// released before any `.await` point, waker wakeup, or task cancellation so

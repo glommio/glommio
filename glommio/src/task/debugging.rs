@@ -165,6 +165,13 @@ impl TaskDebugger {
         });
     }
 
+    /// Enters a task debugger scope and returns a guard that leaves it on drop.
+    pub(crate) fn enter_guard(ptr: *const (), ctx: &'static str) -> DebugScopeGuard {
+        DebugScopeGuard {
+            entered: Self::enter(ptr, ctx),
+        }
+    }
+
     /// # Safety
     /// `info.ptr` stays registered only while the task header is live on this
     /// owner thread.
@@ -194,6 +201,19 @@ impl TaskInfo {
             ptr,
             label,
             ts: Instant::now(),
+        }
+    }
+}
+
+/// Scope guard returned by [`TaskDebugger::enter_guard`].
+pub(crate) struct DebugScopeGuard {
+    entered: bool,
+}
+
+impl Drop for DebugScopeGuard {
+    fn drop(&mut self) {
+        if self.entered {
+            TaskDebugger::leave();
         }
     }
 }

@@ -241,6 +241,10 @@ impl Reactor {
         !self.preempt_status.is_empty()
     }
 
+    pub(crate) fn install_eventfd(&self) {
+        self.sys.install_eventfd();
+    }
+
     pub(crate) fn id(&self) -> usize {
         self.sys.id()
     }

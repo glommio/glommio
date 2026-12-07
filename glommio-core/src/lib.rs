@@ -27,6 +27,8 @@ pub mod channels;
 pub mod controllers;
 /// Lean `no_std + alloc` error types and shared resource/queue error kinds.
 pub mod error;
+/// OS-agnostic `#![no_std]` + `alloc` cooperative executor engine.
+pub mod executor;
 mod free_list;
 mod shares;
 /// Single-core `!Send` async synchronization primitives.
@@ -43,6 +45,7 @@ pub use crate::{
         ExecutorErrorKind, GateError, LockError, QueueErrorKind, ResourceType, SemaphoreError,
         SendError, TimedOut,
     },
+    executor::Latency,
     shares::{Shares, SharesManager},
 };
 
@@ -50,18 +53,17 @@ pub use crate::{
 /// `glommio`) without adding inherent items or trait impls to public types.
 #[doc(hidden)]
 pub mod __private {
-    pub mod free_list {
-        pub use crate::free_list::{FreeList, Idx};
+    pub mod executor {
+        pub use crate::executor::internal::{
+            context_end_preempted_window, context_enter, context_get_queue, context_queues,
+            context_requeue, context_tasks, executor_finish_task_queue_run,
+            executor_preempt_timer_duration, executor_run_task_queues_idle, queues_preempted_last,
+            task_queue_handle, ExecutorQueues, Held, Preempted, Runnable, Scheduler, TaskQueue,
+        };
     }
 
-    pub mod shares {
-        use crate::Shares;
-
-        /// Computes the fixed-point reciprocal shares factor for vruntime
-        /// accounting.
-        pub fn reciprocal_shares(shares: &Shares) -> u64 {
-            crate::shares::reciprocal_shares(shares)
-        }
+    pub mod free_list {
+        pub use crate::free_list::{FreeList, Idx};
     }
 
     pub mod spsc {
@@ -94,7 +96,7 @@ pub mod __private {
     pub mod task {
         pub use crate::task::internal::{
             spawn_local_with_hooks, spawn_local_with_hooks_unchecked, task_meta_ptr, CompactHeader,
-            TaskHooks, RAW_SOURCE, TASK_IMPL_SOURCE,
+            TaskHooks,
         };
     }
 }

@@ -42,8 +42,9 @@ impl<R> JoinHandle<R> {
         self.inner.address()
     }
 
-    /// Whether the task has finished or been cancelled, so that its future
-    /// is never polled again.
+    /// Returns whether the task has finished running (either completed or
+    /// cancelled/closed).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_finished(&self) -> bool {
         self.inner.is_finished()

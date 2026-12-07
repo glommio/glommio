@@ -326,8 +326,23 @@ impl ExecutorContext {
         me.yielded = true;
     }
 
-    /// Spawns a task into the running queue and polls it at once, inside the
-    /// poll of the task spawning it.
+    /// Spawns a `'static` task into the running queue and polls it at once,
+    /// inside the poll of the task spawning it.
+    ///
+    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    ///
+    /// # Safety
+    /// Internal invariant: `future` and `T` are `'static`, satisfying
+    /// [`Self::spawn_internal_unchecked`].
+    pub(super) fn spawn_internal<T: 'static>(
+        &self,
+        future: impl Future<Output = T> + 'static,
+    ) -> multitask::Task<T> {
+        unsafe { self.spawn_internal_unchecked(future) }
+    }
+
+    /// Spawns a task without `'static` bounds into the running queue and polls
+    /// it at once, inside the poll of the task spawning it.
     ///
     /// If the preempt timer fired during that poll, the spawned task, not its
     /// spawner, spent the slice, and the window a preempted slice opens is
@@ -340,7 +355,14 @@ impl ExecutorContext {
     /// taken for the one that spent the slice.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-    pub(super) fn spawn_internal<T>(&self, future: impl Future<Output = T>) -> multitask::Task<T> {
+    ///
+    /// # Safety
+    /// The caller must guarantee that `future` and any stored output `T` are
+    /// dropped before any non-`'static` references they capture become invalid.
+    pub(super) unsafe fn spawn_internal_unchecked<T>(
+        &self,
+        future: impl Future<Output = T>,
+    ) -> multitask::Task<T> {
         let tq = self
             .queues
             .borrow()
@@ -351,14 +373,37 @@ impl ExecutorContext {
 
         let scheduler = tq.borrow().scheduler.clone();
         let was_preempting = self.need_preempt();
-        let (task, address) = scheduler.spawn_and_run(&self.tasks, tq, future);
+        let (task, address) = scheduler.spawn_and_run_unchecked(&self.tasks, tq, future);
         if !was_preempting && self.need_preempt() && !task.is_finished() {
             self.queues.borrow_mut().preempted_inline(address);
         }
         task
     }
 
-    pub(super) fn spawn_into<T, F>(
+    /// Spawns a `'static` task into the specified queue without polling it
+    /// inline.
+    ///
+    /// # Safety
+    /// Internal invariant: `F` and `T` are `'static`, satisfying
+    /// [`Self::spawn_into_unchecked`].
+    pub(super) fn spawn_into<T: 'static, F>(
+        &self,
+        future: F,
+        handle: TaskQueueHandle,
+    ) -> Result<multitask::Task<T>>
+    where
+        F: Future<Output = T> + 'static,
+    {
+        unsafe { self.spawn_into_unchecked(future, handle) }
+    }
+
+    /// Spawns a task without `'static` bounds into the specified queue without
+    /// polling it inline.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `future` and any stored output `T` are
+    /// dropped before any non-`'static` references they capture become invalid.
+    pub(super) unsafe fn spawn_into_unchecked<T, F>(
         &self,
         future: F,
         handle: TaskQueueHandle,
@@ -371,7 +416,7 @@ impl ExecutorContext {
             .ok_or_else(|| GlommioError::queue_not_found(handle.index))?;
         let scheduler = tq.borrow().scheduler.clone();
 
-        Ok(scheduler.spawn_and_schedule(&self.tasks, tq, future))
+        Ok(scheduler.spawn_and_schedule_unchecked(&self.tasks, tq, future))
     }
 }
 

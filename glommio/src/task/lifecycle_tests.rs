@@ -111,7 +111,7 @@ mod test {
     /// Spawns a counted runnable in the reactor-free test registry.
     fn spawn_capturing<F, R>(future: F, sink: Collected) -> (Task, JoinHandle<R>)
     where
-        F: Future<Output = R>,
+        F: Future<Output = R> + 'static,
         R: 'static,
     {
         REGISTRY.with(|registry| {

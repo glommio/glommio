@@ -3797,7 +3797,7 @@ pub fn glommio::LocalExecutor::detect_stalls(&self, handler: core::option::Optio
 pub fn glommio::LocalExecutor::id(&self) -> usize
 pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::run<T>(&self, future: impl core::future::future::Future<Output = T>) -> T
-pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T>) -> glommio::Task<T>
+pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 impl core::default::Default for glommio::LocalExecutor
 pub fn glommio::LocalExecutor::default() -> Self
 impl core::fmt::Debug for glommio::LocalExecutor
@@ -4691,7 +4691,7 @@ pub fn glommio::LocalExecutor::detect_stalls(&self, handler: core::option::Optio
 pub fn glommio::LocalExecutor::id(&self) -> usize
 pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::run<T>(&self, future: impl core::future::future::Future<Output = T>) -> T
-pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T>) -> glommio::Task<T>
+pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 impl core::default::Default for glommio::LocalExecutor
 pub fn glommio::LocalExecutor::default() -> Self
 impl core::fmt::Debug for glommio::LocalExecutor
@@ -6414,7 +6414,7 @@ pub fn glommio::LocalExecutor::detect_stalls(&self, handler: core::option::Optio
 pub fn glommio::LocalExecutor::id(&self) -> usize
 pub fn glommio::LocalExecutor::remove_task_queue(&self, handle: glommio::TaskQueueHandle) -> glommio::Result<()>
 pub fn glommio::LocalExecutor::run<T>(&self, future: impl core::future::future::Future<Output = T>) -> T
-pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T>) -> glommio::Task<T>
+pub fn glommio::LocalExecutor::spawn<T>(&self, future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 impl core::default::Default for glommio::LocalExecutor
 pub fn glommio::LocalExecutor::default() -> Self
 impl core::fmt::Debug for glommio::LocalExecutor

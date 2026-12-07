@@ -10082,7 +10082,10 @@ mod test {
             }
         }
 
-        let ex = LocalExecutor::default();
+        let ex = LocalExecutorBuilder::default()
+            .preempt_timer(Duration::MAX)
+            .make()
+            .unwrap();
         {
             let local = String::from("output-local");
             let output_dropped = Cell::new(false);
@@ -10216,7 +10219,10 @@ mod test {
             }
         }
 
-        let ex = LocalExecutor::default();
+        let ex = LocalExecutorBuilder::default()
+            .preempt_timer(Duration::MAX)
+            .make()
+            .unwrap();
         let observed_queue = Cell::new(None);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _out = ex.run(async {

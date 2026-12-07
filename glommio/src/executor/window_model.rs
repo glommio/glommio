@@ -110,9 +110,12 @@
 //!   When `run` exits or unwinds, `_window` closes any open window first and
 //!   then the root handle guard cancels the root task and drops its handle
 //!   inside `with_cleanup(None, ...)`. Any root future or unread output
-//!   destructor therefore runs after `end_preempted_window`, with
-//!   `in_slice = false` and no window open, so it cannot reopen a window or
-//!   strand a held runnable.
+//!   destructor run by that guard therefore runs after
+//!   `end_preempted_window`, with `in_slice = false` and no window open, so it
+//!   cannot reopen a window or strand a held runnable. (If the root future
+//!   itself panics during poll, `PollGuard::drop` drops it as the slice
+//!   unwinds before `_window` closes, matching the panicking-poll path
+//!   described below.)
 //! - `need_preempt` is set only by the preempt timer or by a latency timer's
 //!   timeout on the latency ring, both the model's Timer event, and cleared
 //!   only by `react`. `react` repeats its pass when a latency timer fires

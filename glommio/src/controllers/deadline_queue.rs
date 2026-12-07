@@ -115,12 +115,13 @@ impl<'a, T> Future for SendTurnWaiter<'a, T> {
                 debug_assert!(!node.is_parked());
                 *this.acquired = true;
                 drop(gate);
-                drop(prepared);
-                return Poll::Ready(SendTurnGuard {
+                let guard = SendTurnGuard {
                     queue: this.queue,
                     id: *this.id,
                     sent: false,
-                });
+                };
+                drop(prepared);
+                return Poll::Ready(guard);
             }
 
             if !gate.locked {
@@ -129,12 +130,13 @@ impl<'a, T> Future for SendTurnWaiter<'a, T> {
                 gate.locked = true;
                 *this.acquired = true;
                 drop(gate);
-                drop(prepared);
-                return Poll::Ready(SendTurnGuard {
+                let guard = SendTurnGuard {
                     queue: this.queue,
                     id: *this.id,
                     sent: false,
-                });
+                };
+                drop(prepared);
+                return Poll::Ready(guard);
             }
 
             if let Some(waker) = prepared.take() {
@@ -143,7 +145,11 @@ impl<'a, T> Future for SendTurnWaiter<'a, T> {
                 drop(displaced);
                 return Poll::Pending;
             }
-            if node.is_parked() && node.will_wake(cx.waker()) {
+            if !node.is_parked() {
+                let displaced = gate.waiters.park_with(node, Waker::noop().clone());
+                debug_assert!(displaced.is_none());
+            }
+            if node.will_wake(cx.waker()) {
                 return Poll::Pending;
             }
             drop(gate);
@@ -1789,6 +1795,134 @@ mod test {
             assert!(shares_second > shares_first);
             tq.await;
             tq2.await;
+        });
+    }
+
+    /// Regression test: if B's `Waker::clone` reentrantly calls `push_work` for
+    /// C while the send gate is locked, B must still retain its earlier FIFO
+    /// send-turn position ahead of C so actions execute in admission order.
+    #[test]
+    fn push_work_preserves_admission_order_across_reentrant_waker_clone() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "fifo-reentrant-clone",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let item_a = Controlled::immediate(3, Duration::from_secs(30), started.clone());
+            let qa = queue.clone();
+            let mut fut_a = Box::pin(async move { qa.push_work(item_a).await });
+            let wakes_a = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker_a = std::task::Waker::from(wakes_a.clone());
+            let mut cx_a = std::task::Context::from_waker(&waker_a);
+            assert!(fut_a.as_mut().poll(&mut cx_a).is_pending());
+
+            let item_b = Controlled::immediate(4, Duration::from_secs(40), started.clone());
+            let qb = queue.clone();
+            let mut fut_b = Box::pin(async move { qb.push_work(item_b).await });
+
+            type PushFut = Pin<Box<dyn Future<Output = io::Result<u32>>>>;
+            struct CloneTriggersC {
+                queue: Rc<DeadlineQueue<u32>>,
+                started: Rc<RefCell<Vec<u32>>>,
+                fut_c: RefCell<Option<PushFut>>,
+                wakes_b: std::sync::Arc<WakeCounter>,
+                wakes_c: std::sync::Arc<WakeCounter>,
+                triggered: Cell<bool>,
+            }
+
+            const VTABLE: std::task::RawWakerVTable = std::task::RawWakerVTable::new(
+                |ptr| unsafe {
+                    let hook = ptr as *const CloneTriggersC;
+                    Rc::increment_strong_count(hook);
+                    if !(*hook).triggered.replace(true) {
+                        let q = (*hook).queue.clone();
+                        let item_c = Controlled::immediate(
+                            5,
+                            Duration::from_secs(50),
+                            (*hook).started.clone(),
+                        );
+                        let mut fut_c: PushFut = Box::pin(async move { q.push_work(item_c).await });
+                        let waker_c = std::task::Waker::from((*hook).wakes_c.clone());
+                        let mut cx_c = std::task::Context::from_waker(&waker_c);
+                        assert!(fut_c.as_mut().poll(&mut cx_c).is_pending());
+                        *(*hook).fut_c.borrow_mut() = Some(fut_c);
+                    }
+                    std::task::RawWaker::new(ptr, &VTABLE)
+                },
+                |ptr| unsafe {
+                    let hook = Rc::from_raw(ptr as *const CloneTriggersC);
+                    hook.wakes_b
+                        .0
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+                |ptr| unsafe {
+                    let hook = &*(ptr as *const CloneTriggersC);
+                    hook.wakes_b
+                        .0
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+                |ptr| unsafe {
+                    drop(Rc::from_raw(ptr as *const CloneTriggersC));
+                },
+            );
+
+            let wakes_b = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let wakes_c = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let hook = Rc::new(CloneTriggersC {
+                queue: queue.clone(),
+                started: started.clone(),
+                fut_c: RefCell::new(None),
+                wakes_b: wakes_b.clone(),
+                wakes_c: wakes_c.clone(),
+                triggered: Cell::new(false),
+            });
+            let waker_b = unsafe {
+                std::task::Waker::from_raw(std::task::RawWaker::new(
+                    Rc::into_raw(hook.clone()).cast(),
+                    &VTABLE,
+                ))
+            };
+            let mut cx_b = std::task::Context::from_waker(&waker_b);
+            assert!(fut_b.as_mut().poll(&mut cx_b).is_pending());
+            let fut_c = hook
+                .fut_c
+                .borrow_mut()
+                .take()
+                .expect("B's Waker::clone must have polled C");
+
+            tx1.try_send(()).unwrap();
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+
+            let task_a = crate::spawn_local(async move { fut_a.await.unwrap() }).detach();
+            let task_b = crate::spawn_local(async move { fut_b.await.unwrap() }).detach();
+            let task_c = crate::spawn_local(async move { fut_c.await.unwrap() }).detach();
+
+            assert_eq!(task_a.await.unwrap(), 3);
+            assert_eq!(task_b.await.unwrap(), 4);
+            assert_eq!(task_c.await.unwrap(), 5);
+            assert_eq!(
+                *started.borrow(),
+                vec![1, 2, 3, 4, 5],
+                "items must execute in strict FIFO admission order"
+            );
         });
     }
 }

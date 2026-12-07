@@ -104,7 +104,27 @@ impl<T> Future for Waiter<'_, T> {
                     pinned_node.take_woken();
                     Self::remove_from_waiting_queue(pinned_node, &mut rw);
                     drop(rw);
-                    drop(prepared);
+                    if let Some(waker) = prepared.take() {
+                        let kind = *pinned_node.tag();
+                        let rollback = scopeguard::guard((), |()| {
+                            let mut state = this.rw.state.borrow_mut();
+                            match kind {
+                                WaiterKind::Writer => {
+                                    debug_assert!(state.writers > 0);
+                                    state.writers -= 1;
+                                }
+                                WaiterKind::Reader => {
+                                    debug_assert!(state.readers > 0);
+                                    state.readers -= 1;
+                                }
+                            }
+                            let wakers = RwLock::<T>::wake_up_fibers(&mut state);
+                            drop(state);
+                            wake_all(wakers);
+                        });
+                        drop(waker);
+                        scopeguard::ScopeGuard::into_inner(rollback);
+                    }
                     return Poll::Ready(Ok(()));
                 }
                 Ok(false) => {
@@ -114,8 +134,9 @@ impl<T> Future for Waiter<'_, T> {
                         if was_woken {
                             let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
                             drop(rw);
+                            let wake_guard = scopeguard::guard(wakers, wake_all);
                             drop(displaced);
-                            wake_all(wakers);
+                            drop(wake_guard);
                         } else {
                             drop(rw);
                             drop(displaced);
@@ -391,9 +412,10 @@ impl<T> RwLock<T> {
 
     /// Consumes this lock, returning the underlying data.
     ///
-    /// Taking `self` by value statically excludes any live guard or waiter,
-    /// including guards that were leaked with [`core::mem::forget`], so this
-    /// clears any retained lock count without panicking.
+    /// Taking `self` by value statically excludes any live guard or un-leaked
+    /// waiter. Any guards or waiter futures that were leaked with
+    /// [`core::mem::forget`] have their counts cleared and queue entries
+    /// unlinked without panicking.
     pub fn into_inner(mut self) -> LockResult<T> {
         let state = self.state.get_mut();
         if state.closed {
@@ -402,13 +424,15 @@ impl<T> RwLock<T> {
         state.readers = 0;
         state.writers = 0;
         state.closed = true;
-        debug_assert!(state.waiters_queue.is_empty());
+        let mut wakers = Wakers::new();
+        state.waiters_queue.dismiss_all(&mut wakers);
 
         let value = self
             .value
             .get_mut()
             .take()
             .expect("value is present until into_inner consumes it");
+        drop(wakers);
         Ok(value)
     }
 
@@ -470,15 +494,17 @@ impl<T: Default> Default for RwLock<T> {
 }
 
 impl<T> Drop for RwLock<T> {
-    /// Marks the lock closed on drop without panicking if a guard was leaked
-    /// via [`core::mem::forget`]; `&mut self` statically guarantees no guard or
-    /// waiter can access the lock afterward.
+    /// Marks the lock closed on drop and unlinks any leaked waiters without
+    /// panicking if a guard or waiter future was forgotten via
+    /// [`core::mem::forget`].
     fn drop(&mut self) {
         let state = self.state.get_mut();
         state.readers = 0;
         state.writers = 0;
         state.closed = true;
-        assert!(state.waiters_queue.is_empty());
+        let mut wakers = Wakers::new();
+        state.waiters_queue.dismiss_all(&mut wakers);
+        drop(wakers);
     }
 }
 
@@ -524,5 +550,120 @@ mod tests {
         let leaked = rw.try_write().unwrap();
         core::mem::forget(leaked);
         drop(rw);
+    }
+
+    /// Regression test: forgetting multiple parked waiter futures and then
+    /// releasing the holder leaves a waiter linked in the queue; consuming or
+    /// dropping the lock must unlink it instead of panicking.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "intentionally leaks boxed waiter futures via mem::forget"
+    )]
+    fn forgotten_waiters_do_not_panic_on_into_inner_or_drop() {
+        use alloc::boxed::Box;
+
+        let rw = Box::leak(Box::new(RwLock::new(11u32)));
+        let guard = rw.try_write().unwrap();
+        let mut w1 = Box::pin(rw.write());
+        let mut w2 = Box::pin(rw.write());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+        assert!(w2.as_mut().poll(&mut cx).is_pending());
+        core::mem::forget(w1);
+        core::mem::forget(w2);
+        drop(guard);
+        let owned = unsafe { Box::from_raw(rw as *mut RwLock<u32>) };
+        assert_eq!((*owned).into_inner().unwrap(), 11);
+
+        let rw = Box::leak(Box::new(RwLock::new(22u32)));
+        let guard = rw.try_write().unwrap();
+        let mut w1 = Box::pin(rw.write());
+        let mut w2 = Box::pin(rw.write());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+        assert!(w2.as_mut().poll(&mut cx).is_pending());
+        core::mem::forget(w1);
+        core::mem::forget(w2);
+        drop(guard);
+        drop(unsafe { Box::from_raw(rw as *mut RwLock<u32>) });
+    }
+
+    /// Regression test: if `Waker::clone` releases the active holder so retry
+    /// increments `writers` or `readers`, and dropping the cloned waker then
+    /// unwinds, the lock count must be released instead of wedging the lock.
+    #[test]
+    fn panicking_prepared_waker_drop_releases_acquired_lock() {
+        use alloc::rc::Rc;
+        use core::{
+            cell::{Cell, RefCell},
+            pin::pin,
+            task::{RawWaker, RawWakerVTable},
+        };
+        use std::panic::{self, AssertUnwindSafe};
+
+        struct Hook<'a> {
+            release: RefCell<Option<RwLockWriteGuard<'a, u32>>>,
+            panic_next_drop: Cell<bool>,
+        }
+
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |ptr| unsafe {
+                let hook = ptr as *const Hook<'_>;
+                Rc::increment_strong_count(hook);
+                if let Some(guard) = (*hook).release.borrow_mut().take() {
+                    drop(guard);
+                    (*hook).panic_next_drop.set(true);
+                }
+                RawWaker::new(ptr, &VTABLE)
+            },
+            |ptr| unsafe {
+                drop(Rc::from_raw(ptr as *const Hook<'_>));
+            },
+            |_| {},
+            |ptr| unsafe {
+                let hook = Rc::from_raw(ptr as *const Hook<'_>);
+                let should_panic = hook.panic_next_drop.replace(false);
+                drop(hook);
+                if should_panic {
+                    panic!("prepared waker drop panic");
+                }
+            },
+        );
+
+        let rw = RwLock::new(5u32);
+        let guard = rw.try_write().unwrap();
+        let hook = Rc::new(Hook {
+            release: RefCell::new(Some(guard)),
+            panic_next_drop: Cell::new(false),
+        });
+        let waker = unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(hook).cast(), &VTABLE)) };
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut fut = pin!(rw.write());
+            let mut cx = Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            *rw.try_write().expect("writer count must be rolled back"),
+            5
+        );
+
+        let guard = rw.try_write().unwrap();
+        let hook = Rc::new(Hook {
+            release: RefCell::new(Some(guard)),
+            panic_next_drop: Cell::new(false),
+        });
+        let waker = unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(hook).cast(), &VTABLE)) };
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut fut = pin!(rw.read());
+            let mut cx = Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            *rw.try_write().expect("reader count must be rolled back"),
+            5
+        );
     }
 }

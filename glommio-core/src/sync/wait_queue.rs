@@ -85,12 +85,12 @@ pub fn wake_each(next: impl FnMut() -> Option<Waker>) {
     {
         struct DrainOnUnwind<F: FnMut() -> Option<Waker>> {
             next: F,
-            done: bool,
+            armed: bool,
         }
 
         impl<F: FnMut() -> Option<Waker>> Drop for DrainOnUnwind<F> {
             fn drop(&mut self) {
-                if !self.done {
+                if self.armed {
                     while let Some(waker) = (self.next)() {
                         waker.wake();
                     }
@@ -98,11 +98,12 @@ pub fn wake_each(next: impl FnMut() -> Option<Waker>) {
             }
         }
 
-        let mut guard = DrainOnUnwind { next, done: false };
+        let mut guard = DrainOnUnwind { next, armed: false };
         while let Some(waker) = (guard.next)() {
+            guard.armed = true;
             waker.wake();
+            guard.armed = false;
         }
-        guard.done = true;
     }
 
     #[cfg(not(panic = "unwind"))]
@@ -847,6 +848,23 @@ mod test {
             assert_eq!(msg, "no_std panic");
             assert_eq!(woken(&first), 1);
             assert_eq!(woken(&second), 1);
+        }
+
+        /// Verifies that if the `next()` producer itself panics, `DrainOnUnwind`
+        /// is not armed and does not call the failing producer again during unwind.
+        #[test]
+        fn wake_each_does_not_retry_panicking_producer_without_std() {
+            let calls = core::cell::Cell::new(0usize);
+            let err = panic::catch_unwind(AssertUnwindSafe(|| {
+                wake_each(|| {
+                    calls.set(calls.get() + 1);
+                    panic!("producer panic");
+                });
+            }))
+            .expect_err("producer panic must propagate");
+            let msg = err.downcast_ref::<&'static str>().copied().unwrap_or("");
+            assert_eq!(msg, "producer panic");
+            assert_eq!(calls.get(), 1);
         }
     }
 }

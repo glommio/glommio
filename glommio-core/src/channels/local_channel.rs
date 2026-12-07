@@ -99,9 +99,24 @@ where
                     prepared = Some(cx.waker().clone());
                 }
                 PollResult::Ready(result) => {
-                    pinned_node.take_woken();
+                    let was_woken = pinned_node.take_woken();
                     remove_from_the_waiting_queue(pinned_node, &this.channel.state);
-                    drop(prepared);
+                    let stale = pinned_node.take_waker();
+                    if stale.is_some() || prepared.is_some() {
+                        let kind = *pinned_node.tag();
+                        let pass_on = was_woken.then(|| {
+                            scopeguard::guard((), |()| {
+                                let mut waker =
+                                    this.channel.state.borrow_mut().pass_on_wakeup(kind);
+                                wake_each(|| waker.take());
+                            })
+                        });
+                        drop(stale);
+                        drop(prepared);
+                        if let Some(guard) = pass_on {
+                            scopeguard::ScopeGuard::into_inner(guard);
+                        }
+                    }
                     return Poll::Ready(result);
                 }
             }
@@ -216,9 +231,12 @@ impl<T> State<T> {
         }
     }
 
-    fn recv_one(&mut self) -> PollResult<Option<(T, Option<Waker>)>> {
+    fn recv_one(&mut self) -> PollResult<Option<(T, DeferredWake)>> {
         match self.channel.pop_front() {
-            Some(item) => PollResult::Ready(Some((item, wake_first(&mut self.send_waiters)))),
+            Some(item) => PollResult::Ready(Some((
+                item,
+                DeferredWake(wake_first(&mut self.send_waiters)),
+            ))),
             None => {
                 if self.send_waiters.is_some() {
                     PollResult::Pending
@@ -227,6 +245,25 @@ impl<T> State<T> {
                 }
             }
         }
+    }
+}
+
+/// Ensures a dequeued sender waker is still woken if an intermediate waker
+/// drop unwinds before the receiver invokes it.
+struct DeferredWake(Option<Waker>);
+
+impl DeferredWake {
+    fn wake(mut self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for DeferredWake {
+    fn drop(&mut self) {
+        let mut waker = self.0.take();
+        wake_each(|| waker.take());
     }
 }
 
@@ -426,16 +463,29 @@ impl<T> Stream for ChannelStream<'_, T> {
                     prepared = Some(cx.waker().clone());
                 }
                 PollResult::Ready(result) => {
-                    this.node.take_woken();
+                    let was_woken = this.node.take_woken();
                     remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
-                    let _stale = this.node.take_waker();
-                    drop(prepared);
+                    let stale = this.node.take_waker();
+                    if stale.is_some() || prepared.is_some() {
+                        let pass_on = was_woken.then(|| {
+                            scopeguard::guard((), |()| {
+                                let mut waker = this
+                                    .channel
+                                    .state
+                                    .borrow_mut()
+                                    .pass_on_wakeup(WaiterKind::Receiver);
+                                wake_each(|| waker.take());
+                            })
+                        });
+                        drop(stale);
+                        drop(prepared);
+                        if let Some(guard) = pass_on {
+                            scopeguard::ScopeGuard::into_inner(guard);
+                        }
+                    }
 
                     return Poll::Ready(result.map(|(ret, mw)| {
-                        if let Some(waker) = mw {
-                            waker.wake();
-                        }
-
+                        mw.wake();
                         ret
                     }));
                 }
@@ -464,8 +514,21 @@ impl<T> Drop for ChannelStream<'_, T> {
 impl<T> LocalReceiver<T> {
     /// Receives data from this channel, suspending until an item arrives or
     /// the sender is dropped.
+    ///
+    /// Any woken sender is notified only after this receiver has cleared its
+    /// own wakeup flag and unlinked from the wait queue, so a reentrant send
+    /// cannot wake this completing receiver and lose its wakeup.
     pub async fn recv(&self) -> Option<T> {
-        Waiter::new(WaiterKind::Receiver, || self.recv_one(), &self.channel).await
+        let result = Waiter::new(
+            WaiterKind::Receiver,
+            || self.channel.state.borrow_mut().recv_one(),
+            &self.channel,
+        )
+        .await;
+        result.map(|(item, mw)| {
+            mw.wake();
+            item
+        })
     }
 
     /// Converts this receiver into a [`Stream`] yielding items until the sender
@@ -476,24 +539,13 @@ impl<T> LocalReceiver<T> {
 
     /// Receives an item if one is queued, without waiting.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        match self.recv_one() {
-            PollResult::Ready(Some(item)) => Ok(item),
+        match self.channel.state.borrow_mut().recv_one() {
+            PollResult::Ready(Some((item, mw))) => {
+                mw.wake();
+                Ok(item)
+            }
             PollResult::Ready(None) => Err(TryRecvError::Closed),
             PollResult::Pending => Err(TryRecvError::Empty),
-        }
-    }
-
-    fn recv_one(&self) -> PollResult<Option<T>> {
-        let result = self.channel.state.borrow_mut().recv_one();
-        match result {
-            PollResult::Pending => PollResult::Pending,
-            PollResult::Ready(opt) => PollResult::Ready(opt.map(|(ret, mw)| {
-                if let Some(w) = mw {
-                    w.wake();
-                }
-
-                ret
-            })),
         }
     }
 }
@@ -513,5 +565,102 @@ mod tests {
         let borrowed = receiver.channel.state.borrow_mut();
         drop(waiter);
         drop(borrowed);
+    }
+
+    /// Regression test: deferring sender wake until after `Waiter` clears its
+    /// old notification and unlinks prevents a reentrant send from waking the
+    /// completing receiver and losing a wakeup meant for the next waiter.
+    #[test]
+    fn spurious_recv_poll_preserves_wakeup_when_sender_waker_reenters() {
+        use alloc::sync::Arc;
+        use core::{
+            cell::Cell,
+            pin::pin,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::Wake;
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (sender, receiver) = new_bounded::<u8>(1);
+        type RecvFut<'a> = Pin<Box<dyn Future<Output = Option<u8>> + 'a>>;
+        type SendFut<'a> = Pin<Box<dyn Future<Output = Result<(), SendError<u8>>> + 'a>>;
+
+        let a_box: Rc<RefCell<Option<RecvFut<'_>>>> = Rc::new(RefCell::new(None));
+        let send_y_box: Rc<RefCell<Option<SendFut<'_>>>> = Rc::new(RefCell::new(None));
+
+        let mut fut_a: RecvFut<'_> = Box::pin(receiver.recv());
+        let mut cx_noop = Context::from_waker(Waker::noop());
+        assert!(fut_a.as_mut().poll(&mut cx_noop).is_pending());
+        *a_box.borrow_mut() = Some(fut_a);
+
+        let mut fut_b = pin!(receiver.recv());
+        assert!(fut_b.as_mut().poll(&mut cx_noop).is_pending());
+
+        let c_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let c_waker = Waker::from(c_wakes.clone());
+        let mut cx_c = Context::from_waker(&c_waker);
+        let mut fut_c = pin!(receiver.recv());
+        assert!(fut_c.as_mut().poll(&mut cx_c).is_pending());
+
+        sender.try_send(1).unwrap();
+
+        struct ReentrantSenderWaker<'a> {
+            a_box: Rc<RefCell<Option<RecvFut<'a>>>>,
+            send_y_box: Rc<RefCell<Option<SendFut<'a>>>>,
+            ran: Cell<bool>,
+        }
+
+        const VTABLE: core::task::RawWakerVTable = core::task::RawWakerVTable::new(
+            |ptr| unsafe {
+                Rc::increment_strong_count(ptr as *const ReentrantSenderWaker<'_>);
+                core::task::RawWaker::new(ptr, &VTABLE)
+            },
+            |ptr| unsafe {
+                let this = Rc::from_raw(ptr as *const ReentrantSenderWaker<'_>);
+                if !this.ran.replace(true) {
+                    drop(this.a_box.borrow_mut().take());
+                    if let Some(mut send_y) = this.send_y_box.borrow_mut().take() {
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let res = send_y.as_mut().poll(&mut cx);
+                        assert!(matches!(res, Poll::Ready(Ok(()))));
+                    }
+                }
+            },
+            |_| {},
+            |ptr| unsafe {
+                drop(Rc::from_raw(ptr as *const ReentrantSenderWaker<'_>));
+            },
+        );
+
+        let mut send_y: SendFut<'_> = Box::pin(sender.send(2));
+        let reentrant = Rc::new(ReentrantSenderWaker {
+            a_box: a_box.clone(),
+            send_y_box: send_y_box.clone(),
+            ran: Cell::new(false),
+        });
+        let sy_waker = unsafe {
+            Waker::from_raw(core::task::RawWaker::new(
+                Rc::into_raw(reentrant).cast(),
+                &VTABLE,
+            ))
+        };
+        let mut cx_sy = Context::from_waker(&sy_waker);
+        assert!(send_y.as_mut().poll(&mut cx_sy).is_pending());
+        *send_y_box.borrow_mut() = Some(send_y);
+
+        assert_eq!(fut_b.as_mut().poll(&mut cx_noop), Poll::Ready(Some(1)));
+        assert_eq!(
+            c_wakes.0.load(Ordering::Relaxed),
+            1,
+            "receiver C must be woken for Y instead of losing the wakeup on B"
+        );
+        assert_eq!(fut_c.as_mut().poll(&mut cx_c), Poll::Ready(Some(2)));
+        drop(sy_waker);
     }
 }

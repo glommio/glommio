@@ -85,7 +85,14 @@ impl Future for Waiter<'_> {
                     node.take_woken();
                     unsafe { sem_state.waiters.cancel(node) };
                     drop(sem_state);
-                    drop(prepared);
+                    if let Some(waker) = prepared.take() {
+                        let units = *node.tag();
+                        let refund = scopeguard::guard((), |()| {
+                            process_wakes(this.semaphore, units);
+                        });
+                        drop(waker);
+                        scopeguard::ScopeGuard::into_inner(refund);
+                    }
                     return Poll::Ready(Ok(()));
                 }
                 Ok(false) => {
@@ -93,10 +100,10 @@ impl Future for Waiter<'_> {
                         let was_woken = node.take_woken();
                         let displaced = sem_state.waiters.park_with(node, waker);
                         drop(sem_state);
+                        let wake_on_exit = was_woken
+                            .then(|| scopeguard::guard((), |()| process_wakes(this.semaphore, 0)));
                         drop(displaced);
-                        if was_woken {
-                            process_wakes(this.semaphore, 0);
-                        }
+                        drop(wake_on_exit);
                         return Poll::Pending;
                     }
                     if node.is_parked() && node.will_wake(cx.waker()) {
@@ -352,7 +359,77 @@ impl Semaphore {
 }
 
 impl Drop for Semaphore {
+    /// Unlinks any leaked waiters without panicking if a waiter future was
+    /// forgotten via [`core::mem::forget`].
     fn drop(&mut self) {
-        assert!(self.state.borrow().waiters.is_empty());
+        let mut wakers = Wakers::new();
+        self.state.get_mut().waiters.dismiss_all(&mut wakers);
+        drop(wakers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::{
+        cell::Cell,
+        pin::pin,
+        task::{RawWaker, RawWakerVTable},
+    };
+    use std::panic::{self, AssertUnwindSafe};
+
+    /// Regression test: if `Waker::clone` signals enough units for retry to
+    /// debit the semaphore and dropping the cloned waker then unwinds, the
+    /// deducted units must be refunded instead of leaked.
+    #[test]
+    fn panicking_prepared_waker_drop_refunds_acquired_units() {
+        struct Hook {
+            sem: Rc<Semaphore>,
+            signaled: Cell<bool>,
+            panic_next_drop: Cell<bool>,
+        }
+
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |ptr| unsafe {
+                let hook = ptr as *const Hook;
+                Rc::increment_strong_count(hook);
+                if !(*hook).signaled.replace(true) {
+                    (*hook).sem.signal(1);
+                    (*hook).panic_next_drop.set(true);
+                }
+                RawWaker::new(ptr, &VTABLE)
+            },
+            |ptr| unsafe {
+                drop(Rc::from_raw(ptr as *const Hook));
+            },
+            |_| {},
+            |ptr| unsafe {
+                let hook = Rc::from_raw(ptr as *const Hook);
+                let should_panic = hook.panic_next_drop.replace(false);
+                drop(hook);
+                if should_panic {
+                    panic!("prepared waker drop panic");
+                }
+            },
+        );
+
+        let sem = Rc::new(Semaphore::new(0));
+        let hook = Rc::new(Hook {
+            sem: sem.clone(),
+            signaled: Cell::new(false),
+            panic_next_drop: Cell::new(false),
+        });
+        let waker = unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(hook).cast(), &VTABLE)) };
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut fut = pin!(sem.acquire_permit(1));
+            let mut cx = Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }));
+        assert!(result.is_err());
+        assert_eq!(sem.available(), 1, "units must be refunded on unwind");
+        let _permit = sem
+            .try_acquire_permit(1)
+            .expect("refunded unit is acquirable");
     }
 }

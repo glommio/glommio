@@ -31,6 +31,7 @@ mod free_list;
 mod shares;
 /// Single-core `!Send` async synchronization primitives.
 pub mod sync;
+pub mod task;
 /// Monotonic clock and timestamp traits (`MonotonicInstant`, `Clock`, `NanosInstant`).
 pub mod time;
 /// Hierarchical timing wheel and dual-wheel reactor timer adapter.
@@ -88,5 +89,11 @@ pub mod __private {
         pub fn rwlock_waiters_count<T>(rw: &RwLock<T>) -> usize {
             rw.waiters_count()
         }
+    }
+
+    pub mod task {
+        pub use crate::task::internal::{
+            spawn_local_with_hooks, task_meta_ptr, CompactHeader, TaskHooks, RAW_SOURCE,
+        };
     }
 }

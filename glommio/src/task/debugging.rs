@@ -9,10 +9,23 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    thread::ThreadId,
     time::{Duration, Instant},
 };
 
-use crate::task::header::Header;
+use glommio_core::__private::task::{task_meta_ptr, CompactHeader};
+
+/// Per-task debugger metadata stored inline in each Glommio task allocation.
+pub(crate) struct DebugTaskMeta {
+    pub(crate) owner_thread: ThreadId,
+    debugger_count: Arc<AtomicUsize>,
+}
+
+impl Drop for DebugTaskMeta {
+    fn drop(&mut self) {
+        self.debugger_count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 thread_local! {
     static DEBUGGER: RefCell<Option<TaskDebugger>> = const { RefCell::new(None) };
@@ -97,6 +110,13 @@ impl TaskDebugger {
             .ok()
     }
 
+    pub(crate) fn create_meta() -> DebugTaskMeta {
+        DebugTaskMeta {
+            owner_thread: std::thread::current().id(),
+            debugger_count: Self::counter(),
+        }
+    }
+
     pub(crate) fn counter() -> Arc<AtomicUsize> {
         let counter = Self::try_with(|dbg| Arc::clone(&dbg.task_count))
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
@@ -119,8 +139,12 @@ impl TaskDebugger {
         });
     }
 
+    /// # Safety
+    /// `ptr` must point to a live task allocated by `glommio` with
+    /// `LinuxTaskHooks` (`Meta = DebugTaskMeta`).
     pub(crate) fn enter(ptr: *const (), ctx: &'static str) -> bool {
-        if unsafe { (*(ptr as *const Header)).owner_thread } != std::thread::current().id() {
+        let owner_thread = unsafe { (*(task_meta_ptr(ptr) as *const DebugTaskMeta)).owner_thread };
+        if owner_thread != std::thread::current().id() {
             return false;
         }
 
@@ -141,12 +165,15 @@ impl TaskDebugger {
         });
     }
 
+    /// # Safety
+    /// `info.ptr` stays registered only while the task header is live on this
+    /// owner thread.
     fn debug_task_info(&self, info: &TaskInfo, msg: &str) {
-        let header = unsafe { &*(info.ptr as *const Header) };
+        let header = unsafe { CompactHeader::from_raw(info.ptr) };
         log::debug!(
             "[{:?}] [{}] [label:{}] [{}] {}",
             info.ptr,
-            header.to_compact_string(),
+            header,
             info.label.unwrap_or(""),
             self.context.join("|"),
             msg,

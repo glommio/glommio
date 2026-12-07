@@ -1,21 +1,18 @@
 //! Unless explicitly stated otherwise all files in this repository are licensed
-//! under the MIT/Apache-2.0 License, at your convenience
+//! under the MIT/Apache-2.0 License, at your convenience.
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
-//!
+
 use core::{
     fmt,
     future::Future,
-    marker::{PhantomData, Unpin},
+    marker::Unpin,
+    mem::ManuallyDrop,
     pin::Pin,
-    ptr::NonNull,
     task::{Context, Poll},
 };
 
-use crate::{
-    dbg_context,
-    task::{header::Header, state::*},
-};
+use crate::dbg_context;
 
 /// A handle that awaits the result of a task.
 ///
@@ -24,28 +21,32 @@ use crate::{
 /// * `None` indicates the task has panicked or was canceled.
 /// * `Some(result)` indicates the task has completed with `result` of type `R`.
 pub struct JoinHandle<R> {
-    /// A raw task pointer.
-    pub(crate) raw_task: NonNull<()>,
-
-    /// A marker capturing generic types `R`.
-    pub(crate) _marker: PhantomData<R>,
+    inner: ManuallyDrop<glommio_core::task::JoinHandle<R>>,
 }
 
 impl<R> Unpin for JoinHandle<R> {}
 
 impl<R> JoinHandle<R> {
+    #[inline]
+    pub(crate) fn from_core(inner: glommio_core::task::JoinHandle<R>) -> Self {
+        Self {
+            inner: ManuallyDrop::new(inner),
+        }
+    }
+
+    /// Returns the task allocation's address without exposing pointer
+    /// provenance.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn address(&self) -> usize {
+        self.inner.address()
+    }
+
     /// Whether the task has finished or been cancelled, so that its future
     /// is never polled again.
-    ///
-    /// The read is sound. The handle holds a counted reference, so the header
-    /// is live. `state` is written only on the thread that owns the task, and
-    /// the handle is neither `Send` nor `Sync`, so this read happens on that
-    /// thread too; other threads touch only the header's atomics and its
-    /// notifier. And it reads that one field through the raw pointer, without
-    /// creating a reference to the header.
+    #[inline]
     pub(crate) fn is_finished(&self) -> bool {
-        let header = self.raw_task.as_ptr() as *const Header;
-        unsafe { (*header).state & (COMPLETED | CLOSED) != 0 }
+        self.inner.is_finished()
     }
 
     /// Cancels the task.
@@ -55,36 +56,27 @@ impl<R> JoinHandle<R> {
     ///
     /// When a task is canceled, its future will not be polled again.
     pub fn cancel(&self) {
-        let ptr = self.raw_task.as_ptr();
-        dbg_context!(ptr, "cancel", {
-            let header = ptr as *const Header;
-            unsafe {
-                ((*header).vtable.cancel)(ptr);
-            }
+        dbg_context!(self.inner.raw_ptr(), "cancel", {
+            self.inner.cancel();
         });
     }
 
     /// Cancels the task and drops its future before returning, unless the
     /// future is being polled right now.
     pub(crate) fn cancel_in_place(&self) {
-        let ptr = self.raw_task.as_ptr();
-        dbg_context!(ptr, "cancel_in_place", {
-            let header = ptr as *const Header;
-            unsafe {
-                ((*header).vtable.cancel_in_place)(ptr);
-            }
+        dbg_context!(self.inner.raw_ptr(), "cancel_in_place", {
+            self.inner.cancel_in_place();
         });
     }
 }
 
 impl<R> Drop for JoinHandle<R> {
+    /// # Safety
+    /// Internal invariant: `self.inner` is dropped once here inside the
+    /// debugging context and never accessed again.
     fn drop(&mut self) {
-        let ptr = self.raw_task.as_ptr();
-        dbg_context!(ptr, "drop_join_handle", {
-            let header = ptr as *const Header;
-            unsafe {
-                ((*header).vtable.drop_handle)(ptr);
-            }
+        dbg_context!(self.inner.raw_ptr(), "drop_join_handle", {
+            unsafe { ManuallyDrop::drop(&mut self.inner) };
         });
     }
 }
@@ -92,53 +84,13 @@ impl<R> Drop for JoinHandle<R> {
 impl<R> Future for JoinHandle<R> {
     type Output = Option<R>;
 
-    /// If the task has been closed, the awaiter is notified and `None` is
-    /// returned: a queued runnable can outlive executor shutdown, so if the
-    /// task is scheduled or running we wait only for the future itself to be
-    /// dropped, and the current task's waker is registered until then.
-    ///
-    /// Even though the awaiter is most likely the current task, it could
-    /// also be another task.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let ptr = self.raw_task.as_ptr();
-        let header = ptr as *mut Header;
-
-        unsafe {
-            let state = (*header).state;
-
-            if state & CLOSED != 0 {
-                if state & FUTURE_DROPPED == 0 || state & RUNNING != 0 {
-                    Header::register(&(*header).awaiter, cx.waker());
-                    return Poll::Pending;
-                }
-
-                Header::notify(&{ &*header }.awaiter, Some(cx.waker()));
-                return Poll::Ready(None);
-            }
-
-            if state & COMPLETED == 0 {
-                Header::register(&(*header).awaiter, cx.waker());
-
-                return Poll::Pending;
-            }
-
-            (*header).state = (state | CLOSED) & !OUTPUT_PRESENT;
-
-            Header::notify(&(*header).awaiter, Some(cx.waker()));
-
-            let output = ((*header).vtable.get_output)(ptr) as *mut R;
-            Poll::Ready(Some(output.read()))
-        }
+        Pin::new(&mut *self.get_mut().inner).poll(cx)
     }
 }
 
 impl<R> fmt::Debug for JoinHandle<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ptr = self.raw_task.as_ptr();
-        let header = ptr as *const Header;
-
-        f.debug_struct("JoinHandle")
-            .field("header", unsafe { &(*header) })
-            .finish()
+        self.inner.fmt(f)
     }
 }

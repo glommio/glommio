@@ -1,38 +1,41 @@
 //! Unless explicitly stated otherwise all files in this repository are licensed
-//! under the MIT/Apache-2.0 License, at your convenience
+//! under the MIT/Apache-2.0 License, at your convenience.
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
+//! Type-erased, single-allocation task state machine and reference counting.
+
 use alloc::alloc::Layout;
 use core::{
     future::Future,
+    marker::PhantomData,
     mem::{self, ManuallyDrop},
     pin::Pin,
     ptr::NonNull,
+    sync::atomic::{fence, AtomicBool, Ordering},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
-use std::sync::atomic::{fence, AtomicBool, Ordering};
+use scopeguard::defer;
 
-#[cfg(feature = "debugging")]
-use crate::task::debugging::TaskDebugger;
-use crate::{
-    sys,
-    task::{
-        header::{AtomicRefCount, Header, RefCount},
-        registry::TaskRegistry,
-        state::*,
-        utils::{abort, abort_on_panic, extend},
-        Task,
-    },
+use crate::task::{
+    header::{AtomicRefCount, Header, RefCount},
+    internal::TaskHooks,
+    registry::TaskRegistry,
+    state::*,
+    utils::{abort, abort_on_panic, extend},
+    Task,
 };
 
-/// The vtable for a task.
+/// The static virtual table stored per monomorphized task type.
 pub(crate) struct TaskVTable {
     /// Schedules an existing runnable, consuming its counted reference.
     pub(crate) schedule: unsafe fn(*const ()),
 
     /// Returns a pointer to the output stored after completion.
     pub(crate) get_output: unsafe fn(*const ()) -> *const (),
+
+    /// Returns a pointer to the inline hook metadata stored after the header.
+    pub(crate) get_meta: unsafe fn(*const ()) -> *const (),
 
     /// Cancels and releases a runnable task.
     pub(crate) drop_task: unsafe fn(*const ()),
@@ -51,35 +54,44 @@ pub(crate) struct TaskVTable {
 
     /// Runs the task.
     pub(crate) run: unsafe fn(*const ()) -> bool,
+
+    /// Queries the currently active executor ID for `Debug` formatting.
+    pub(crate) current_executor_id: fn() -> Option<usize>,
 }
 
-/// Memory layout of a task.
+/// Memory layout of a single-allocation task.
 ///
-/// This struct contains the following information:
-///
-/// 1. How to allocate and deallocate the task.
-/// 2. How to access the fields inside the task.
+/// Contains:
+/// 1. The allocation/deallocation `Layout` for the whole task.
+/// 2. Byte offsets for the inline metadata, schedule closure, future, and
+///    output union fields.
 #[derive(Clone, Copy)]
 pub(crate) struct TaskLayout {
-    /// Memory layout of the whole task.
+    /// Memory layout of the whole task allocation.
     pub(crate) layout: Layout,
 
-    /// Offset into the task at which the schedule function is stored.
+    /// Offset at which `H::Meta` is stored.
+    pub(crate) offset_m: usize,
+
+    /// Offset at which the schedule closure is stored.
     pub(crate) offset_s: usize,
 
-    /// Offset into the task at which the future is stored.
+    /// Offset at which the future is stored.
     pub(crate) offset_f: usize,
 
-    /// Offset into the task at which the output is stored.
+    /// Offset at which the output is stored (shared union with `offset_f`).
     pub(crate) offset_r: usize,
 }
 
-/// Raw pointers to the fields inside a task.
-pub(crate) struct RawTask<F, R, S> {
+/// Raw pointers to the fields inside a heap-allocated task.
+pub(crate) struct RawTask<F, R, S, H: TaskHooks> {
     /// The task header.
     pub(crate) header: *const Header,
 
-    /// The schedule function.
+    /// Inline per-task hook metadata (zero-sized unless instrumentation is used).
+    pub(crate) meta: *mut H::Meta,
+
+    /// The schedule closure.
     pub(crate) schedule: *const S,
 
     /// The future.
@@ -87,20 +99,24 @@ pub(crate) struct RawTask<F, R, S> {
 
     /// The output of the future.
     pub(crate) output: *mut R,
+
+    /// Marker capturing the zero-sized runtime hooks type `H`.
+    _hooks: PhantomData<fn() -> H>,
 }
 
-impl<F, R, S> Copy for RawTask<F, R, S> {}
+impl<F, R, S, H: TaskHooks> Copy for RawTask<F, R, S, H> {}
 
-impl<F, R, S> Clone for RawTask<F, R, S> {
+impl<F, R, S, H: TaskHooks> Clone for RawTask<F, R, S, H> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<F, R, S> RawTask<F, R, S>
+impl<F, R, S, H> RawTask<F, R, S, H>
 where
     F: Future<Output = R>,
     S: Fn(Task),
+    H: TaskHooks,
 {
     const RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
         Self::clone_waker,
@@ -118,20 +134,41 @@ where
         Self::drop_waker,
     );
 
+    const TASK_VTABLE: TaskVTable = TaskVTable {
+        schedule: Self::schedule_owned,
+        get_output: Self::get_output,
+        get_meta: Self::get_meta,
+        drop_task: Self::drop_task,
+        cancel: Self::cancel,
+        cancel_in_place: Self::cancel_in_place,
+        drop_handle: Self::drop_handle,
+        shutdown: Self::shutdown,
+        run: Self::run,
+        current_executor_id: H::current_executor_id,
+    };
+
     /// Allocates a task with the given `future` and `schedule` function.
     ///
     /// The initial runnable, join handle, and executor registry each own one
-    /// counted reference.
-    /// The registry comes from the owning executor, which need not be running.
-    pub(crate) fn allocate(
+    /// counted reference. The registry comes from the owning executor, which
+    /// need not be currently executing.
+    ///
+    /// # Safety
+    /// Internal invariant: allocation uses `Self::task_layout().layout` (which
+    /// always has non-zero size because `Header` is non-zero-sized) and writes
+    /// every field at its aligned offset before publishing the pointer to
+    /// `registry` and returning ownership of the initial runnable and handle
+    /// references.
+    pub(crate) fn allocate<C>(
         future: F,
         schedule: S,
         executor_id: usize,
         task_queue_index: usize,
-        registry: &TaskRegistry,
+        registry: Pin<&TaskRegistry<C>>,
         latency_matters: bool,
     ) -> NonNull<()> {
         let task_layout = abort_on_panic(Self::task_layout);
+        let meta = H::create_meta();
 
         unsafe {
             let raw_task = match NonNull::new(alloc::alloc::alloc(task_layout.layout) as *mut ()) {
@@ -152,61 +189,32 @@ where
                 next: core::ptr::null_mut(),
                 scheduling: false,
                 awaiter: Default::default(),
-                vtable: &TaskVTable {
-                    schedule: Self::schedule_owned,
-                    get_output: Self::get_output,
-                    drop_task: Self::drop_task,
-                    cancel: Self::cancel,
-                    cancel_in_place: Self::cancel_in_place,
-                    drop_handle: Self::drop_handle,
-                    shutdown: Self::shutdown,
-                    run: Self::run,
-                },
-                #[cfg(feature = "debugging")]
-                owner_thread: std::thread::current().id(),
-                #[cfg(feature = "debugging")]
-                debugger_count: TaskDebugger::counter(),
+                vtable: &Self::TASK_VTABLE,
             });
 
+            raw.meta.write(meta);
             (raw.schedule as *mut S).write(schedule);
-
             raw.future.write(future);
 
             registry.insert(raw.header as *mut Header);
-
-            #[cfg(feature = "debugging")]
-            TaskDebugger::register(raw_task.as_ptr());
 
             raw_task
         }
     }
 
+    /// Reads the task's immutable `executor_id`.
+    ///
+    /// # Safety
+    /// `self.header` must point to a live, initialized [`Header`].
     unsafe fn my_id(&self) -> usize {
         (*self.header).executor_id
     }
 
-    /// Resolves the owning executor's notifier from the global registry.
+    /// Reconstructs typed field pointers from an erased task allocation pointer.
     ///
-    /// Only called on the foreign-wake path, so the registry lock is taken once
-    /// per cross-thread wake rather than once per spawn. Returns `None` once the
-    /// owning executor is gone, in which case no one is left to poll the task.
-    unsafe fn notifier(&self) -> Option<std::sync::Arc<sys::SleepNotifier>> {
-        sys::get_sleep_notifier_for(self.my_id())
-    }
-
-    /// The lifecycle tests take the owning-thread path without a
-    /// `LocalExecutor`, which they cannot build: it would pull in io_uring,
-    /// which needs a reactor and which Miri cannot execute either. The
-    /// override is unset outside those tests, so behaviour is unchanged.
-    fn thread_id() -> Option<usize> {
-        #[cfg(test)]
-        if let Some(id) = crate::task::lifecycle_tests::test_executor_id::get() {
-            return Some(id);
-        }
-        crate::executor::executor_id()
-    }
-
-    /// Creates a `RawTask` from a raw task pointer.
+    /// # Safety
+    /// Internal invariant: `ptr` must originate from `Self::allocate` with
+    /// matching `(F, R, S, H)` so every offset lies within the same allocation.
     #[inline]
     pub(crate) fn from_ptr(ptr: *const ()) -> Self {
         let task_layout = Self::task_layout();
@@ -215,9 +223,11 @@ where
         unsafe {
             Self {
                 header: p as *const Header,
+                meta: p.add(task_layout.offset_m) as *mut H::Meta,
                 schedule: p.add(task_layout.offset_s) as *const S,
                 future: p.add(task_layout.offset_f) as *mut F,
                 output: p.add(task_layout.offset_r) as *mut R,
+                _hooks: PhantomData,
             }
         }
     }
@@ -226,15 +236,17 @@ where
     #[inline]
     fn task_layout() -> TaskLayout {
         let layout_header = Layout::new::<Header>();
+        let layout_meta = Layout::new::<H::Meta>();
         let layout_s = Layout::new::<S>();
         let layout_f = Layout::new::<F>();
         let layout_r = Layout::new::<R>();
 
         let size_union = layout_f.size().max(layout_r.size());
         let align_union = layout_f.align().max(layout_r.align());
-        let layout_union = unsafe { Layout::from_size_align_unchecked(size_union, align_union) };
+        let layout_union = Layout::from_size_align(size_union, align_union).unwrap();
 
         let layout = layout_header;
+        let (layout, offset_m) = extend(layout, layout_meta);
         let (layout, offset_s) = extend(layout, layout_s);
         let (layout, offset_union) = extend(layout, layout_union);
         let offset_f = offset_union;
@@ -242,6 +254,7 @@ where
 
         TaskLayout {
             layout,
+            offset_m,
             offset_s,
             offset_f,
             offset_r,
@@ -251,18 +264,19 @@ where
     /// Wakes a task. Only the owning executor may access its local state.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live task allocated by `Self::allocate` whose
+    /// caller holds a counted reference for the duration of this call.
     unsafe fn do_wake(ptr: *const ()) {
         let raw = Self::from_ptr(ptr);
         if !(*raw.header).active.load(Ordering::Acquire) {
             return;
         }
-        if Self::thread_id() != Some(raw.my_id()) {
-            if let Some(notifier) = raw.notifier() {
-                notifier.queue_waker(
-                    Waker::from_raw(Self::clone_waker(ptr)),
-                    (*raw.header).latency_matters,
-                );
-            }
+        if H::current_executor_id() != Some(raw.my_id()) {
+            H::queue_foreign_wake(raw.my_id(), (*raw.header).latency_matters, || {
+                Waker::from_raw(Self::clone_waker(ptr))
+            });
             return;
         }
 
@@ -276,17 +290,33 @@ where
         }
     }
 
+    /// Wakes a task while consuming the caller's waker reference.
+    ///
     /// Ownership is preserved even if a synchronous scheduling callback panics.
+    ///
+    /// # Safety
+    /// `ptr` must be a live task pointer transferring one counted waker
+    /// reference to this call.
     unsafe fn wake(ptr: *const ()) {
         let _waker = Waker::from_raw(RawWaker::new(ptr, &Self::RAW_WAKER_VTABLE));
         Self::do_wake(ptr);
     }
 
+    /// Clones a task waker by incrementing the atomic reference count.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live task allocation with at least one existing
+    /// reference.
     unsafe fn clone_waker(ptr: *const ()) -> RawWaker {
         Self::increment_references(ptr as *const Header);
         RawWaker::new(ptr, &Self::RAW_WAKER_VTABLE)
     }
 
+    /// Increments the task reference count, aborting on overflow or zero count.
+    ///
+    /// # Safety
+    /// `header` must point to a live [`Header`] with at least one existing
+    /// reference.
     #[inline]
     unsafe fn increment_references(header: *const Header) {
         let refs = (*header).references.fetch_add(1, Ordering::Relaxed);
@@ -295,15 +325,27 @@ where
         }
     }
 
-    /// Releases a reference after publishing any owner-thread cleanup. The last
-    /// release may run anywhere: no future, output, or schedule closure remains.
+    /// Releases a single reference after publishing any owner-thread cleanup.
+    ///
+    /// The last release may run anywhere: no future, output, or schedule
+    /// closure remains.
+    ///
+    /// # Safety
+    /// Caller must own one counted reference to `ptr` and must not dereference
+    /// `ptr` after calling this function.
     #[inline]
     unsafe fn release(ptr: *const ()) {
         Self::release_references(ptr, 1);
     }
 
+    /// Releases `count` references, destroying the task if the count hits zero.
+    ///
     /// A concurrent final release may free the allocation immediately after
     /// our decrement: the header is never accessed on the nonfinal path.
+    ///
+    /// # Safety
+    /// Caller must own `count` counted references to `ptr` and must not
+    /// dereference `ptr` after calling this function.
     #[inline]
     unsafe fn release_references(ptr: *const (), count: RefCount) {
         let header = ptr as *const Header;
@@ -317,13 +359,20 @@ where
         }
     }
 
-    /// Keep our reference while arranging owner cleanup of an abandoned future.
-    /// A CAS is necessary: concurrent drops must not both miss the transition to
-    /// just the registry and the last waker, or touch memory after releasing it.
-    /// Foreign cleanup transfers this reference to the notification so the owner
-    /// can finish cleanup even before the submitting thread returns.
-    /// An acquire load of one reference proves exclusive ownership because no
-    /// weak references can recreate ownership, allowing direct destruction.
+    /// Releases a waker reference while arranging owner cleanup of an
+    /// abandoned future.
+    ///
+    /// A CAS is necessary: concurrent drops must not both miss the transition
+    /// to just the registry and the last waker, or touch memory after
+    /// releasing it. Foreign cleanup transfers this reference to the
+    /// notification so the owner can finish cleanup even before the submitting
+    /// thread returns; `transferred` guarantees ownership is transferred at
+    /// most once regardless of backend behavior. An acquire load of one
+    /// reference proves exclusive ownership because no weak references can
+    /// recreate ownership, allowing direct destruction.
+    ///
+    /// # Safety
+    /// Caller must transfer ownership of one counted reference to `ptr`.
     unsafe fn drop_waker(ptr: *const ()) {
         let header = ptr as *const Header;
         let mut refs = (*header).references.load(Ordering::Acquire);
@@ -336,19 +385,17 @@ where
                 return;
             }
             if refs == 2 && (*header).active.load(Ordering::Acquire) {
-                if Self::thread_id() == Some((*header).executor_id) {
+                if H::current_executor_id() == Some((*header).executor_id) {
                     defer!(Self::release(ptr));
                     Self::do_cleanup(ptr);
                     return;
                 }
-                if let Some(notifier) = Self::from_ptr(ptr)
-                    .notifier()
-                    .filter(|notifier| notifier.accepts_foreign_wakes())
-                {
-                    notifier.queue_waker(
-                        Waker::from_raw(RawWaker::new(ptr, &Self::CLEANUP_WAKER_VTABLE)),
-                        (*header).latency_matters,
-                    );
+                let mut transferred = false;
+                H::queue_foreign_wake((*header).executor_id, (*header).latency_matters, || {
+                    transferred = true;
+                    Waker::from_raw(RawWaker::new(ptr, &Self::CLEANUP_WAKER_VTABLE))
+                });
+                if transferred {
                     return;
                 }
             }
@@ -364,32 +411,43 @@ where
         }
     }
 
+    /// Clones a cleanup notification waker.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live task allocation with at least one existing
+    /// reference.
     unsafe fn clone_cleanup_waker(ptr: *const ()) -> RawWaker {
         Self::increment_references(ptr as *const Header);
         RawWaker::new(ptr, &Self::CLEANUP_WAKER_VTABLE)
     }
 
+    /// Delivers a cleanup notification while consuming the caller's reference.
+    ///
+    /// # Safety
+    /// Caller must transfer ownership of one counted reference to `ptr`.
     unsafe fn wake_cleanup(ptr: *const ()) {
         let _waker = Waker::from_raw(RawWaker::new(ptr, &Self::CLEANUP_WAKER_VTABLE));
         Self::do_cleanup(ptr);
     }
 
     /// A last-drop notification schedules cancellation without polling again.
-    /// Destruction runs through the scheduler so it has a task queue context and
-    /// does not reenter reactor resources borrowed by the waker's caller.
+    ///
+    /// Destruction runs through the scheduler so it has a task queue context
+    /// and does not reenter reactor resources borrowed by the waker's caller.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live task whose caller holds a counted reference
+    /// for the duration of this call.
     unsafe fn do_cleanup(ptr: *const ()) {
         let raw = Self::from_ptr(ptr);
         let header = raw.header as *mut Header;
         if !(*header).active.load(Ordering::Acquire) {
             return;
         }
-        if Self::thread_id() != Some(raw.my_id()) {
-            if let Some(notifier) = raw.notifier() {
-                notifier.queue_waker(
-                    Waker::from_raw(Self::clone_cleanup_waker(ptr)),
-                    (*header).latency_matters,
-                );
-            }
+        if H::current_executor_id() != Some(raw.my_id()) {
+            H::queue_foreign_wake(raw.my_id(), (*header).latency_matters, || {
+                Waker::from_raw(Self::clone_cleanup_waker(ptr))
+            });
         } else if (*header).state & (HANDLE | SCHEDULED | RUNNING) == 0
             && (*header).references.load(Ordering::Acquire) == 2
         {
@@ -398,14 +456,24 @@ where
     }
 
     /// Creates a new runnable when a wake or cancellation needs to schedule it.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while holding at least
+    /// one existing reference to `ptr`.
     unsafe fn schedule(ptr: *const ()) {
         Self::increment_references(ptr as *const Header);
         Self::schedule_owned(ptr);
     }
 
-    /// Transfers a counted runnable into the schedule closure. The registry's
-    /// reference protects the closure until the guard permits owner cleanup,
-    /// including when the callback runs or drops the task synchronously.
+    /// Transfers a counted runnable into the schedule closure.
+    ///
+    /// The registry's reference protects the closure until the guard permits
+    /// owner cleanup, including when the callback runs or drops the task
+    /// synchronously.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread, transferring ownership
+    /// of one counted runnable reference to `ptr`.
     unsafe fn schedule_owned(ptr: *const ()) {
         let raw = Self::from_ptr(ptr);
         let header = raw.header as *mut Header;
@@ -423,7 +491,12 @@ where
         });
     }
 
-    /// Marks the union empty before calling user code in the destructor.
+    /// Marks the future/output union empty before calling user code in the
+    /// future's destructor.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while `RUNNING` prevents
+    /// concurrent polling or dropping of `raw.future`.
     unsafe fn drop_future(ptr: *const ()) {
         let raw = Self::from_ptr(ptr);
         let header = raw.header as *mut Header;
@@ -433,7 +506,12 @@ where
         }
     }
 
-    /// Moves the output out so its destructor can unwind after task cleanup.
+    /// Moves the unread output out so its destructor can unwind after task
+    /// cleanup.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while holding a reference
+    /// to `ptr`.
     unsafe fn take_output(ptr: *const ()) -> Option<R> {
         let raw = Self::from_ptr(ptr);
         let header = raw.header as *mut Header;
@@ -445,12 +523,30 @@ where
         }
     }
 
+    /// Returns a pointer to the output slot in the future/output union.
+    ///
+    /// # Safety
+    /// `ptr` must originate from `Self::allocate` with matching `(F, R, S, H)`.
     unsafe fn get_output(ptr: *const ()) -> *const () {
         Self::from_ptr(ptr).output as *const ()
     }
 
-    /// Releases owner-only resources and then the registry's reference. The
-    /// registry protects all destructor callbacks; its release may free the task.
+    /// Returns a pointer to the inline `H::Meta` field stored in the task.
+    ///
+    /// # Safety
+    /// `ptr` must originate from `Self::allocate` with matching `(F, R, S, H)`.
+    unsafe fn get_meta(ptr: *const ()) -> *const () {
+        Self::from_ptr(ptr).meta as *const ()
+    }
+
+    /// Releases owner-only resources and then the registry's reference.
+    ///
+    /// The registry protects all destructor callbacks; its release may free
+    /// the task.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while the caller holds at
+    /// least one reference to `ptr` (in addition to any registry reference).
     unsafe fn finish(ptr: *const ()) {
         if Self::cleanup_owner(ptr) {
             Self::release(ptr);
@@ -458,8 +554,14 @@ where
     }
 
     /// Cleans and unlinks the task, returning whether the caller must release
-    /// the registry reference. Keeping it counted lets run combine both releases.
-    /// SCHEDULE_DROPPED prevents reentry while the schedule closure is destroyed.
+    /// the registry reference.
+    ///
+    /// Keeping it counted lets `run` combine both releases. `SCHEDULE_DROPPED`
+    /// prevents reentry while the schedule closure is destroyed.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while the task header is
+    /// live.
     unsafe fn cleanup_owner(ptr: *const ()) -> bool {
         let raw = Self::from_ptr(ptr);
         let header = raw.header as *mut Header;
@@ -475,16 +577,21 @@ where
         abort_on_panic(|| (raw.schedule as *mut S).drop_in_place());
         Header::notify(&(*header).awaiter, None);
 
-        #[cfg(feature = "debugging")]
-        TaskDebugger::detach(ptr);
+        H::on_detach(ptr);
         if !(*header).prev_link.is_null() {
-            TaskRegistry::remove(header);
+            TaskRegistry::<()>::remove(header);
         }
         true
     }
 
-    /// Cancels without polling. RUNNING also protects the future while its
-    /// destructor is executing, so reentrant handle/waker operations defer work.
+    /// Cancels without polling.
+    ///
+    /// `RUNNING` also protects the future while its destructor is executing,
+    /// so reentrant handle/waker operations defer work.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while the task header is
+    /// live.
     unsafe fn close(ptr: *const ()) {
         let header = ptr as *mut Header;
         (*header).state |= CLOSED;
@@ -497,7 +604,14 @@ where
         }
     }
 
+    /// Cancels the task, scheduling a cleanup pass if it is not currently
+    /// scheduled or running.
+    ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while the caller holds a
+    /// live reference to `ptr`.
     unsafe fn cancel(ptr: *const ()) {
         let header = ptr as *mut Header;
         let state = (*header).state;
@@ -513,8 +627,16 @@ where
         Header::notify(&(*header).awaiter, None);
     }
 
-    /// A future being polled cannot be dropped here; the poll drops it on return
-    /// because the task is closed. RUNNING defers reentrant work meanwhile.
+    /// Cancels the task and drops its future immediately unless it is being
+    /// polled right now.
+    ///
+    /// A future being polled cannot be dropped here; the poll drops it on
+    /// return because the task is closed. `RUNNING` defers reentrant work
+    /// meanwhile.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread while the caller holds a
+    /// live reference to `ptr`.
     unsafe fn cancel_in_place(ptr: *const ()) {
         Self::cancel(ptr);
         let header = ptr as *mut Header;
@@ -525,8 +647,15 @@ where
         }
     }
 
-    /// Drops outputs locally and routes abandoned futures through owner cleanup.
-    /// An acquire load of one reference proves exclusive ownership of a cleaned task.
+    /// Drops unread outputs locally and routes abandoned futures through owner
+    /// cleanup.
+    ///
+    /// An acquire load of one reference proves exclusive ownership of a
+    /// cleaned task.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread, transferring ownership
+    /// of the `JoinHandle` reference to `ptr`.
     unsafe fn drop_handle(ptr: *const ()) {
         let header = ptr as *mut Header;
         (*header).state &= !HANDLE;
@@ -547,43 +676,61 @@ where
         drop(output);
     }
 
+    /// Cancels and releases a runnable `Task` reference.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread, transferring ownership
+    /// of the runnable reference to `ptr`.
     unsafe fn drop_task(ptr: *const ()) {
         Self::close(ptr);
         Self::finish(ptr);
         Self::release(ptr);
     }
 
-    /// Unlinks before invoking destructors, which can reenter executor shutdown.
-    /// A running poll or schedule callback retains the registry reference until
-    /// its guard can finish cleanup, even if the registry itself is destroyed.
-    /// The registry may own the only reference at shutdown entry.
+    /// Unlinks the task from the registry and destroys owner-thread resources.
+    ///
+    /// Unlinks before invoking destructors, which can reenter executor
+    /// shutdown. A running poll or schedule callback retains the registry
+    /// reference until its guard can finish cleanup, even if the registry
+    /// itself is destroyed. The registry may own the only reference at
+    /// shutdown entry.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread for a task currently
+    /// linked in the registry.
     unsafe fn shutdown(ptr: *const ()) {
         Self::increment_references(ptr as *const Header);
-        TaskRegistry::remove(ptr as *mut Header);
+        TaskRegistry::<()>::remove(ptr as *mut Header);
         Self::close(ptr);
         Self::finish(ptr);
         Self::release(ptr);
     }
 
-    /// Only the inert header is left when the count reaches zero. In particular,
-    /// the !Send output was taken or destroyed before releasing the handle.
-    /// The acquire load or fence in the final release observes owner cleanup.
+    /// Drops the inline metadata and inert header, then deallocates the task.
+    ///
+    /// Only the inert header and `Send + Sync` metadata remain when the count
+    /// reaches zero. In particular, the `!Send` output was taken or destroyed
+    /// before releasing the handle. The acquire load or fence in the final
+    /// release observes owner cleanup.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive final ownership of `ptr` (reference count
+    /// reached zero after acquiring owner cleanup).
     unsafe fn destroy(ptr: *const ()) {
-        let header = ptr as *mut Header;
+        let raw = Self::from_ptr(ptr);
+        let header = raw.header as *mut Header;
         debug_assert_eq!(
             (*header).state & (FUTURE_DROPPED | SCHEDULE_DROPPED | OUTPUT_PRESENT | HANDLE),
             FUTURE_DROPPED | SCHEDULE_DROPPED,
         );
         debug_assert!((*header).prev_link.is_null());
         debug_assert!((*header).awaiter.get_mut().is_none());
-        #[cfg(feature = "debugging")]
-        (*header).debugger_count.fetch_sub(1, Ordering::Relaxed);
+        let dealloc_guard = abort_on_panic(|| H::before_dealloc(ptr));
+        abort_on_panic(|| raw.meta.drop_in_place());
         abort_on_panic(|| header.drop_in_place());
         let layout = Self::task_layout().layout;
-        #[cfg(test)]
-        crate::task::test_support::deallocate(ptr as *mut u8, layout);
-        #[cfg(not(test))]
         alloc::alloc::dealloc(ptr as *mut u8, layout);
+        drop(dealloc_guard);
     }
 
     /// Polls once while holding the runnable reference, transferring it when a
@@ -592,6 +739,10 @@ where
     /// drops, or panics synchronously.
     ///
     /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+    ///
+    /// # Safety
+    /// Must only be called on the owning core/thread, transferring ownership
+    /// of the runnable reference to `ptr`.
     unsafe fn run(ptr: *const ()) -> bool {
         let raw = Self::from_ptr(ptr);
         let header = raw.header as *mut Header;
@@ -647,27 +798,32 @@ where
 }
 
 /// Cancels a task and releases its runnable reference if polling unwinds.
-struct PollGuard<F, R, S>(RawTask<F, R, S>)
-where
-    F: Future<Output = R>,
-    S: Fn(Task);
-
-/// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
-impl<F, R, S> Drop for PollGuard<F, R, S>
+struct PollGuard<F, R, S, H>(RawTask<F, R, S, H>)
 where
     F: Future<Output = R>,
     S: Fn(Task),
+    H: TaskHooks;
+
+/// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
+impl<F, R, S, H> Drop for PollGuard<F, R, S, H>
+where
+    F: Future<Output = R>,
+    S: Fn(Task),
+    H: TaskHooks,
 {
+    /// # Safety
+    /// Internal invariant: `self.0` holds the live runnable reference while
+    /// polling is active, and `PollGuard` is only dropped if polling unwinds.
     fn drop(&mut self) {
         unsafe {
             let header = self.0.header as *mut Header;
             (*header).state |= CLOSED | RUNNING;
             (*header).active.store(false, Ordering::Release);
-            RawTask::<F, R, S>::drop_future(header as *const ());
+            RawTask::<F, R, S, H>::drop_future(header as *const ());
             (*header).state &= !(RUNNING | SCHEDULED);
             Header::notify(&(*header).awaiter, None);
-            RawTask::<F, R, S>::finish(header as *const ());
-            RawTask::<F, R, S>::release(header as *const ());
+            RawTask::<F, R, S, H>::finish(header as *const ());
+            RawTask::<F, R, S, H>::release(header as *const ());
         }
     }
 }

@@ -12,11 +12,41 @@ use crate::task::{
     DefaultHooks, ForeignWake, JoinHandle,
 };
 
-/// Creates a new local task using the zero-sized [`ForeignWake`] backend `W`.
+/// Creates a new `'static` local task using the zero-sized [`ForeignWake`]
+/// backend `W`.
 ///
 /// Returns a [`Task`] runnable that polls the future and a [`JoinHandle`] that
 /// awaits its result. Futures of 2048 bytes or larger are automatically boxed
 /// on the heap to avoid excessive stack copies during task allocation.
+///
+/// Non-`'static` futures, outputs, or schedule closures are rejected at compile
+/// time; use [`spawn_local_unchecked`] for scoped tasks whose lifetime is
+/// externally bounded:
+///
+/// ```compile_fail
+/// use core::{pin::pin, task::Waker};
+/// use glommio_core::task::{spawn_local, ForeignWake, TaskRegistry};
+///
+/// struct DummyWake;
+/// unsafe impl ForeignWake for DummyWake {
+///     fn current_executor_id() -> Option<usize> {
+///         None
+///     }
+///     fn queue_foreign_wake(_: usize, _: bool, _: impl FnOnce() -> Waker) {}
+/// }
+///
+/// let registry = pin!(TaskRegistry::<()>::default());
+/// let local = 42u32;
+/// let borrowed = &local;
+/// let _ = spawn_local::<_, _, _, DummyWake, _>(
+///     0,
+///     0,
+///     registry.as_ref(),
+///     async move { *borrowed },
+///     drop,
+///     false,
+/// );
+/// ```
 pub fn spawn_local<F, R, S, W, C>(
     executor_id: usize,
     task_queue_index: usize,
@@ -26,8 +56,9 @@ pub fn spawn_local<F, R, S, W, C>(
     latency_matters: bool,
 ) -> (Task, JoinHandle<R>)
 where
-    F: Future<Output = R>,
-    S: Fn(Task),
+    F: Future<Output = R> + 'static,
+    R: 'static,
+    S: Fn(Task) + 'static,
     W: ForeignWake,
 {
     spawn_local_with_hooks::<F, R, S, DefaultHooks<W>, C>(
@@ -40,8 +71,92 @@ where
     )
 }
 
-/// Creates a new local task with custom internal [`TaskHooks`].
+/// Creates a new local task without requiring `'static` bounds on `F`, `R`, or
+/// `S`.
+///
+/// # Safety
+///
+/// Because [`Task`] and [`JoinHandle`] type-erase `F`, `R`, and `S`, the caller
+/// must guarantee that the task's future, any stored output `R`, and its
+/// `schedule` closure are completely dropped before any non-`'static`
+/// references captured by `F`, `R`, or `S` become invalid. In particular,
+/// before those borrows expire, the task must either:
+///
+/// - run to completion and have its [`JoinHandle`] awaited or dropped, or
+/// - be canceled and complete owner cleanup (for example via
+///   [`JoinHandle::cancel_in_place`], running its cleanup runnable, or
+///   shutting down and draining its owning [`TaskRegistry`]).
+///
+/// Once owner cleanup has dropped `F`, `R`, and `S`, surviving [`Waker`]s may
+/// safely outlive those borrows and free the remaining header allocation from
+/// any thread or core.
+///
+/// [`Waker`]: core::task::Waker
+pub unsafe fn spawn_local_unchecked<F, R, S, W, C>(
+    executor_id: usize,
+    task_queue_index: usize,
+    registry: Pin<&TaskRegistry<C>>,
+    future: F,
+    schedule: S,
+    latency_matters: bool,
+) -> (Task, JoinHandle<R>)
+where
+    F: Future<Output = R>,
+    S: Fn(Task),
+    W: ForeignWake,
+{
+    unsafe {
+        spawn_local_with_hooks_unchecked::<F, R, S, DefaultHooks<W>, C>(
+            executor_id,
+            task_queue_index,
+            registry,
+            future,
+            schedule,
+            latency_matters,
+        )
+    }
+}
+
+/// Creates a new `'static` local task with custom internal [`TaskHooks`].
+///
+/// # Safety
+/// Internal invariant: the `'static` bounds on `F`, `R`, and `S` trivially
+/// satisfy [`spawn_local_with_hooks_unchecked`]'s lifetime contract.
 pub fn spawn_local_with_hooks<F, R, S, H, C>(
+    executor_id: usize,
+    task_queue_index: usize,
+    registry: Pin<&TaskRegistry<C>>,
+    future: F,
+    schedule: S,
+    latency_matters: bool,
+) -> (Task, JoinHandle<R>)
+where
+    F: Future<Output = R> + 'static,
+    R: 'static,
+    S: Fn(Task) + 'static,
+    H: TaskHooks,
+{
+    unsafe {
+        spawn_local_with_hooks_unchecked::<F, R, S, H, C>(
+            executor_id,
+            task_queue_index,
+            registry,
+            future,
+            schedule,
+            latency_matters,
+        )
+    }
+}
+
+/// Creates a new local task with custom internal [`TaskHooks`] and without
+/// requiring `'static` bounds on `F`, `R`, or `S`.
+///
+/// # Safety
+/// The caller must uphold the lifetime contract documented on
+/// [`spawn_local_unchecked`]: `future`, any stored output `R`, and `schedule`
+/// must be dropped before any non-`'static` references they capture become
+/// invalid.
+pub unsafe fn spawn_local_with_hooks_unchecked<F, R, S, H, C>(
     executor_id: usize,
     task_queue_index: usize,
     registry: Pin<&TaskRegistry<C>>,
@@ -56,23 +171,27 @@ where
 {
     let raw_task = if mem::size_of::<F>() >= 2048 {
         let future = alloc::boxed::Box::pin(future);
-        RawTask::<_, R, S, H>::allocate(
-            future,
-            schedule,
-            executor_id,
-            task_queue_index,
-            registry,
-            latency_matters,
-        )
+        unsafe {
+            RawTask::<_, R, S, H>::allocate(
+                future,
+                schedule,
+                executor_id,
+                task_queue_index,
+                registry,
+                latency_matters,
+            )
+        }
     } else {
-        RawTask::<_, R, S, H>::allocate(
-            future,
-            schedule,
-            executor_id,
-            task_queue_index,
-            registry,
-            latency_matters,
-        )
+        unsafe {
+            RawTask::<_, R, S, H>::allocate(
+                future,
+                schedule,
+                executor_id,
+                task_queue_index,
+                registry,
+                latency_matters,
+            )
+        }
     };
 
     let task = Task { raw_task };
@@ -116,6 +235,8 @@ impl Task {
 
     /// Returns the task allocation's address without exposing pointer
     /// provenance.
+    ///
+    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     #[inline]
     pub fn address(&self) -> usize {
         self.raw_task.as_ptr().addr()

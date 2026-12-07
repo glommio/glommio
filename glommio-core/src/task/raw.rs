@@ -154,12 +154,16 @@ where
     /// need not be currently executing.
     ///
     /// # Safety
+    /// The caller must guarantee that owner cleanup drops `future`, any stored
+    /// output `R`, and `schedule` before any non-`'static` references captured
+    /// by `F`, `R`, or `S` become invalid.
+    ///
     /// Internal invariant: allocation uses `Self::task_layout().layout` (which
     /// always has non-zero size because `Header` is non-zero-sized) and writes
     /// every field at its aligned offset before publishing the pointer to
     /// `registry` and returning ownership of the initial runnable and handle
     /// references.
-    pub(crate) fn allocate<C>(
+    pub(crate) unsafe fn allocate<C>(
         future: F,
         schedule: S,
         executor_id: usize,

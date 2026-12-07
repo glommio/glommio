@@ -7,11 +7,53 @@ use core::{
     mem,
     pin::{pin, Pin},
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
-use super::{spawn_local, ForeignWake, JoinHandle, LocalOnlyWake, Task, TaskRegistry};
+use super::{spawn_local, spawn_local_unchecked, ForeignWake, JoinHandle, Task, TaskRegistry};
+
+std::thread_local! {
+    static TEST_OWNER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct OwnerScope {
+    prev: Option<usize>,
+}
+
+impl OwnerScope {
+    fn enter(id: usize) -> Self {
+        let prev = TEST_OWNER.with(|slot| slot.replace(Some(id)));
+        Self { prev }
+    }
+}
+
+impl Drop for OwnerScope {
+    fn drop(&mut self) {
+        TEST_OWNER.with(|slot| slot.set(self.prev));
+    }
+}
+
+struct TestWake;
+
+/// # Safety
+/// `TEST_OWNER` is thread-local, so `current_executor_id` returns `Some(id)`
+/// exclusively on the thread currently inside `OwnerScope::enter(id)` and
+/// `None` on every other thread. `queue_foreign_wake` never invokes
+/// `make_waker`.
+unsafe impl ForeignWake for TestWake {
+    #[inline]
+    fn current_executor_id() -> Option<usize> {
+        TEST_OWNER.with(Cell::get)
+    }
+
+    #[inline]
+    fn queue_foreign_wake(
+        _executor_id: usize,
+        _latency_matters: bool,
+        _make_waker: impl FnOnce() -> Waker,
+    ) {
+    }
+}
 
 fn poll_once<R>(handle: &mut JoinHandle<R>) -> Poll<Option<R>> {
     let mut cx = Context::from_waker(Waker::noop());
@@ -47,22 +89,17 @@ impl<const N: usize> Future for PendingFuture<N> {
 
 #[test]
 fn layout_and_debug_invariants() {
+    let _owner = OwnerScope::enter(0);
     assert_eq!(mem::size_of::<Task>(), mem::size_of::<NonNull<()>>());
     assert_eq!(
         mem::size_of::<JoinHandle<()>>(),
         mem::size_of::<NonNull<()>>()
     );
-    assert_eq!(mem::size_of::<LocalOnlyWake>(), 0);
+    assert_eq!(mem::size_of::<TestWake>(), 0);
 
     let registry = pin!(TaskRegistry::<()>::default());
-    let (task, handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
-        0,
-        7,
-        registry.as_ref(),
-        async { 42u32 },
-        drop,
-        false,
-    );
+    let (task, handle) =
+        spawn_local::<_, _, _, TestWake, _>(0, 7, registry.as_ref(), async { 42u32 }, drop, false);
     assert_eq!(task.task_queue_index(), 7);
     assert!(!task.is_cancelled());
     assert!(!handle.is_finished());
@@ -79,11 +116,12 @@ fn layout_and_debug_invariants() {
 
 #[test]
 fn run_to_completion_inline_and_boxed() {
+    let _owner = OwnerScope::enter(0);
     let registry = pin!(TaskRegistry::<()>::default());
     let sink: Collected = Default::default();
 
     let s = sink.clone();
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -100,7 +138,7 @@ fn run_to_completion_inline_and_boxed() {
     let big = async move { buf[0] as u32 };
     assert!(mem::size_of_val(&big) >= 2048);
     let s = sink.clone();
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         1,
         registry.as_ref(),
@@ -115,6 +153,7 @@ fn run_to_completion_inline_and_boxed() {
 
 #[test]
 fn yield_reschedules_and_completes() {
+    let _owner = OwnerScope::enter(0);
     struct YieldOnce(bool);
 
     impl Future for YieldOnce {
@@ -134,7 +173,7 @@ fn yield_reschedules_and_completes() {
     let registry = pin!(TaskRegistry::<()>::default());
     let sink: Collected = Default::default();
     let s = sink.clone();
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -152,6 +191,7 @@ fn yield_reschedules_and_completes() {
 
 #[test]
 fn cancel_and_cancel_in_place_drop_future_without_repolling() {
+    let _owner = OwnerScope::enter(0);
     let registry = pin!(TaskRegistry::<()>::default());
     let sink: Collected = Default::default();
 
@@ -165,7 +205,7 @@ fn cancel_and_cancel_in_place_drop_future_without_repolling() {
         _pad: [],
     };
     let s = sink.clone();
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -201,7 +241,7 @@ fn cancel_and_cancel_in_place_drop_future_without_repolling() {
         _pad: [0; 4096],
     };
     let s = sink.clone();
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -228,6 +268,7 @@ fn cancel_and_cancel_in_place_drop_future_without_repolling() {
 
 #[test]
 fn self_waker_registered_and_notified_on_cancel() {
+    let _owner = OwnerScope::enter(0);
     let registry = pin!(TaskRegistry::<()>::default());
     let sink: Collected = Default::default();
     let polls = Rc::new(Cell::new(0));
@@ -239,7 +280,7 @@ fn self_waker_registered_and_notified_on_cancel() {
         _pad: [],
     };
     let s = sink.clone();
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -262,10 +303,11 @@ fn self_waker_registered_and_notified_on_cancel() {
 
 #[test]
 fn detached_output_is_dropped_without_leak() {
+    let _owner = OwnerScope::enter(0);
     let registry = pin!(TaskRegistry::<()>::default());
     let output_drops = Rc::new(Cell::new(0));
     let flag = output_drops.clone();
-    let (runnable, handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -281,6 +323,7 @@ fn detached_output_is_dropped_without_leak() {
 
 #[test]
 fn dropping_non_empty_pinned_registry_shuts_down_tasks() {
+    let _owner = OwnerScope::enter(0);
     let future_drops = Rc::new(Cell::new(0));
     let schedule_drops = Rc::new(Cell::new(0));
     let saved_waker = Rc::new(RefCell::new(None));
@@ -295,7 +338,7 @@ fn dropping_non_empty_pinned_registry_shuts_down_tasks() {
             _drop: DropFlag(f_drops),
             _pad: [],
         };
-        let (runnable, handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+        let (runnable, handle) = spawn_local::<_, _, _, TestWake, _>(
             0,
             0,
             registry.as_ref(),
@@ -326,7 +369,7 @@ fn dropping_non_empty_pinned_registry_shuts_down_tasks() {
             _pad: [0; 4096],
         };
         let (runnable, handle) =
-            spawn_local::<_, _, _, LocalOnlyWake, _>(0, 0, registry.as_ref(), future, drop, false);
+            spawn_local::<_, _, _, TestWake, _>(0, 0, registry.as_ref(), future, drop, false);
         runnable.run();
         handle
     };
@@ -336,6 +379,7 @@ fn dropping_non_empty_pinned_registry_shuts_down_tasks() {
 
 #[test]
 fn synchronous_schedule_and_destructor_reentry() {
+    let _owner = OwnerScope::enter(0);
     struct ReleaseOnDrop {
         slot: RefCell<Option<Task>>,
         _guard: DropFlag,
@@ -362,7 +406,7 @@ fn synchronous_schedule_and_destructor_reentry() {
         _drop: DropFlag(future_drops.clone()),
         _pad: [],
     };
-    let (task, handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (task, handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -400,7 +444,12 @@ fn foreign_wake_and_cleanup_bridge_no_std() {
 
     struct MockForeignWake;
 
-    impl ForeignWake for MockForeignWake {
+    /// # Safety
+    /// `CURRENT_EXEC` is thread-local and this test stays on a single thread,
+    /// so `current_executor_id` only ever returns `Some(id)` on the owning
+    /// thread. `queue_foreign_wake` calls `make_waker` at most once and clears
+    /// `ACCEPTING` before dropping a waker in the simulated close race.
+    unsafe impl ForeignWake for MockForeignWake {
         fn current_executor_id() -> Option<usize> {
             CURRENT_EXEC.with(Cell::get)
         }
@@ -428,6 +477,13 @@ fn foreign_wake_and_cleanup_bridge_no_std() {
             });
         }
     }
+
+    let _reset = scopeguard::guard((), |()| {
+        CURRENT_EXEC.with(|c| c.set(None));
+        ACCEPTING.with(|a| a.set(true));
+        DROP_ON_CLOSE_RACE.with(|f| f.set(false));
+        QUEUE.with(|q| q.borrow_mut().clear());
+    });
 
     CURRENT_EXEC.with(|c| c.set(Some(1)));
     ACCEPTING.with(|a| a.set(true));
@@ -572,6 +628,7 @@ fn foreign_wake_and_cleanup_bridge_no_std() {
 
 #[test]
 fn panic_during_poll_cancels_and_drops_future() {
+    let _owner = OwnerScope::enter(0);
     let registry = pin!(TaskRegistry::<()>::default());
     let drops = Rc::new(Cell::new(0));
     let flag = drops.clone();
@@ -588,7 +645,7 @@ fn panic_during_poll_cancels_and_drops_future() {
         }
     }
 
-    let (runnable, mut handle) = spawn_local::<_, _, _, LocalOnlyWake, _>(
+    let (runnable, mut handle) = spawn_local::<_, _, _, TestWake, _>(
         0,
         0,
         registry.as_ref(),
@@ -607,36 +664,12 @@ fn panic_during_poll_cancels_and_drops_future() {
 
 #[test]
 fn foreign_thread_drops_last_waker_after_shutdown() {
-    static OWNER_ID: AtomicUsize = AtomicUsize::new(1);
-    static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
-
-    struct ThreadedWake;
-
-    impl ForeignWake for ThreadedWake {
-        fn current_executor_id() -> Option<usize> {
-            if SHUTDOWN_DONE.load(Ordering::Acquire) {
-                None
-            } else {
-                Some(OWNER_ID.load(Ordering::Acquire))
-            }
-        }
-
-        fn queue_foreign_wake(
-            _executor_id: usize,
-            _latency_matters: bool,
-            _make_waker: impl FnOnce() -> Waker,
-        ) {
-        }
-    }
-
-    OWNER_ID.store(1, Ordering::Release);
-    SHUTDOWN_DONE.store(false, Ordering::Release);
-
     let future_drops = Rc::new(Cell::new(0));
     let saved = Rc::new(RefCell::new(None));
     let waker = {
+        let _owner = OwnerScope::enter(1);
         let registry = pin!(TaskRegistry::<()>::default());
-        let (runnable, handle) = spawn_local::<_, _, _, ThreadedWake, _>(
+        let (runnable, handle) = spawn_local::<_, _, _, TestWake, _>(
             1,
             0,
             registry.as_ref(),
@@ -654,9 +687,199 @@ fn foreign_thread_drops_last_waker_after_shutdown() {
         saved.borrow_mut().take().expect("waker captured")
     };
     assert_eq!(future_drops.get(), 1);
-    SHUTDOWN_DONE.store(true, Ordering::Release);
 
     std::thread::spawn(move || drop(waker))
         .join()
         .expect("foreign thread waker drop must not panic");
+}
+
+#[test]
+fn foreign_thread_wake_and_drop_never_touch_owner_state() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
+
+    static ACCEPTING: AtomicBool = AtomicBool::new(true);
+    static FORWARDED: Mutex<VecDeque<Waker>> = Mutex::new(VecDeque::new());
+
+    struct CrossThreadWake;
+
+    /// # Safety
+    /// `TEST_OWNER` is thread-local, so only the owning thread observes
+    /// `Some(id)` while foreign threads observe `None`. `queue_foreign_wake`
+    /// invokes `make_waker` at most once while `ACCEPTING` is `true` and
+    /// pushes the waker to the thread-safe queue without dropping it inline.
+    unsafe impl ForeignWake for CrossThreadWake {
+        fn current_executor_id() -> Option<usize> {
+            TEST_OWNER.with(Cell::get)
+        }
+
+        fn queue_foreign_wake(
+            _executor_id: usize,
+            _latency_matters: bool,
+            make_waker: impl FnOnce() -> Waker,
+        ) {
+            if !ACCEPTING.load(Ordering::Acquire) {
+                return;
+            }
+            let waker = make_waker();
+            FORWARDED.lock().unwrap().push_back(waker);
+        }
+    }
+
+    let _reset = scopeguard::guard((), |()| {
+        ACCEPTING.store(false, Ordering::Release);
+        FORWARDED.lock().unwrap().clear();
+    });
+    ACCEPTING.store(true, Ordering::Release);
+    FORWARDED.lock().unwrap().clear();
+
+    let _owner = OwnerScope::enter(7);
+    let registry = pin!(TaskRegistry::<()>::default());
+    let sink: Collected = Default::default();
+    let drops = Rc::new(Cell::new(0));
+    let polls = Rc::new(Cell::new(0));
+    let saved = Rc::new(RefCell::new(None));
+
+    let s = sink.clone();
+    let (runnable, handle) = spawn_local::<_, _, _, CrossThreadWake, _>(
+        7,
+        0,
+        registry.as_ref(),
+        PendingFuture::<0> {
+            polls: polls.clone(),
+            saved_waker: saved.clone(),
+            _drop: DropFlag(drops.clone()),
+            _pad: [],
+        },
+        move |t| s.borrow_mut().push(t),
+        false,
+    );
+    runnable.run();
+    drop(handle);
+    let waker = saved.borrow_mut().take().expect("waker captured");
+
+    std::thread::spawn(move || {
+        waker.wake();
+    })
+    .join()
+    .expect("foreign thread wake must not panic");
+
+    assert!(
+        sink.borrow().is_empty(),
+        "foreign thread wake must never invoke !Send schedule closure"
+    );
+    assert_eq!(polls.get(), 1);
+    assert_eq!(drops.get(), 0);
+
+    let forwarded_wake = FORWARDED
+        .lock()
+        .unwrap()
+        .pop_front()
+        .expect("foreign wake must be forwarded");
+    forwarded_wake.wake();
+    let resumed = sink
+        .borrow_mut()
+        .pop()
+        .expect("owner must schedule forwarded wake");
+    assert!(!resumed.is_cancelled());
+    resumed.run();
+    assert_eq!(polls.get(), 2);
+    assert_eq!(drops.get(), 0);
+
+    let waker2 = saved.borrow_mut().take().expect("second waker captured");
+    std::thread::spawn(move || {
+        drop(waker2);
+    })
+    .join()
+    .expect("foreign thread drop must not panic");
+
+    assert!(
+        sink.borrow().is_empty(),
+        "foreign thread drop must never invoke !Send schedule closure"
+    );
+    assert_eq!(
+        drops.get(),
+        0,
+        "foreign thread drop must never drop !Send future"
+    );
+
+    ACCEPTING.store(false, Ordering::Release);
+    let forwarded_cleanup = FORWARDED
+        .lock()
+        .unwrap()
+        .pop_front()
+        .expect("foreign drop must forward cleanup notification");
+    forwarded_cleanup.wake();
+    let cleanup = sink
+        .borrow_mut()
+        .pop()
+        .expect("owner must schedule cleanup runnable");
+    assert!(cleanup.is_cancelled());
+    cleanup.run();
+    assert_eq!(polls.get(), 2, "cleanup must not repoll abandoned future");
+    assert_eq!(drops.get(), 1);
+}
+
+/// # Safety
+/// `local_value`, `future_drops`, and `local_sink` are declared before
+/// `registry`, so even on unwind `registry`'s `Drop` drains and destroys the
+/// task's future, output, and schedule closure while `_owner` is active and
+/// before any borrowed local goes out of scope.
+#[test]
+fn spawn_local_unchecked_supports_non_static_borrows() {
+    struct BorrowedYield<'a> {
+        yielded: bool,
+        value: &'a u32,
+        drops: &'a Cell<usize>,
+    }
+
+    impl<'a> Future for BorrowedYield<'a> {
+        type Output = &'a u32;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<&'a u32> {
+            if self.yielded {
+                Poll::Ready(self.value)
+            } else {
+                self.yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Drop for BorrowedYield<'_> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    let local_value = 99u32;
+    let future_drops = Cell::new(0usize);
+    let local_sink: RefCell<Vec<Task>> = RefCell::new(Vec::new());
+    let _owner = OwnerScope::enter(0);
+    let registry = pin!(TaskRegistry::<()>::default());
+
+    let (runnable, mut handle) = unsafe {
+        spawn_local_unchecked::<_, _, _, TestWake, _>(
+            0,
+            0,
+            registry.as_ref(),
+            BorrowedYield {
+                yielded: false,
+                value: &local_value,
+                drops: &future_drops,
+            },
+            |t| local_sink.borrow_mut().push(t),
+            false,
+        )
+    };
+
+    assert!(runnable.run());
+    let next = local_sink.borrow_mut().pop().expect("task rescheduled");
+    assert!(!next.run());
+    assert_eq!(future_drops.get(), 1);
+    assert_eq!(poll_once(&mut handle), Poll::Ready(Some(&local_value)));
+    drop(handle);
 }

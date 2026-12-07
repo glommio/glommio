@@ -2867,13 +2867,18 @@ impl Model {
 
 /// The executor sources the model mirrors, read at compile time for the
 /// drift tripwire.
-const SOURCES: [(&str, &str); 4] = [
+const SOURCES: [(&str, &str); 6] = [
     ("mod.rs", include_str!("mod.rs")),
     ("context.rs", include_str!("context.rs")),
     ("multitask.rs", include_str!("multitask.rs")),
+    ("task/task_impl.rs", include_str!("../task/task_impl.rs")),
     (
         "glommio-core/src/task/raw.rs",
         glommio_core::__private::task::RAW_SOURCE,
+    ),
+    (
+        "glommio-core/src/task/task_impl.rs",
+        glommio_core::__private::task::TASK_IMPL_SOURCE,
     ),
 ];
 
@@ -2956,6 +2961,16 @@ const MIRRORED: &[(&str, &str, u64)] = &[
         "context.rs",
         "pub(super) fn forget_preempted(",
         0x0b92e177536eb2dd,
+    ),
+    (
+        "task/task_impl.rs",
+        "pub(crate) fn address(",
+        0x22eb5667003ea4f6,
+    ),
+    (
+        "glommio-core/src/task/task_impl.rs",
+        "pub fn address(",
+        0xcb0f3441b1f2703e,
     ),
 ];
 

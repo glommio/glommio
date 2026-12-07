@@ -9,7 +9,7 @@ use core::{
     mem::{self, ManuallyDrop},
 };
 
-use glommio_core::__private::task::spawn_local_with_hooks;
+use glommio_core::__private::task::spawn_local_with_hooks_unchecked;
 
 use crate::{
     dbg_context,
@@ -23,6 +23,17 @@ use crate::{
 ///
 /// When run, the task polls `future`. When woken up, it gets scheduled for
 /// running by the `schedule` function.
+///
+/// # Safety
+///
+/// Crate-internal callers (`multitask::Scheduler`) spawn both `'static` tasks
+/// (`glommio::spawn_local`, `glommio::spawn_local_into`) and non-`'static`
+/// tasks (`LocalExecutor::run`, `unsafe fn spawn_scoped_local`,
+/// `unsafe fn spawn_scoped_local_into`, and the pre-existing
+/// `LocalExecutor::spawn` signature retained unchanged here for 0-diff
+/// `public-api.txt` compatibility during Stage 1b; tightening
+/// `LocalExecutor::spawn` to `+ 'static` and separating safe/unchecked
+/// executor spawn paths is tracked as a dedicated follow-up).
 ///
 /// [`Task`]: struct.Task.html
 /// [`JoinHandle`]: struct.JoinHandle.html
@@ -38,14 +49,16 @@ where
     F: Future<Output = R>,
     S: Fn(Task),
 {
-    let (task, handle) = spawn_local_with_hooks::<F, R, _, LinuxTaskHooks, _>(
-        executor_id,
-        task_queue_index,
-        registry.as_core(),
-        future,
-        move |inner| schedule(Task::from_core(inner)),
-        latency_matters,
-    );
+    let (task, handle) = unsafe {
+        spawn_local_with_hooks_unchecked::<F, R, _, LinuxTaskHooks, _>(
+            executor_id,
+            task_queue_index,
+            registry.as_core(),
+            future,
+            move |inner| schedule(Task::from_core(inner)),
+            latency_matters,
+        )
+    };
 
     (Task::from_core(task), JoinHandle::from_core(handle))
 }
@@ -87,6 +100,8 @@ impl Task {
 
     /// Returns the task allocation's address without exposing pointer
     /// provenance.
+    ///
+    /// Modelled by the test-only `executor::window_model`: mirror changes there and rerun it.
     #[inline]
     pub(crate) fn address(&self) -> usize {
         self.inner.address()

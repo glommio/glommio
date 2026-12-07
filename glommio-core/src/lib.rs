@@ -93,7 +93,8 @@ pub mod __private {
 
     pub mod task {
         pub use crate::task::internal::{
-            spawn_local_with_hooks, task_meta_ptr, CompactHeader, TaskHooks, RAW_SOURCE,
+            spawn_local_with_hooks, spawn_local_with_hooks_unchecked, task_meta_ptr, CompactHeader,
+            TaskHooks, RAW_SOURCE, TASK_IMPL_SOURCE,
         };
     }
 }

@@ -83,7 +83,16 @@ pub use crate::task::{join_handle::JoinHandle, task_impl::Task};
 /// static vtable.
 pub(crate) struct LinuxTaskHooks;
 
-impl ForeignWake for LinuxTaskHooks {
+/// # Safety
+///
+/// `current_executor_id` reads thread-local executor identity (`LOCAL_EX`, or
+/// the thread-local test override `test_executor_id`), so it returns
+/// `Some(id)` exclusively on the single OS thread that owns executor `id`.
+/// `queue_foreign_wake` checks `notifier.accepts_foreign_wakes()` before
+/// calling `make_waker` at most once and queuing the resulting waker onto the
+/// target executor's foreign wake queue (which stops accepting before shutdown
+/// drains it).
+unsafe impl ForeignWake for LinuxTaskHooks {
     #[inline]
     fn current_executor_id() -> Option<usize> {
         #[cfg(test)]

@@ -38,7 +38,7 @@ mod utils;
 pub use crate::task::{
     join_handle::JoinHandle,
     registry::TaskRegistry,
-    task_impl::{spawn_local, Task},
+    task_impl::{spawn_local, spawn_local_unchecked, Task},
 };
 
 /// Cross-core wake bridge for tasks woken or dropped outside their owning
@@ -47,7 +47,27 @@ pub use crate::task::{
 /// Implementations are zero-sized marker types erased into each task's static
 /// vtable, so [`Task`] and [`JoinHandle`] carry no generic parameter for the
 /// wake backend.
-pub trait ForeignWake: 'static {
+///
+/// # Safety
+///
+/// Tasks are `!Send` and mutate non-atomic state, intrusive [`TaskRegistry`]
+/// links, `!Send` futures, outputs, and schedule closures whenever
+/// [`ForeignWake::current_executor_id`] matches the task's owning
+/// `executor_id`, even when invoked from a [`Waker`] (which is `Send + Sync`).
+///
+/// Implementors must uphold all of the following invariants:
+///
+/// 1. [`ForeignWake::current_executor_id`] must return `Some(executor_id)`
+///    **only** while executing on the single thread or core that owns executor
+///    `executor_id`, and never concurrently from another thread or core. Every
+///    other thread or core must observe `None` or a different executor ID.
+/// 2. [`ForeignWake::queue_foreign_wake`] must invoke `make_waker` at most
+///    once, and only while the target executor still exists and accepts
+///    foreign wakes.
+/// 3. [`ForeignWake::queue_foreign_wake`] must not synchronously drop a
+///    freshly created cleanup waker while continuing to accept foreign wakes
+///    for the same `executor_id`, as re-entering waker drop would recurse.
+pub unsafe trait ForeignWake: 'static {
     /// Returns the identifier of the executor currently executing on this core
     /// or thread, or `None` when no executor is active.
     fn current_executor_id() -> Option<usize>;
@@ -70,35 +90,14 @@ pub trait ForeignWake: 'static {
     );
 }
 
-/// A zero-sized [`ForeignWake`] backend for single-core or local-only
-/// executors that never forward cross-core wakes.
-///
-/// [`ForeignWake::current_executor_id`] always returns `Some(EXECUTOR_ID)`,
-/// so tasks spawned with `executor_id == EXECUTOR_ID` always execute the fast
-/// local wake and cleanup paths without global synchronization.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LocalOnlyWake<const EXECUTOR_ID: usize = 0>;
-
-impl<const EXECUTOR_ID: usize> ForeignWake for LocalOnlyWake<EXECUTOR_ID> {
-    #[inline]
-    fn current_executor_id() -> Option<usize> {
-        Some(EXECUTOR_ID)
-    }
-
-    #[inline]
-    fn queue_foreign_wake(
-        _executor_id: usize,
-        _latency_matters: bool,
-        _make_waker: impl FnOnce() -> Waker,
-    ) {
-    }
-}
-
 /// Zero-overhead [`internal::TaskHooks`] adapter used by the public
-/// [`spawn_local`].
+/// [`spawn_local`] and [`spawn_local_unchecked`].
 pub(crate) struct DefaultHooks<W>(PhantomData<fn() -> W>);
 
-impl<W: ForeignWake> ForeignWake for DefaultHooks<W> {
+/// # Safety
+/// Delegates directly to `W: ForeignWake`, which already upholds the
+/// [`ForeignWake`] safety contract.
+unsafe impl<W: ForeignWake> ForeignWake for DefaultHooks<W> {
     #[inline]
     fn current_executor_id() -> Option<usize> {
         W::current_executor_id()
@@ -127,7 +126,7 @@ impl<W: ForeignWake> internal::TaskHooks for DefaultHooks<W> {
 
 /// Private items consumed by sibling workspace crates such as `glommio`.
 pub(crate) mod internal {
-    pub use super::task_impl::spawn_local_with_hooks;
+    pub use super::task_impl::{spawn_local_with_hooks, spawn_local_with_hooks_unchecked};
     use super::{fmt, header::Header, ForeignWake};
 
     /// Internal lifecycle instrumentation hooks extending [`ForeignWake`].
@@ -165,6 +164,10 @@ pub(crate) mod internal {
     /// Raw source of `glommio-core/src/task/raw.rs` for the `window_model`
     /// drift tripwire.
     pub const RAW_SOURCE: &str = include_str!("raw.rs");
+
+    /// Raw source of `glommio-core/src/task/task_impl.rs` for the
+    /// `window_model` drift tripwire.
+    pub const TASK_IMPL_SOURCE: &str = include_str!("task_impl.rs");
 
     /// Returns a pointer to the inline [`TaskHooks::Meta`] stored inside the
     /// task allocation at `ptr`.

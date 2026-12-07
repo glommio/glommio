@@ -16,87 +16,16 @@ use pin_project::{pin_project, pinned_drop};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    fmt,
     future::Future,
     io,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
-/// Items going into the [`DeadlineQueue`] must implement this trait.
-///
-/// It allows the [`DeadlineQueue`] to understand the progress and expectations
-/// of processing this item
-///
-/// [`DeadlineQueue`]: struct.DeadlineQueue.html
-pub trait DeadlineSource {
-    /// What type is returned by the [`action`] method
-    ///
-    /// [`action`]: trait.DeadlineSource.html#tymethod.action
-    type Output;
-
-    /// Returns a [`Duration`] indicating when we would like this operation to
-    /// complete.
-    ///
-    /// It is calculated from the point of Queueing, not from the point in which
-    /// the operation starts. A zero duration means the item is due at once.
-    fn expected_duration(&self) -> Duration;
-
-    /// The action to execute. Usually your struct will implement an async
-    /// function that you want to see completed at a particular deadline,
-    /// and then the implementation of this would be:
-    ///
-    /// ```ignore
-    /// fn action(&self) -> Pin<Box<dyn Future<Output = io::Result<Duration>> + 'static>> {
-    ///    Box::pin(self.my_action())
-    /// }
-    /// ```
-    fn action(self: Rc<Self>) -> Pin<Box<dyn Future<Output = Self::Output> + 'static>>;
-
-    /// The total amount of units to be processed.
-    ///
-    /// This could be anything you want:
-    /// * If you are flushing a file, this could indicate the size in bytes of
-    ///   the buffer
-    /// * If you are scanning an array, this could be the number of elements.
-    ///
-    /// As long as this quantity is consistent with [`processed_units`] the
-    /// controllers should work.
-    ///
-    /// This need not be static. On the contrary: as you are filling a new
-    /// buffer you can already add it to the queue and increase its total
-    /// units as the buffer is written to. This can lead to smoother
-    /// operation as opposed to just adding a lot of units at once.
-    ///
-    /// [`processed_units`]: trait.DeadlineSource.html#tymethod.processed_units
-    fn total_units(&self) -> u64;
-
-    /// The amount of units that were already processed.
-    ///
-    /// The units should match the quantities specified in [`total_units`].
-    /// The more often the system is made aware of processed units, the smoother
-    /// the controller will be.
-    ///
-    /// For example, you can buffer all updates and just inform that
-    /// processed_units == total_units at the end of the process, but then
-    /// the controller would be a step function.
-    ///
-    /// [`total_units`]: trait.DeadlineSource.html#tymethod.total_units
-    fn processed_units(&self) -> u64;
-}
-
-impl<T> fmt::Debug for dyn DeadlineSource<Output = T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "DeadlineSource processed {} out of {}",
-            self.processed_units(),
-            self.total_units()
-        )
-    }
-}
+#[doc(inline)]
+pub use glommio_core::controllers::DeadlineSource;
 
 #[derive(Debug)]
 /// Allows the priority of the [`DeadlineQueue`] to be temporarily bumped.
@@ -176,35 +105,56 @@ impl<'a, T> Future for SendTurnWaiter<'a, T> {
         let this = self.project();
         debug_assert!(!*this.acquired, "SendTurnWaiter polled after completion");
         let node = this.node.as_ref();
-        let mut gate = this.queue.send_gate.borrow_mut();
 
-        if node.take_woken() {
-            debug_assert!(gate.locked, "direct handoff must keep send gate locked");
-            debug_assert!(!node.is_parked());
-            *this.acquired = true;
-            return Poll::Ready(SendTurnGuard {
-                queue: this.queue,
-                id: *this.id,
-                sent: false,
-            });
+        let mut prepared: Option<Waker> = None;
+        loop {
+            let mut gate = this.queue.send_gate.borrow_mut();
+
+            if node.take_woken() {
+                debug_assert!(gate.locked, "direct handoff must keep send gate locked");
+                debug_assert!(!node.is_parked());
+                *this.acquired = true;
+                drop(gate);
+                let guard = SendTurnGuard {
+                    queue: this.queue,
+                    id: *this.id,
+                    sent: false,
+                };
+                drop(prepared);
+                return Poll::Ready(guard);
+            }
+
+            if !gate.locked {
+                debug_assert!(gate.waiters.is_empty());
+                debug_assert!(!node.is_parked());
+                gate.locked = true;
+                *this.acquired = true;
+                drop(gate);
+                let guard = SendTurnGuard {
+                    queue: this.queue,
+                    id: *this.id,
+                    sent: false,
+                };
+                drop(prepared);
+                return Poll::Ready(guard);
+            }
+
+            if let Some(waker) = prepared.take() {
+                let displaced = gate.waiters.park_with(node, waker);
+                drop(gate);
+                drop(displaced);
+                return Poll::Pending;
+            }
+            if !node.is_parked() {
+                let displaced = gate.waiters.park_with(node, Waker::noop().clone());
+                debug_assert!(displaced.is_none());
+            }
+            if node.will_wake(cx.waker()) {
+                return Poll::Pending;
+            }
+            drop(gate);
+            prepared = Some(cx.waker().clone());
         }
-
-        if !gate.locked {
-            debug_assert!(gate.waiters.is_empty());
-            debug_assert!(!node.is_parked());
-            gate.locked = true;
-            *this.acquired = true;
-            return Poll::Ready(SendTurnGuard {
-                queue: this.queue,
-                id: *this.id,
-                sent: false,
-            });
-        }
-
-        let displaced = gate.waiters.park(node, cx.waker());
-        drop(gate);
-        drop(displaced);
-        Poll::Pending
     }
 }
 
@@ -1845,6 +1795,169 @@ mod test {
             assert!(shares_second > shares_first);
             tq.await;
             tq2.await;
+        });
+    }
+
+    /// Regression test: if B's `Waker::clone` reentrantly calls `push_work` for
+    /// C while the send gate is locked, B must still retain its earlier FIFO
+    /// send-turn position ahead of C so actions execute in admission order.
+    #[test]
+    fn push_work_preserves_admission_order_across_reentrant_waker_clone() {
+        test_executor!(async move {
+            let queue = Rc::new(DeadlineQueue::<u32>::new(
+                "fifo-reentrant-clone",
+                Duration::from_millis(250),
+            ));
+            let started = Rc::new(RefCell::new(Vec::new()));
+
+            let (item1, tx1) = Controlled::gated(1, Duration::from_secs(10), started.clone());
+            let first = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item1).await
+            }})
+            .detach();
+            yield_until(|| started.borrow().as_slice() == [1]).await;
+
+            let (item2, tx2) = Controlled::gated(2, Duration::from_secs(20), started.clone());
+            let second = crate::spawn_local(enclose! { (queue) async move {
+                queue.push_work(item2).await
+            }})
+            .detach();
+            yield_until(|| queue.sender.is_full()).await;
+
+            let item_a = Controlled::immediate(3, Duration::from_secs(30), started.clone());
+            let qa = queue.clone();
+            let mut fut_a = Box::pin(async move { qa.push_work(item_a).await });
+            let wakes_a = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let waker_a = std::task::Waker::from(wakes_a.clone());
+            let mut cx_a = std::task::Context::from_waker(&waker_a);
+            assert!(fut_a.as_mut().poll(&mut cx_a).is_pending());
+
+            let item_b = Controlled::immediate(4, Duration::from_secs(40), started.clone());
+            let qb = queue.clone();
+            let mut fut_b = Box::pin(async move { qb.push_work(item_b).await });
+
+            type PushFut = Pin<Box<dyn Future<Output = io::Result<u32>>>>;
+
+            std::thread_local! {
+                static ON_CLONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+            }
+
+            /// Clones the thread-safe `Arc<WakeCounter>` waker data and runs
+            /// the scoped thread-local reentrant clone hook once on the test
+            /// thread. If the hook panics after incrementing the strong count,
+            /// that extra count leaks harmlessly without risking use-after-free.
+            ///
+            /// # Safety
+            /// `ptr` must originate from `Arc::into_raw` for `WakeCounter` and
+            /// remain valid while any cloned `RawWaker` is live.
+            unsafe fn raw_clone(ptr: *const ()) -> std::task::RawWaker {
+                let counter = ptr as *const WakeCounter;
+                std::sync::Arc::increment_strong_count(counter);
+                let hook = ON_CLONE
+                    .try_with(|slot| slot.borrow_mut().take())
+                    .ok()
+                    .flatten();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                std::task::RawWaker::new(ptr, &VTABLE)
+            }
+
+            /// Consumes one `Arc<WakeCounter>` reference and records a wake.
+            ///
+            /// # Safety
+            /// `ptr` must transfer ownership of one strong `Arc<WakeCounter>`
+            /// reference created by `Arc::into_raw` or `raw_clone`.
+            unsafe fn raw_wake(ptr: *const ()) {
+                let counter = std::sync::Arc::from_raw(ptr as *const WakeCounter);
+                counter.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            /// Records a wake without consuming the `Arc<WakeCounter>` reference.
+            ///
+            /// # Safety
+            /// `ptr` must point to a live `WakeCounter` managed by `Arc`.
+            unsafe fn raw_wake_by_ref(ptr: *const ()) {
+                let counter = &*(ptr as *const WakeCounter);
+                counter.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            /// Releases one `Arc<WakeCounter>` reference on waker drop.
+            ///
+            /// # Safety
+            /// `ptr` must transfer ownership of one strong `Arc<WakeCounter>`
+            /// reference created by `Arc::into_raw` or `raw_clone`.
+            unsafe fn raw_drop(ptr: *const ()) {
+                drop(std::sync::Arc::from_raw(ptr as *const WakeCounter));
+            }
+
+            static VTABLE: std::task::RawWakerVTable =
+                std::task::RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+
+            /// Builds a thread-safe `Waker` backed by `Arc<WakeCounter>` whose
+            /// `clone` triggers the scoped thread-local `ON_CLONE` hook.
+            ///
+            /// # Safety
+            /// `VTABLE` satisfies `RawWakerVTable`'s thread-safety and
+            /// reference-counting contracts via `Arc<WakeCounter>` and
+            /// `thread_local!`.
+            fn make_waker(counter: std::sync::Arc<WakeCounter>) -> std::task::Waker {
+                unsafe {
+                    std::task::Waker::from_raw(std::task::RawWaker::new(
+                        std::sync::Arc::into_raw(counter).cast(),
+                        &VTABLE,
+                    ))
+                }
+            }
+
+            let _clear = scopeguard::guard((), |()| {
+                let _ = ON_CLONE.try_with(|slot| slot.borrow_mut().take());
+            });
+
+            let wakes_b = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let wakes_c = std::sync::Arc::new(WakeCounter(std::sync::atomic::AtomicUsize::new(0)));
+            let fut_c_slot: Rc<RefCell<Option<PushFut>>> = Rc::new(RefCell::new(None));
+            {
+                let q = queue.clone();
+                let started_c = started.clone();
+                let slot_c = fut_c_slot.clone();
+                let wakes_c = wakes_c.clone();
+                ON_CLONE.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        let item_c = Controlled::immediate(5, Duration::from_secs(50), started_c);
+                        let mut fut_c: PushFut = Box::pin(async move { q.push_work(item_c).await });
+                        let waker_c = std::task::Waker::from(wakes_c);
+                        let mut cx_c = std::task::Context::from_waker(&waker_c);
+                        assert!(fut_c.as_mut().poll(&mut cx_c).is_pending());
+                        *slot_c.borrow_mut() = Some(fut_c);
+                    }));
+                });
+            }
+            let waker_b = make_waker(wakes_b.clone());
+            let mut cx_b = std::task::Context::from_waker(&waker_b);
+            assert!(fut_b.as_mut().poll(&mut cx_b).is_pending());
+            let fut_c = fut_c_slot
+                .borrow_mut()
+                .take()
+                .expect("B's Waker::clone must have polled C");
+
+            tx1.try_send(()).unwrap();
+            tx2.try_send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), 1);
+            assert_eq!(second.await.unwrap().unwrap(), 2);
+
+            let task_a = crate::spawn_local(async move { fut_a.await.unwrap() }).detach();
+            let task_b = crate::spawn_local(async move { fut_b.await.unwrap() }).detach();
+            let task_c = crate::spawn_local(async move { fut_c.await.unwrap() }).detach();
+
+            assert_eq!(task_a.await.unwrap(), 3);
+            assert_eq!(task_b.await.unwrap(), 4);
+            assert_eq!(task_c.await.unwrap(), 5);
+            assert_eq!(
+                *started.borrow(),
+                vec![1, 2, 3, 4, 5],
+                "items must execute in strict FIFO admission order"
+            );
         });
     }
 }

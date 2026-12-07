@@ -6,7 +6,9 @@
 //!
 use crate::{
     channels::{
-        spsc_queue::{make, BufferHalf, Consumer, Producer},
+        spsc_queue::{
+            make, BufferHalf, Consumer, ConsumerInternalExt, Producer, ProducerInternalExt,
+        },
         TryRecvError,
     },
     enclose,
@@ -208,6 +210,12 @@ impl<T: 'static + Send + Sized> SharedSender<T> {
     /// Dropping the returned future before it completes disconnects this
     /// sender, as dropping it unconnected would.
     ///
+    /// # Safety
+    ///
+    /// Internally clones the SPSC producer handle for `Connector`, which only
+    /// inspects connection metadata (`peer_id`, `disconnect_peer`) and never
+    /// pushes; no push can happen until `connect` returns `ConnectedSender`.
+    ///
     /// [`ConnectedSender`]: struct.ConnectedSender.html
     pub async fn connect(mut self) -> ConnectedSender<T> {
         let state = self.state.clone().unwrap();
@@ -225,12 +233,8 @@ impl<T: 'static + Send + Sized> SharedSender<T> {
             Rc::new(enclose! {(state) move || state.buffer.peer_id() != 0});
         let reactor = Rc::downgrade(&reactor);
         let registration = unregister_on_drop(reactor.clone(), id);
-        let peer = Connector::new(
-            id,
-            state.buffer.clone_internal(),
-            peer_connected,
-            reactor.clone(),
-        );
+        let cloned_producer = unsafe { state.buffer.clone_internal() };
+        let peer = Connector::new(id, cloned_producer, peer_connected, reactor.clone());
         let notifier = peer.await;
         ScopeGuard::into_inner(registration);
         self.state = None;
@@ -274,6 +278,12 @@ impl<T: Send + Sized> ConnectedSender<T> {
     /// receiver.join().unwrap();
     /// ```
     ///
+    /// # Safety
+    ///
+    /// Internally pushes onto the SPSC ring via `try_push_shared`. This is
+    /// sound because `ConnectedSender` is `!Send` and `!Sync`, guaranteeing
+    /// exclusive single-thread access to the producer half of the buffer.
+    ///
     /// [`BrokenPipe`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.BrokenPipe
     /// [`WouldBlock`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.WouldBlock
     /// [`Other`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html#variant.Other
@@ -294,19 +304,18 @@ impl<T: Send + Sized> ConnectedSender<T> {
         // automatically cause the receiver / consumer to drop)
         // (3) `Self::try_send` is used by async `Self::send`, which will not
         // unblock correctly if the channel was closed in another task
-        if self.state.buffer.consumer_disconnected()
-            || self.state.buffer.buffer.producer_disconnected()
-        {
+        if self.state.buffer.consumer_disconnected() || self.state.buffer.producer_disconnected() {
             return Err(GlommioError::Closed(ResourceType::Channel(item)));
         }
-        match self.state.buffer.buffer.try_push(item) {
+        let pushed = unsafe { self.state.buffer.try_push_shared(item) };
+        match pushed {
             None => {
                 self.notifier.notify(false);
                 Ok(())
             }
             Some(item) => {
                 let res = if self.state.buffer.consumer_disconnected()
-                    || self.state.buffer.buffer.producer_disconnected()
+                    || self.state.buffer.producer_disconnected()
                 {
                     GlommioError::Closed(ResourceType::Channel(item))
                 } else {
@@ -393,6 +402,12 @@ impl<T: 'static + Send + Sized> SharedReceiver<T> {
     /// Dropping the returned future before it completes disconnects this
     /// receiver, as dropping it unconnected would.
     ///
+    /// # Safety
+    ///
+    /// Internally clones the SPSC consumer handle for `Connector`, which only
+    /// inspects connection metadata (`peer_id`, `disconnect_peer`) and never
+    /// pops; no pop can happen until `connect` returns `ConnectedReceiver`.
+    ///
     /// [`ConnectedReceiver`]: struct.ConnectedReceiver.html
     pub async fn connect(mut self) -> ConnectedReceiver<T> {
         let reactor = crate::executor().reactor();
@@ -410,12 +425,8 @@ impl<T: 'static + Send + Sized> SharedReceiver<T> {
             Rc::new(enclose! {(state) move || state.buffer.peer_id() != 0});
         let reactor = Rc::downgrade(&reactor);
         let registration = unregister_on_drop(reactor.clone(), id);
-        let peer = Connector::new(
-            id,
-            state.buffer.clone_internal(),
-            peer_connected,
-            reactor.clone(),
-        );
+        let cloned_consumer = unsafe { state.buffer.clone_internal() };
+        let peer = Connector::new(id, cloned_consumer, peer_connected, reactor.clone());
         let notifier = peer.await;
         ScopeGuard::into_inner(registration);
         self.state = None;
@@ -511,11 +522,17 @@ impl<T: Send + Sized> ConnectedReceiver<T> {
     /// consumer.join().unwrap();
     /// ```
     ///
+    /// # Safety
+    ///
+    /// `ConnectedReceiver` is `!Send` and `!Sync` (holds `Weak<Reactor>`), and
+    /// `try_pop_shared` never yields or re-enters `try_pop`, so the owning
+    /// single-threaded executor has exclusive consumer access.
+    ///
     /// [`recv`]: Self::recv
     pub fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
         let buffer = &self.state.buffer;
         let item = pop_or_closed(
-            || buffer.buffer.try_pop(),
+            || unsafe { buffer.try_pop_shared() },
             || buffer.producer_disconnected(),
         )?;
         self.notifier.notify(false);
@@ -1612,10 +1629,11 @@ mod test {
     fn a_last_item_pushed_as_the_producer_leaves_is_not_reported_closed() {
         let (producer, consumer) = make::<u32>(1);
         let producer = std::cell::RefCell::new(producer);
+        let consumer = std::cell::RefCell::new(consumer);
         let raced = std::cell::Cell::new(false);
         let received = pop_or_closed(
             || {
-                let item = consumer.buffer.try_pop();
+                let item = consumer.borrow_mut().try_pop();
                 if !raced.replace(true) {
                     let mut producer = producer.borrow_mut();
                     assert!(producer.try_push(7).is_none());
@@ -1623,7 +1641,7 @@ mod test {
                 }
                 item
             },
-            || consumer.producer_disconnected(),
+            || consumer.borrow().producer_disconnected(),
         );
         assert_eq!(received, Ok(7));
     }

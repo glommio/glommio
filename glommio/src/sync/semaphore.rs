@@ -3,139 +3,10 @@
 //!
 //! This product includes software developed at [Datadog](https://www.datadoghq.com/). Copyright 2020 Datadog, Inc.
 //!
-use crate::{
-    error::{GlommioError, ResourceType},
-    sync::wait_queue::{wake_all, Pick, WaitNode, WaitQueue, Wakers},
-};
-use std::{
-    cell::RefCell,
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-};
-
-use pin_project::{pin_project, pinned_drop};
+use crate::error::GlommioError;
 use std::rc::Rc;
 
 type Result<T> = crate::error::Result<T, ()>;
-
-/// A future waiting for units. Its node carries how many it waits for.
-#[pin_project(PinnedDrop)]
-#[derive(Debug)]
-struct Waiter<'a> {
-    #[pin]
-    node: WaitNode<u64>,
-    semaphore: &'a Semaphore,
-}
-
-impl<'a> Waiter<'a> {
-    fn new(units: u64, semaphore: &'a Semaphore) -> Waiter<'a> {
-        Waiter {
-            node: WaitNode::new(units),
-            semaphore,
-        }
-    }
-}
-
-#[pinned_drop]
-impl PinnedDrop for Waiter<'_> {
-    /// A waiter that was woken and goes without taking its units passes the
-    /// wakeup on. One still waiting leaves the queue: a waiter only ever
-    /// parks in its own semaphore's queue.
-    fn drop(self: Pin<&mut Self>) {
-        let this = self.project();
-        if this.node.is_woken() {
-            process_wakes(this.semaphore, 0);
-        } else if this.node.is_parked() {
-            let mut state = this.semaphore.state.borrow_mut();
-            unsafe { state.waiters.cancel(this.node.as_ref()) };
-        }
-    }
-}
-
-impl Future for Waiter<'_> {
-    type Output = Result<()>;
-
-    /// A waiter only ever parks in its own semaphore's queue, which is what
-    /// taking it out of that queue relies on.
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        let node = this.node.as_ref();
-        let mut sem_state = this.semaphore.state.borrow_mut();
-
-        let was_woken = node.take_woken();
-        match sem_state.try_acquire(*node.tag()) {
-            Err(x) => {
-                unsafe { sem_state.waiters.cancel(node) };
-                Poll::Ready(Err(x))
-            }
-            Ok(true) => {
-                unsafe { sem_state.waiters.cancel(node) };
-                Poll::Ready(Ok(()))
-            }
-            Ok(false) => {
-                let displaced = sem_state.waiters.park(node, cx.waker());
-                drop(sem_state);
-                drop(displaced);
-                if was_woken {
-                    process_wakes(this.semaphore, 0);
-                }
-                Poll::Pending
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct SemaphoreState {
-    avail: u64,
-    closed: bool,
-    waiters: WaitQueue<u64>,
-}
-
-impl SemaphoreState {
-    fn new(avail: u64) -> Self {
-        SemaphoreState {
-            avail,
-            closed: false,
-            waiters: WaitQueue::new(),
-        }
-    }
-
-    fn available(&self) -> u64 {
-        self.avail
-    }
-
-    fn try_acquire(&mut self, units: u64) -> Result<bool> {
-        if self.closed {
-            return Err(GlommioError::Closed(ResourceType::Semaphore {
-                requested: units,
-                available: self.avail,
-            }));
-        }
-
-        if self.avail >= units {
-            self.avail -= units;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Unlinks every waiter and returns their wakers, to be woken once the
-    /// state is no longer borrowed.
-    #[must_use = "the waiters are unlinked but not woken until these are called"]
-    fn close(&mut self) -> Wakers {
-        self.closed = true;
-
-        let mut wakers = Wakers::new();
-        self.waiters.dismiss_all(&mut wakers);
-        wakers
-    }
-
-    fn signal(&mut self, units: u64) {
-        self.avail += units;
-    }
-}
 
 /// The permit is A RAII-friendly way to acquire semaphore resources.
 ///
@@ -145,8 +16,7 @@ impl SemaphoreState {
 #[must_use = "units are only held while the permit is alive. If unused then semaphore will \
               immediately release units"]
 pub struct Permit<'a> {
-    units: u64,
-    sem: &'a Semaphore,
+    _inner: glommio_core::sync::Permit<'a>,
 }
 
 /// The static permit is A RAII-friendly way to acquire semaphore resources in
@@ -162,12 +32,6 @@ pub struct StaticPermit {
     sem: Rc<Semaphore>,
 }
 
-impl<'a> Permit<'a> {
-    fn new(units: u64, sem: &'a Semaphore) -> Permit<'a> {
-        Permit { units, sem }
-    }
-}
-
 impl StaticPermit {
     fn new(units: u64, sem: Rc<Semaphore>) -> StaticPermit {
         StaticPermit { units, sem }
@@ -179,51 +43,17 @@ impl StaticPermit {
     }
 }
 
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        process_wakes(self.sem, self.units);
-    }
-}
-
 impl Drop for StaticPermit {
     fn drop(&mut self) {
-        process_wakes(&self.sem, self.units);
+        self.sem.signal(self.units);
     }
-}
-
-/// Wakes the waiters the available units can satisfy, front to back. Each is
-/// unlinked before any is woken, and woken only once the state is no longer
-/// borrowed, so a waker can neither leave its waiter linked nor find the
-/// semaphore borrowed.
-fn process_wakes(sem: &Semaphore, units: u64) {
-    let mut wakers = Wakers::new();
-    {
-        let mut state = sem.state.borrow_mut();
-        state.signal(units);
-
-        let mut available_units = state.avail;
-        state.waiters.wake_while(
-            |&units| {
-                if available_units == 0 {
-                    Pick::Stop
-                } else if units <= available_units {
-                    available_units -= units;
-                    Pick::Wake
-                } else {
-                    Pick::Skip
-                }
-            },
-            &mut wakers,
-        );
-    }
-    wake_all(wakers);
 }
 
 /// An implementation of semaphore that doesn't use helper threads,
 /// condition variables, and is friendly to single-threaded execution.
 #[derive(Debug)]
 pub struct Semaphore {
-    state: RefCell<SemaphoreState>,
+    inner: glommio_core::sync::Semaphore,
 }
 
 impl Semaphore {
@@ -238,7 +68,7 @@ impl Semaphore {
     /// ```
     pub fn new(avail: u64) -> Semaphore {
         Semaphore {
-            state: RefCell::new(SemaphoreState::new(avail)),
+            inner: glommio_core::sync::Semaphore::new(avail),
         }
     }
 
@@ -253,7 +83,7 @@ impl Semaphore {
     /// assert_eq!(sem.available(), 1);
     /// ```
     pub fn available(&self) -> u64 {
-        self.state.borrow().available()
+        self.inner.available()
     }
 
     /// Suspends until a permit can be acquired with the specified amount of
@@ -287,8 +117,11 @@ impl Semaphore {
     ///
     /// [`acquire_static_permit`]: Semaphore::acquire_static_permit
     pub async fn acquire_permit(&self, units: u64) -> Result<Permit<'_>> {
-        self.acquire(units).await?;
-        Ok(Permit::new(units, self))
+        self.inner
+            .acquire_permit(units)
+            .await
+            .map(|_inner| Permit { _inner })
+            .map_err(GlommioError::from_semaphore)
     }
 
     /// Suspends until a permit can be acquired with the specified amount of
@@ -351,17 +184,10 @@ impl Semaphore {
     /// });
     /// ```
     pub async fn acquire(&self, units: u64) -> Result<()> {
-        let waiter = {
-            let mut state = self.state.borrow_mut();
-            // Try acquiring first without paying the price to construct a waker.
-            // If that fails then we construct a waker and wait on it.
-            if state.waiters.is_empty() && state.try_acquire(units)? {
-                return Ok(());
-            }
-            Waiter::new(units, self)
-        };
-
-        waiter.await
+        self.inner
+            .acquire(units)
+            .await
+            .map_err(GlommioError::from_semaphore)
     }
 
     /// Acquires the given number of units, if they are available, and
@@ -398,13 +224,9 @@ impl Semaphore {
     ///
     /// [`try_acquire_permit`]: Semaphore::try_acquire_permit
     pub fn try_acquire(&self, units: u64) -> Result<bool> {
-        let mut state = self.state.borrow_mut();
-
-        if state.waiters.is_empty() && state.try_acquire(units)? {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.inner
+            .try_acquire(units)
+            .map_err(GlommioError::from_semaphore)
     }
 
     /// Acquires the given number of units, if they are available, and
@@ -446,15 +268,10 @@ impl Semaphore {
     /// [`Permit`]: Permit
     /// [`try_acquire_static_permit`]: Semaphore::try_acquire_static_permit
     pub fn try_acquire_permit(&self, units: u64) -> Result<Permit<'_>> {
-        let mut state = self.state.borrow_mut();
-
-        if state.waiters.is_empty() && state.try_acquire(units)? {
-            return Ok(Permit::new(units, self));
-        }
-        Err(GlommioError::WouldBlock(ResourceType::Semaphore {
-            requested: units,
-            available: state.available(),
-        }))
+        self.inner
+            .try_acquire_permit(units)
+            .map(|_inner| Permit { _inner })
+            .map_err(GlommioError::from_semaphore)
     }
 
     /// Acquires the given number of units, if they are available, and
@@ -498,15 +315,12 @@ impl Semaphore {
     /// [`StaticPermit`]: StaticPermit
     /// [`try_acquire_permit`]: Semaphore::try_acquire_permit
     pub fn try_acquire_static_permit(self: &Rc<Self>, units: u64) -> Result<StaticPermit> {
-        let mut state = self.state.borrow_mut();
-
-        if state.waiters.is_empty() && state.try_acquire(units)? {
-            return Ok(StaticPermit::new(units, self.clone()));
-        }
-        Err(GlommioError::WouldBlock(ResourceType::Semaphore {
-            requested: units,
-            available: state.available(),
-        }))
+        let permit = self
+            .inner
+            .try_acquire_permit(units)
+            .map_err(GlommioError::from_semaphore)?;
+        std::mem::forget(permit);
+        Ok(StaticPermit::new(units, self.clone()))
     }
 
     /// Signals the semaphore to release the specified amount of units.
@@ -530,7 +344,7 @@ impl Semaphore {
     /// });
     /// ```
     pub fn signal(&self, units: u64) {
-        process_wakes(self, units);
+        self.inner.signal(units);
     }
 
     /// Closes the semaphore
@@ -555,8 +369,7 @@ impl Semaphore {
     /// });
     /// ```
     pub fn close(&self) {
-        let wakers = self.state.borrow_mut().close();
-        wake_all(wakers);
+        self.inner.close();
     }
 
     /// Whether the semaphore has been closed, by [`close`] or by
@@ -575,13 +388,7 @@ impl Semaphore {
     /// ```
     /// [`close`]: Semaphore::close
     pub fn is_closed(&self) -> bool {
-        self.state.borrow().closed
-    }
-}
-
-impl Drop for Semaphore {
-    fn drop(&mut self) {
-        assert!(self.state.borrow().waiters.is_empty());
+        self.inner.is_closed()
     }
 }
 
@@ -591,18 +398,20 @@ mod test {
     use crate::{
         enclose,
         timer::{sleep, Timer},
-        LocalExecutor,
+        LocalExecutor, ResourceType,
     };
 
     use futures_lite::future::or;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
+        future::Future,
+        pin::Pin,
         rc::Rc,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
-        task::{Wake, Waker},
+        task::{Context, Poll, Wake, Waker},
         time::{Duration, Instant},
     };
 
@@ -860,7 +669,8 @@ mod test {
                     Timer::new(Duration::from_micros(100)).await;
                 }
 
-                let waiters_count = semaphore_c.state.borrow().waiters.tags().count();
+                let waiters_count =
+                    glommio_core::__private::sync::semaphore_waiters_count(&semaphore_c.inner);
 
                 assert_eq!(1, waiters_count);
 
@@ -1038,8 +848,9 @@ mod test {
         let signalled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sem.signal(1)));
         assert!(signalled.is_err());
         drop(waiter);
-        assert!(
-            sem.state.borrow().waiters.is_empty(),
+        assert_eq!(
+            glommio_core::__private::sync::semaphore_waiters_count(&sem.inner),
+            0,
             "a dropped waiter is still linked"
         );
     }

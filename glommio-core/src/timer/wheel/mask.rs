@@ -7,6 +7,8 @@
 //! sleep, so it is searched a word at a time rather than a bit at a time: an
 //! empty 256-slot level answers in four iterations instead of 256.
 
+use alloc::{boxed::Box, vec};
+
 #[derive(Debug, Clone)]
 pub(crate) struct SlotMask {
     words: Box<[u64]>,

@@ -1,0 +1,28 @@
+[package]
+authors = [
+  "DataDog <info@datadoghq.com>",
+  "Glauber Costa <glommer@gmail.com>",
+  "Hippolyte Barraud <hippolyte.barraud@datadoghq.com>",
+]
+categories = ["asynchronous", "concurrency", "no-std"]
+description = "OS-agnostic no_std + alloc cooperative thread-per-core runtime core for Glommio (unstable 0.x API)."
+edition = "2021"
+homepage = "https://github.com/glommio/glommio"
+keywords = ["async", "no_std", "runtime", "rust", "thread-per-core"]
+license = "Apache-2.0 OR MIT"
+name = "glommio-core"
+repository = "https://github.com/glommio/glommio"
+rust-version = "1.92"
+version.workspace = true
+
+[features]
+default = []
+std = ["futures-lite/std", "scopeguard/use_std"]
+
+[dependencies]
+futures-lite = { version = "2.6", default-features = false, features = ["alloc"] }
+intrusive-collections = { version = "0.10", default-features = false, features = ["alloc"] }
+pin-project = "1.1"
+pin-project-lite = "0.2"
+scopeguard = { version = "1.2", default-features = false }
+smallvec = { version = "1.15", features = ["union"] }

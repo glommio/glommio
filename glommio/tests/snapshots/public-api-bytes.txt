@@ -1,9 +1,17 @@
 pub mod glommio
+pub use glommio::ByteSliceExt
+pub use glommio::ByteSliceMutExt
+pub use glommio::ExecutorErrorKind
+pub use glommio::QueueErrorKind
+pub use glommio::ResourceType
+pub use glommio::Shares
+pub use glommio::SharesManager
 pub use glommio::defer
 pub use glommio::enclose
 pub use glommio::main
 pub use glommio::test
 pub mod glommio::channels
+pub use glommio::channels::TryRecvError
 pub mod glommio::channels::channel_mesh
 pub enum glommio::channels::channel_mesh::Role
 pub glommio::channels::channel_mesh::Role::Both
@@ -319,11 +327,9 @@ pub struct glommio::channels::local_channel::LocalReceiver<T>
 impl<T> glommio::channels::local_channel::LocalReceiver<T>
 pub async fn glommio::channels::local_channel::LocalReceiver<T>::recv(&self) -> core::option::Option<T>
 pub fn glommio::channels::local_channel::LocalReceiver<T>::stream(&self) -> impl futures_core::stream::Stream<Item = T> + '_
-pub fn glommio::channels::local_channel::LocalReceiver<T>::try_recv(&self) -> core::result::Result<T, glommio::channels::TryRecvError>
+pub fn glommio::channels::local_channel::LocalReceiver<T>::try_recv(&self) -> core::result::Result<T, glommio_core::channels::TryRecvError>
 impl<T: core::fmt::Debug> core::fmt::Debug for glommio::channels::local_channel::LocalReceiver<T>
 pub fn glommio::channels::local_channel::LocalReceiver<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::ops::drop::Drop for glommio::channels::local_channel::LocalReceiver<T>
-pub fn glommio::channels::local_channel::LocalReceiver<T>::drop(&mut self)
 impl<T> core::marker::Freeze for glommio::channels::local_channel::LocalReceiver<T>
 impl<T> !core::marker::Send for glommio::channels::local_channel::LocalReceiver<T>
 impl<T> !core::marker::Sync for glommio::channels::local_channel::LocalReceiver<T>
@@ -367,8 +373,6 @@ pub async fn glommio::channels::local_channel::LocalSender<T>::send(&self, item:
 pub fn glommio::channels::local_channel::LocalSender<T>::try_send(&self, item: T) -> core::result::Result<(), glommio::GlommioError<T>>
 impl<T: core::fmt::Debug> core::fmt::Debug for glommio::channels::local_channel::LocalSender<T>
 pub fn glommio::channels::local_channel::LocalSender<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::ops::drop::Drop for glommio::channels::local_channel::LocalSender<T>
-pub fn glommio::channels::local_channel::LocalSender<T>::drop(&mut self)
 impl<T> core::marker::Freeze for glommio::channels::local_channel::LocalSender<T>
 impl<T> !core::marker::Send for glommio::channels::local_channel::LocalSender<T>
 impl<T> !core::marker::Sync for glommio::channels::local_channel::LocalSender<T>
@@ -461,7 +465,7 @@ pub mod glommio::channels::shared_channel
 pub struct glommio::channels::shared_channel::ConnectedReceiver<T: core::marker::Send + core::marker::Sized>
 impl<T: core::marker::Send + core::marker::Sized> glommio::channels::shared_channel::ConnectedReceiver<T>
 pub async fn glommio::channels::shared_channel::ConnectedReceiver<T>::recv(&self) -> core::option::Option<T>
-pub fn glommio::channels::shared_channel::ConnectedReceiver<T>::try_recv(&self) -> core::result::Result<T, glommio::channels::TryRecvError>
+pub fn glommio::channels::shared_channel::ConnectedReceiver<T>::try_recv(&self) -> core::result::Result<T, glommio_core::channels::TryRecvError>
 impl<T: core::marker::Send + core::marker::Sized> core::fmt::Debug for glommio::channels::shared_channel::ConnectedReceiver<T>
 pub fn glommio::channels::shared_channel::ConnectedReceiver<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<T: core::marker::Send + core::marker::Sized> core::ops::drop::Drop for glommio::channels::shared_channel::ConnectedReceiver<T>
@@ -639,212 +643,20 @@ impl<T> tracing::instrument::WithSubscriber for glommio::channels::shared_channe
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::channels::shared_channel::SharedSender<T> where T: ?core::marker::Sized
 pub fn glommio::channels::shared_channel::new_bounded<T: core::marker::Send + core::marker::Sized>(size: usize) -> (glommio::channels::shared_channel::SharedSender<T>, glommio::channels::shared_channel::SharedReceiver<T>)
 pub mod glommio::channels::spsc_queue
-pub struct glommio::channels::spsc_queue::Consumer<T>
-impl<T> glommio::channels::spsc_queue::Consumer<T>
-pub fn glommio::channels::spsc_queue::Consumer<T>::disconnect(&self) -> bool
-pub fn glommio::channels::spsc_queue::Consumer<T>::producer_disconnected(&self) -> bool
-pub fn glommio::channels::spsc_queue::Consumer<T>::try_pop(&mut self) -> core::option::Option<T>
-impl<T> core::fmt::Debug for glommio::channels::spsc_queue::Consumer<T>
-pub fn glommio::channels::spsc_queue::Consumer<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::marker::Freeze for glommio::channels::spsc_queue::Consumer<T>
-impl<T> core::marker::Send for glommio::channels::spsc_queue::Consumer<T> where T: core::marker::Send
-impl<T> core::marker::Sync for glommio::channels::spsc_queue::Consumer<T> where T: core::marker::Send
-impl<T> core::marker::Unpin for glommio::channels::spsc_queue::Consumer<T>
-impl<T> core::marker::UnsafeUnpin for glommio::channels::spsc_queue::Consumer<T>
-impl<T> !core::panic::unwind_safe::RefUnwindSafe for glommio::channels::spsc_queue::Consumer<T>
-impl<T> !core::panic::unwind_safe::UnwindSafe for glommio::channels::spsc_queue::Consumer<T>
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::channels::spsc_queue::Consumer<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::channels::spsc_queue::Consumer<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::channels::spsc_queue::Consumer<T> where U: core::convert::From<T>
-pub fn glommio::channels::spsc_queue::Consumer<T>::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::channels::spsc_queue::Consumer<T> where U: core::convert::Into<T>
-pub type glommio::channels::spsc_queue::Consumer<T>::Error = core::convert::Infallible
-pub fn glommio::channels::spsc_queue::Consumer<T>::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::channels::spsc_queue::Consumer<T> where U: core::convert::TryFrom<T>
-pub type glommio::channels::spsc_queue::Consumer<T>::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::channels::spsc_queue::Consumer<T>::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> core::any::Any for glommio::channels::spsc_queue::Consumer<T> where T: 'static + ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::Consumer<T>::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::channels::spsc_queue::Consumer<T> where T: ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::Consumer<T>::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::channels::spsc_queue::Consumer<T> where T: ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::Consumer<T>::borrow_mut(&mut self) -> &mut T
-impl<T> core::convert::From<T> for glommio::channels::spsc_queue::Consumer<T>
-pub fn glommio::channels::spsc_queue::Consumer<T>::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::channels::spsc_queue::Consumer<T>
-pub type glommio::channels::spsc_queue::Consumer<T>::Init = T
-pub const glommio::channels::spsc_queue::Consumer<T>::ALIGN: usize
-pub unsafe fn glommio::channels::spsc_queue::Consumer<T>::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::channels::spsc_queue::Consumer<T>::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::channels::spsc_queue::Consumer<T>::drop(ptr: usize)
-pub unsafe fn glommio::channels::spsc_queue::Consumer<T>::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::channels::spsc_queue::Consumer<T>
-impl<T> tracing::instrument::WithSubscriber for glommio::channels::spsc_queue::Consumer<T>
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::channels::spsc_queue::Consumer<T> where T: ?core::marker::Sized
-pub struct glommio::channels::spsc_queue::Producer<T>
-impl<T> glommio::channels::spsc_queue::Producer<T>
-pub fn glommio::channels::spsc_queue::Producer<T>::consumer_disconnected(&self) -> bool
-pub fn glommio::channels::spsc_queue::Producer<T>::disconnect(&self) -> bool
-pub fn glommio::channels::spsc_queue::Producer<T>::free_space(&self) -> usize
-pub fn glommio::channels::spsc_queue::Producer<T>::try_push(&mut self, v: T) -> core::option::Option<T>
-impl<T> core::fmt::Debug for glommio::channels::spsc_queue::Producer<T>
-pub fn glommio::channels::spsc_queue::Producer<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::marker::Freeze for glommio::channels::spsc_queue::Producer<T>
-impl<T> core::marker::Send for glommio::channels::spsc_queue::Producer<T> where T: core::marker::Send
-impl<T> core::marker::Sync for glommio::channels::spsc_queue::Producer<T> where T: core::marker::Send
-impl<T> core::marker::Unpin for glommio::channels::spsc_queue::Producer<T>
-impl<T> core::marker::UnsafeUnpin for glommio::channels::spsc_queue::Producer<T>
-impl<T> !core::panic::unwind_safe::RefUnwindSafe for glommio::channels::spsc_queue::Producer<T>
-impl<T> !core::panic::unwind_safe::UnwindSafe for glommio::channels::spsc_queue::Producer<T>
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::channels::spsc_queue::Producer<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::channels::spsc_queue::Producer<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::channels::spsc_queue::Producer<T> where U: core::convert::From<T>
-pub fn glommio::channels::spsc_queue::Producer<T>::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::channels::spsc_queue::Producer<T> where U: core::convert::Into<T>
-pub type glommio::channels::spsc_queue::Producer<T>::Error = core::convert::Infallible
-pub fn glommio::channels::spsc_queue::Producer<T>::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::channels::spsc_queue::Producer<T> where U: core::convert::TryFrom<T>
-pub type glommio::channels::spsc_queue::Producer<T>::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::channels::spsc_queue::Producer<T>::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> core::any::Any for glommio::channels::spsc_queue::Producer<T> where T: 'static + ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::Producer<T>::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::channels::spsc_queue::Producer<T> where T: ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::Producer<T>::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::channels::spsc_queue::Producer<T> where T: ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::Producer<T>::borrow_mut(&mut self) -> &mut T
-impl<T> core::convert::From<T> for glommio::channels::spsc_queue::Producer<T>
-pub fn glommio::channels::spsc_queue::Producer<T>::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::channels::spsc_queue::Producer<T>
-pub type glommio::channels::spsc_queue::Producer<T>::Init = T
-pub const glommio::channels::spsc_queue::Producer<T>::ALIGN: usize
-pub unsafe fn glommio::channels::spsc_queue::Producer<T>::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::channels::spsc_queue::Producer<T>::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::channels::spsc_queue::Producer<T>::drop(ptr: usize)
-pub unsafe fn glommio::channels::spsc_queue::Producer<T>::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::channels::spsc_queue::Producer<T>
-impl<T> tracing::instrument::WithSubscriber for glommio::channels::spsc_queue::Producer<T>
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::channels::spsc_queue::Producer<T> where T: ?core::marker::Sized
-pub fn glommio::channels::spsc_queue::make<T: core::marker::Send>(capacity: usize) -> (glommio::channels::spsc_queue::Producer<T>, glommio::channels::spsc_queue::Consumer<T>)
-pub enum glommio::channels::TryRecvError
-pub glommio::channels::TryRecvError::Closed
-pub glommio::channels::TryRecvError::Empty
-impl core::clone::Clone for glommio::channels::TryRecvError
-pub fn glommio::channels::TryRecvError::clone(&self) -> glommio::channels::TryRecvError
-impl core::cmp::Eq for glommio::channels::TryRecvError
-impl core::cmp::PartialEq for glommio::channels::TryRecvError
-pub fn glommio::channels::TryRecvError::eq(&self, other: &glommio::channels::TryRecvError) -> bool
-impl core::error::Error for glommio::channels::TryRecvError
-impl core::fmt::Debug for glommio::channels::TryRecvError
-pub fn glommio::channels::TryRecvError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for glommio::channels::TryRecvError
-pub fn glommio::channels::TryRecvError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::channels::TryRecvError
-impl core::marker::StructuralPartialEq for glommio::channels::TryRecvError
-impl core::marker::Freeze for glommio::channels::TryRecvError
-impl core::marker::Send for glommio::channels::TryRecvError
-impl core::marker::Sync for glommio::channels::TryRecvError
-impl core::marker::Unpin for glommio::channels::TryRecvError
-impl core::marker::UnsafeUnpin for glommio::channels::TryRecvError
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::channels::TryRecvError
-impl core::panic::unwind_safe::UnwindSafe for glommio::channels::TryRecvError
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::channels::TryRecvError where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::channels::TryRecvError where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::channels::TryRecvError where U: core::convert::From<T>
-pub fn glommio::channels::TryRecvError::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::channels::TryRecvError where U: core::convert::Into<T>
-pub type glommio::channels::TryRecvError::Error = core::convert::Infallible
-pub fn glommio::channels::TryRecvError::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::channels::TryRecvError where U: core::convert::TryFrom<T>
-pub type glommio::channels::TryRecvError::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::channels::TryRecvError::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::channels::TryRecvError where T: core::clone::Clone
-pub type glommio::channels::TryRecvError::Owned = T
-pub fn glommio::channels::TryRecvError::clone_into(&self, target: &mut T)
-pub fn glommio::channels::TryRecvError::to_owned(&self) -> T
-impl<T> alloc::string::ToString for glommio::channels::TryRecvError where T: core::fmt::Display + ?core::marker::Sized
-pub fn glommio::channels::TryRecvError::to_string(&self) -> alloc::string::String
-impl<T> core::any::Any for glommio::channels::TryRecvError where T: 'static + ?core::marker::Sized
-pub fn glommio::channels::TryRecvError::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::channels::TryRecvError where T: ?core::marker::Sized
-pub fn glommio::channels::TryRecvError::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::channels::TryRecvError where T: ?core::marker::Sized
-pub fn glommio::channels::TryRecvError::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::channels::TryRecvError where T: core::clone::Clone
-pub unsafe fn glommio::channels::TryRecvError::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::channels::TryRecvError
-pub fn glommio::channels::TryRecvError::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::channels::TryRecvError
-pub type glommio::channels::TryRecvError::Init = T
-pub const glommio::channels::TryRecvError::ALIGN: usize
-pub unsafe fn glommio::channels::TryRecvError::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::channels::TryRecvError::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::channels::TryRecvError::drop(ptr: usize)
-pub unsafe fn glommio::channels::TryRecvError::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::channels::TryRecvError
-impl<T> tracing::instrument::WithSubscriber for glommio::channels::TryRecvError
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::channels::TryRecvError where T: ?core::marker::Sized
+pub use glommio::channels::spsc_queue::Consumer
+pub use glommio::channels::spsc_queue::Producer
+pub use glommio::channels::spsc_queue::make
 pub mod glommio::controllers
-pub enum glommio::controllers::ControllerStatus
-pub glommio::controllers::ControllerStatus::Disabled(usize)
-pub glommio::controllers::ControllerStatus::Enabled
-impl core::clone::Clone for glommio::controllers::ControllerStatus
-pub fn glommio::controllers::ControllerStatus::clone(&self) -> glommio::controllers::ControllerStatus
-impl core::cmp::Eq for glommio::controllers::ControllerStatus
-impl core::cmp::PartialEq for glommio::controllers::ControllerStatus
-pub fn glommio::controllers::ControllerStatus::eq(&self, other: &glommio::controllers::ControllerStatus) -> bool
-impl core::fmt::Debug for glommio::controllers::ControllerStatus
-pub fn glommio::controllers::ControllerStatus::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::controllers::ControllerStatus
-impl core::marker::StructuralPartialEq for glommio::controllers::ControllerStatus
-impl core::marker::Freeze for glommio::controllers::ControllerStatus
-impl core::marker::Send for glommio::controllers::ControllerStatus
-impl core::marker::Sync for glommio::controllers::ControllerStatus
-impl core::marker::Unpin for glommio::controllers::ControllerStatus
-impl core::marker::UnsafeUnpin for glommio::controllers::ControllerStatus
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::controllers::ControllerStatus
-impl core::panic::unwind_safe::UnwindSafe for glommio::controllers::ControllerStatus
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::controllers::ControllerStatus where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::controllers::ControllerStatus where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::controllers::ControllerStatus where U: core::convert::From<T>
-pub fn glommio::controllers::ControllerStatus::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::controllers::ControllerStatus where U: core::convert::Into<T>
-pub type glommio::controllers::ControllerStatus::Error = core::convert::Infallible
-pub fn glommio::controllers::ControllerStatus::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::controllers::ControllerStatus where U: core::convert::TryFrom<T>
-pub type glommio::controllers::ControllerStatus::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::controllers::ControllerStatus::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::controllers::ControllerStatus where T: core::clone::Clone
-pub type glommio::controllers::ControllerStatus::Owned = T
-pub fn glommio::controllers::ControllerStatus::clone_into(&self, target: &mut T)
-pub fn glommio::controllers::ControllerStatus::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::controllers::ControllerStatus where T: 'static + ?core::marker::Sized
-pub fn glommio::controllers::ControllerStatus::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::controllers::ControllerStatus where T: ?core::marker::Sized
-pub fn glommio::controllers::ControllerStatus::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::controllers::ControllerStatus where T: ?core::marker::Sized
-pub fn glommio::controllers::ControllerStatus::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::controllers::ControllerStatus where T: core::clone::Clone
-pub unsafe fn glommio::controllers::ControllerStatus::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::controllers::ControllerStatus
-pub fn glommio::controllers::ControllerStatus::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::controllers::ControllerStatus
-pub type glommio::controllers::ControllerStatus::Init = T
-pub const glommio::controllers::ControllerStatus::ALIGN: usize
-pub unsafe fn glommio::controllers::ControllerStatus::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::controllers::ControllerStatus::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::controllers::ControllerStatus::drop(ptr: usize)
-pub unsafe fn glommio::controllers::ControllerStatus::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::controllers::ControllerStatus
-impl<T> tracing::instrument::WithSubscriber for glommio::controllers::ControllerStatus
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::controllers::ControllerStatus where T: ?core::marker::Sized
+pub use glommio::controllers::ControllerStatus
+pub use glommio::controllers::DeadlineSource
 pub struct glommio::controllers::DeadlineQueue<T>
 impl<T: 'static> glommio::controllers::DeadlineQueue<T>
 pub fn glommio::controllers::DeadlineQueue<T>::bump_priority(&self) -> glommio::controllers::PriorityBump<T>
 pub fn glommio::controllers::DeadlineQueue<T>::disable(&self, shares: usize)
 pub fn glommio::controllers::DeadlineQueue<T>::enable(&self)
 pub fn glommio::controllers::DeadlineQueue<T>::new(name: &'static str, adjustment_period: core::time::Duration) -> glommio::controllers::DeadlineQueue<T>
-pub async fn glommio::controllers::DeadlineQueue<T>::push_work(&self, source: alloc::rc::Rc<dyn glommio::controllers::DeadlineSource<Output = T>>) -> std::io::error::Result<T>
-pub fn glommio::controllers::DeadlineQueue<T>::status(&self) -> glommio::controllers::ControllerStatus
+pub async fn glommio::controllers::DeadlineQueue<T>::push_work(&self, source: alloc::rc::Rc<dyn glommio_core::controllers::DeadlineSource<Output = T>>) -> std::io::error::Result<T>
+pub fn glommio::controllers::DeadlineQueue<T>::status(&self) -> glommio_core::controllers::ControllerStatus
 pub fn glommio::controllers::DeadlineQueue<T>::task_queue(&self) -> glommio::TaskQueueHandle
 impl<T: core::fmt::Debug> core::fmt::Debug for glommio::controllers::DeadlineQueue<T>
 pub fn glommio::controllers::DeadlineQueue<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -923,12 +735,6 @@ pub unsafe fn glommio::controllers::PriorityBump<T>::init(init: <T as crossbeam_
 impl<T> tracing::instrument::Instrument for glommio::controllers::PriorityBump<T>
 impl<T> tracing::instrument::WithSubscriber for glommio::controllers::PriorityBump<T>
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::controllers::PriorityBump<T> where T: ?core::marker::Sized
-pub trait glommio::controllers::DeadlineSource
-pub type glommio::controllers::DeadlineSource::Output
-pub fn glommio::controllers::DeadlineSource::action(self: alloc::rc::Rc<Self>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = Self::Output> + 'static)>>
-pub fn glommio::controllers::DeadlineSource::expected_duration(&self) -> core::time::Duration
-pub fn glommio::controllers::DeadlineSource::processed_units(&self) -> u64
-pub fn glommio::controllers::DeadlineSource::total_units(&self) -> u64
 pub mod glommio::future
 pub async fn glommio::future::timeout<F, T>(dur: core::time::Duration, future: F) -> glommio::Result<T> where F: core::future::future::Future<Output = T>
 pub mod glommio::io
@@ -1281,11 +1087,11 @@ pub unsafe fn glommio::io::DmaBuffer::deref<'a>(ptr: usize) -> &'a T
 pub unsafe fn glommio::io::DmaBuffer::deref_mut<'a>(ptr: usize) -> &'a mut T
 pub unsafe fn glommio::io::DmaBuffer::drop(ptr: usize)
 pub unsafe fn glommio::io::DmaBuffer::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> glommio::ByteSliceExt for glommio::io::DmaBuffer where T: core::convert::AsRef<[u8]> + ?core::marker::Sized
+impl<T> glommio_core::byte_slice_ext::ByteSliceExt for glommio::io::DmaBuffer where T: core::convert::AsRef<[u8]> + ?core::marker::Sized
 pub fn glommio::io::DmaBuffer::read_at<D>(&self, offset: usize, destination: &mut D) -> usize where D: core::convert::AsMut<[u8]> + ?core::marker::Sized
-impl<T> glommio::ByteSliceMutExt for glommio::io::DmaBuffer where T: core::convert::AsMut<[u8]> + ?core::marker::Sized
+impl<T> glommio_core::byte_slice_ext::ByteSliceMutExt for glommio::io::DmaBuffer where T: core::convert::AsMut<[u8]> + ?core::marker::Sized
 pub fn glommio::io::DmaBuffer::memset(&mut self, value: u8)
-pub fn glommio::io::DmaBuffer::write_at<S: core::convert::AsRef<[u8]> + ?core::marker::Sized>(&mut self, offset: usize, src: &S) -> usize
+pub fn glommio::io::DmaBuffer::write_at<S>(&mut self, offset: usize, src: &S) -> usize where S: core::convert::AsRef<[u8]> + ?core::marker::Sized
 impl<T> tracing::instrument::Instrument for glommio::io::DmaBuffer
 impl<T> tracing::instrument::WithSubscriber for glommio::io::DmaBuffer
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::io::DmaBuffer where T: ?core::marker::Sized
@@ -1968,7 +1774,7 @@ pub unsafe fn glommio::io::ReadResult::deref<'a>(ptr: usize) -> &'a T
 pub unsafe fn glommio::io::ReadResult::deref_mut<'a>(ptr: usize) -> &'a mut T
 pub unsafe fn glommio::io::ReadResult::drop(ptr: usize)
 pub unsafe fn glommio::io::ReadResult::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> glommio::ByteSliceExt for glommio::io::ReadResult where T: core::convert::AsRef<[u8]> + ?core::marker::Sized
+impl<T> glommio_core::byte_slice_ext::ByteSliceExt for glommio::io::ReadResult where T: core::convert::AsRef<[u8]> + ?core::marker::Sized
 pub fn glommio::io::ReadResult::read_at<D>(&self, offset: usize, destination: &mut D) -> usize where D: core::convert::AsMut<[u8]> + ?core::marker::Sized
 impl<T> tracing::instrument::Instrument for glommio::io::ReadResult
 impl<T> tracing::instrument::WithSubscriber for glommio::io::ReadResult
@@ -3583,6 +3389,9 @@ impl glommio::net::ToSocketAddrs for str
 impl<T: glommio::net::ToSocketAddrs + ?core::marker::Sized> glommio::net::ToSocketAddrs for &T
 pub async fn glommio::net::lookup_host<A: glommio::net::ToSocketAddrs>(addr: A) -> glommio::Result<impl core::iter::traits::iterator::Iterator<Item = core::net::socket_addr::SocketAddr>>
 pub mod glommio::prelude
+pub use glommio::prelude::ByteSliceExt
+pub use glommio::prelude::ByteSliceMutExt
+pub use glommio::prelude::Shares
 pub mod glommio::prelude::executor
 pub enum glommio::prelude::executor::Placement
 pub glommio::prelude::executor::Placement::Fenced(glommio::CpuSet)
@@ -3875,7 +3684,7 @@ impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusi
 pub struct glommio::prelude::executor::ExecutorProxy
 impl glommio::ExecutorProxy
 pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio::TaskQueueStats>
-pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
+pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
 pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio::TaskQueueHandle
 pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio::ExecutorStats
 pub fn glommio::ExecutorProxy::id(&self) -> usize
@@ -4529,23 +4338,23 @@ pub unsafe fn glommio::prelude::executor::spawn_scoped_local_into<'a, T>(future:
 pub async fn glommio::prelude::executor::yield_if_needed()
 pub enum glommio::prelude::GlommioError<T>
 pub glommio::prelude::GlommioError::BuilderError(glommio::BuilderErrorKind)
-pub glommio::prelude::GlommioError::CanNotBeClosed(glommio::ResourceType<T>, &'static str)
-pub glommio::prelude::GlommioError::Closed(glommio::ResourceType<T>)
+pub glommio::prelude::GlommioError::CanNotBeClosed(glommio_core::error::ResourceType<T>, &'static str)
+pub glommio::prelude::GlommioError::Closed(glommio_core::error::ResourceType<T>)
 pub glommio::prelude::GlommioError::EnhancedIoError
 pub glommio::prelude::GlommioError::EnhancedIoError::fd: core::option::Option<std::os::fd::raw::RawFd>
 pub glommio::prelude::GlommioError::EnhancedIoError::op: &'static str
 pub glommio::prelude::GlommioError::EnhancedIoError::path: core::option::Option<std::path::PathBuf>
 pub glommio::prelude::GlommioError::EnhancedIoError::source: std::io::error::Error
-pub glommio::prelude::GlommioError::ExecutorError(glommio::ExecutorErrorKind)
+pub glommio::prelude::GlommioError::ExecutorError(glommio_core::error::ExecutorErrorKind)
 pub glommio::prelude::GlommioError::IoError(std::io::error::Error)
 pub glommio::prelude::GlommioError::ReactorError(glommio::ReactorErrorKind)
 pub glommio::prelude::GlommioError::TimedOut(core::time::Duration)
-pub glommio::prelude::GlommioError::WouldBlock(glommio::ResourceType<T>)
+pub glommio::prelude::GlommioError::WouldBlock(glommio_core::error::ResourceType<T>)
 impl<T> glommio::GlommioError<T>
 pub fn glommio::GlommioError<T>::into_inner(self) -> core::option::Option<T>
 pub fn glommio::GlommioError<T>::raw_os_error(&self) -> core::option::Option<i32>
-impl<T> core::convert::From<(std::io::error::Error, glommio::ResourceType<T>)> for glommio::GlommioError<T>
-pub fn glommio::GlommioError<T>::from(tuple: (std::io::error::Error, glommio::ResourceType<T>)) -> Self
+impl<T> core::convert::From<(std::io::error::Error, glommio_core::error::ResourceType<T>)> for glommio::GlommioError<T>
+pub fn glommio::GlommioError<T>::from(tuple: (std::io::error::Error, glommio_core::error::ResourceType<T>)) -> Self
 impl<T> core::convert::From<glommio::GlommioError<T>> for std::io::error::Error
 pub fn std::io::error::Error::from(err: glommio::GlommioError<T>) -> Self
 impl<T> core::convert::From<std::io::error::Error> for glommio::GlommioError<T>
@@ -4767,60 +4576,10 @@ pub unsafe fn glommio::PoolPlacement::init(init: <T as crossbeam_epoch::atomic::
 impl<T> tracing::instrument::Instrument for glommio::PoolPlacement
 impl<T> tracing::instrument::WithSubscriber for glommio::PoolPlacement
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::PoolPlacement where T: ?core::marker::Sized
-pub enum glommio::prelude::Shares
-pub glommio::prelude::Shares::Dynamic(alloc::rc::Rc<dyn glommio::SharesManager>)
-pub glommio::prelude::Shares::Static(usize)
-impl core::clone::Clone for glommio::Shares
-pub fn glommio::Shares::clone(&self) -> glommio::Shares
-impl core::default::Default for glommio::Shares
-pub fn glommio::Shares::default() -> Self
-impl core::fmt::Debug for glommio::Shares
-pub fn glommio::Shares::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Freeze for glommio::Shares
-impl !core::marker::Send for glommio::Shares
-impl !core::marker::Sync for glommio::Shares
-impl core::marker::Unpin for glommio::Shares
-impl core::marker::UnsafeUnpin for glommio::Shares
-impl !core::panic::unwind_safe::RefUnwindSafe for glommio::Shares
-impl !core::panic::unwind_safe::UnwindSafe for glommio::Shares
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::Shares where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::Shares where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::Shares where U: core::convert::From<T>
-pub fn glommio::Shares::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::Shares where U: core::convert::Into<T>
-pub type glommio::Shares::Error = core::convert::Infallible
-pub fn glommio::Shares::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::Shares where U: core::convert::TryFrom<T>
-pub type glommio::Shares::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::Shares::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::Shares where T: core::clone::Clone
-pub type glommio::Shares::Owned = T
-pub fn glommio::Shares::clone_into(&self, target: &mut T)
-pub fn glommio::Shares::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::Shares where T: 'static + ?core::marker::Sized
-pub fn glommio::Shares::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::Shares where T: ?core::marker::Sized
-pub fn glommio::Shares::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::Shares where T: ?core::marker::Sized
-pub fn glommio::Shares::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::Shares where T: core::clone::Clone
-pub unsafe fn glommio::Shares::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::Shares
-pub fn glommio::Shares::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::Shares
-pub type glommio::Shares::Init = T
-pub const glommio::Shares::ALIGN: usize
-pub unsafe fn glommio::Shares::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::Shares::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::Shares::drop(ptr: usize)
-pub unsafe fn glommio::Shares::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::Shares
-impl<T> tracing::instrument::WithSubscriber for glommio::Shares
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::Shares where T: ?core::marker::Sized
 pub struct glommio::prelude::ExecutorProxy
 impl glommio::ExecutorProxy
 pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio::TaskQueueStats>
-pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
+pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
 pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio::TaskQueueHandle
 pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio::ExecutorStats
 pub fn glommio::ExecutorProxy::id(&self) -> usize
@@ -5241,21 +5000,12 @@ pub unsafe fn glommio::TaskQueueHandle::init(init: <T as crossbeam_epoch::atomic
 impl<T> tracing::instrument::Instrument for glommio::TaskQueueHandle
 impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueHandle
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueHandle where T: ?core::marker::Sized
-pub trait glommio::prelude::ByteSliceExt
-pub fn glommio::prelude::ByteSliceExt::read_at<D: core::convert::AsMut<[u8]> + ?core::marker::Sized>(&self, offset: usize, destination: &mut D) -> usize
-impl<T: core::convert::AsRef<[u8]> + ?core::marker::Sized> glommio::ByteSliceExt for T
-pub fn T::read_at<D>(&self, offset: usize, destination: &mut D) -> usize where D: core::convert::AsMut<[u8]> + ?core::marker::Sized
-pub trait glommio::prelude::ByteSliceMutExt
-pub fn glommio::prelude::ByteSliceMutExt::memset(&mut self, value: u8)
-pub fn glommio::prelude::ByteSliceMutExt::write_at<S: core::convert::AsRef<[u8]> + ?core::marker::Sized>(&mut self, offset: usize, src: &S) -> usize
-impl<T: core::convert::AsMut<[u8]> + ?core::marker::Sized> glommio::ByteSliceMutExt for T
-pub fn T::memset(&mut self, value: u8)
-pub fn T::write_at<S: core::convert::AsRef<[u8]> + ?core::marker::Sized>(&mut self, offset: usize, src: &S) -> usize
 pub fn glommio::prelude::executor() -> glommio::ExecutorProxy
 pub fn glommio::prelude::spawn_local<T>(future: impl core::future::future::Future<Output = T> + 'static) -> glommio::Task<T> where T: 'static
 pub fn glommio::prelude::spawn_local_into<T>(future: impl core::future::future::Future<Output = T> + 'static, handle: glommio::TaskQueueHandle) -> glommio::Result<glommio::Task<T>> where T: 'static
 pub async fn glommio::prelude::yield_if_needed()
 pub mod glommio::sync
+pub use glommio::sync::OnceCell
 pub struct glommio::sync::Gate
 impl glommio::sync::Gate
 pub fn glommio::sync::Gate::close(&self) -> impl core::future::future::Future<Output = core::result::Result<(), glommio::GlommioError<()>>>
@@ -5312,79 +5062,12 @@ pub unsafe fn glommio::sync::Gate::init(init: <T as crossbeam_epoch::atomic::Poi
 impl<T> tracing::instrument::Instrument for glommio::sync::Gate
 impl<T> tracing::instrument::WithSubscriber for glommio::sync::Gate
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::sync::Gate where T: ?core::marker::Sized
-pub struct glommio::sync::OnceCell<T>
-impl<T> glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::get(&self) -> core::option::Option<&T>
-pub fn glommio::sync::OnceCell<T>::get_mut(&mut self) -> core::option::Option<&mut T>
-pub async fn glommio::sync::OnceCell<T>::get_or_init<F, Fut>(&self, init: F) -> &T where F: core::ops::function::FnOnce() -> Fut, Fut: core::future::future::Future<Output = T>
-pub async fn glommio::sync::OnceCell<T>::get_or_try_init<F, Fut, E>(&self, init: F) -> core::result::Result<&T, E> where F: core::ops::function::FnOnce() -> Fut, Fut: core::future::future::Future<Output = core::result::Result<T, E>>
-pub fn glommio::sync::OnceCell<T>::into_inner(self) -> core::option::Option<T>
-pub fn glommio::sync::OnceCell<T>::is_initialized(&self) -> bool
-pub fn glommio::sync::OnceCell<T>::new() -> Self
-pub fn glommio::sync::OnceCell<T>::set(&self, value: T) -> core::result::Result<(), T>
-pub fn glommio::sync::OnceCell<T>::take(&mut self) -> core::option::Option<T>
-impl<T: core::clone::Clone> core::clone::Clone for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::clone(&self) -> Self
-impl<T: core::cmp::Eq> core::cmp::Eq for glommio::sync::OnceCell<T>
-impl<T: core::cmp::PartialEq> core::cmp::PartialEq for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::eq(&self, other: &Self) -> bool
-impl<T: core::fmt::Debug> core::fmt::Debug for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::convert::From<T> for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::from(value: T) -> Self
-impl<T> core::default::Default for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::default() -> Self
-impl<T> !core::marker::Freeze for glommio::sync::OnceCell<T>
-impl<T> !core::marker::Send for glommio::sync::OnceCell<T>
-impl<T> !core::marker::Sync for glommio::sync::OnceCell<T>
-impl<T> core::marker::Unpin for glommio::sync::OnceCell<T> where T: core::marker::Unpin
-impl<T> core::marker::UnsafeUnpin for glommio::sync::OnceCell<T> where T: core::marker::UnsafeUnpin
-impl<T> !core::panic::unwind_safe::RefUnwindSafe for glommio::sync::OnceCell<T>
-impl<T> !core::panic::unwind_safe::UnwindSafe for glommio::sync::OnceCell<T>
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::sync::OnceCell<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::sync::OnceCell<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::sync::OnceCell<T> where U: core::convert::From<T>
-pub fn glommio::sync::OnceCell<T>::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::sync::OnceCell<T> where U: core::convert::Into<T>
-pub type glommio::sync::OnceCell<T>::Error = core::convert::Infallible
-pub fn glommio::sync::OnceCell<T>::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::sync::OnceCell<T> where U: core::convert::TryFrom<T>
-pub type glommio::sync::OnceCell<T>::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::sync::OnceCell<T>::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::sync::OnceCell<T> where T: core::clone::Clone
-pub type glommio::sync::OnceCell<T>::Owned = T
-pub fn glommio::sync::OnceCell<T>::clone_into(&self, target: &mut T)
-pub fn glommio::sync::OnceCell<T>::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::sync::OnceCell<T> where T: 'static + ?core::marker::Sized
-pub fn glommio::sync::OnceCell<T>::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::sync::OnceCell<T> where T: ?core::marker::Sized
-pub fn glommio::sync::OnceCell<T>::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::sync::OnceCell<T> where T: ?core::marker::Sized
-pub fn glommio::sync::OnceCell<T>::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::sync::OnceCell<T> where T: core::clone::Clone
-pub unsafe fn glommio::sync::OnceCell<T>::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::from(t: T) -> T
-impl<T> core::convert::From<never> for glommio::sync::OnceCell<T>
-pub fn glommio::sync::OnceCell<T>::from(t: never) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::sync::OnceCell<T>
-pub type glommio::sync::OnceCell<T>::Init = T
-pub const glommio::sync::OnceCell<T>::ALIGN: usize
-pub unsafe fn glommio::sync::OnceCell<T>::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::sync::OnceCell<T>::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::sync::OnceCell<T>::drop(ptr: usize)
-pub unsafe fn glommio::sync::OnceCell<T>::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::sync::OnceCell<T>
-impl<T> tracing::instrument::WithSubscriber for glommio::sync::OnceCell<T>
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::sync::OnceCell<T> where T: ?core::marker::Sized
 pub struct glommio::sync::Pass
 impl glommio::sync::Pass
 pub fn glommio::sync::Pass::clone_ignoring_gate_closure(&self) -> Self
 pub fn glommio::sync::Pass::try_clone(&self) -> core::result::Result<Self, glommio::GlommioError<()>>
 impl core::fmt::Debug for glommio::sync::Pass
 pub fn glommio::sync::Pass::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::ops::drop::Drop for glommio::sync::Pass
-pub fn glommio::sync::Pass::drop(&mut self)
 impl core::marker::Freeze for glommio::sync::Pass
 impl !core::marker::Send for glommio::sync::Pass
 impl !core::marker::Sync for glommio::sync::Pass
@@ -5421,8 +5104,6 @@ impl<T> tracing::instrument::Instrument for glommio::sync::Pass
 impl<T> tracing::instrument::WithSubscriber for glommio::sync::Pass
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::sync::Pass where T: ?core::marker::Sized
 pub struct glommio::sync::Permit<'a>
-impl core::ops::drop::Drop for glommio::sync::Permit<'_>
-pub fn glommio::sync::Permit<'_>::drop(&mut self)
 impl<'a> core::fmt::Debug for glommio::sync::Permit<'a>
 pub fn glommio::sync::Permit<'a>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'a> core::marker::Freeze for glommio::sync::Permit<'a>
@@ -5475,8 +5156,6 @@ impl<T: core::default::Default> core::default::Default for glommio::sync::RwLock
 pub fn glommio::sync::RwLock<T>::default() -> Self
 impl<T: core::fmt::Debug> core::fmt::Debug for glommio::sync::RwLock<T>
 pub fn glommio::sync::RwLock<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::ops::drop::Drop for glommio::sync::RwLock<T>
-pub fn glommio::sync::RwLock<T>::drop(&mut self)
 impl<T> !core::marker::Freeze for glommio::sync::RwLock<T>
 impl<T> !core::marker::Send for glommio::sync::RwLock<T>
 impl<T> !core::marker::Sync for glommio::sync::RwLock<T>
@@ -5518,8 +5197,6 @@ pub fn glommio::sync::RwLockReadGuard<'a, T>::fmt(&self, f: &mut core::fmt::Form
 impl<T> core::ops::deref::Deref for glommio::sync::RwLockReadGuard<'_, T>
 pub type glommio::sync::RwLockReadGuard<'_, T>::Target = T
 pub fn glommio::sync::RwLockReadGuard<'_, T>::deref(&self) -> &Self::Target
-impl<T> core::ops::drop::Drop for glommio::sync::RwLockReadGuard<'_, T>
-pub fn glommio::sync::RwLockReadGuard<'_, T>::drop(&mut self)
 impl<'a, T> core::marker::Freeze for glommio::sync::RwLockReadGuard<'a, T>
 impl<'a, T> !core::marker::Send for glommio::sync::RwLockReadGuard<'a, T>
 impl<'a, T> !core::marker::Sync for glommio::sync::RwLockReadGuard<'a, T>
@@ -5565,8 +5242,6 @@ pub type glommio::sync::RwLockWriteGuard<'_, T>::Target = T
 pub fn glommio::sync::RwLockWriteGuard<'_, T>::deref(&self) -> &Self::Target
 impl<T> core::ops::deref::DerefMut for glommio::sync::RwLockWriteGuard<'_, T>
 pub fn glommio::sync::RwLockWriteGuard<'_, T>::deref_mut(&mut self) -> &mut Self::Target
-impl<T> core::ops::drop::Drop for glommio::sync::RwLockWriteGuard<'_, T>
-pub fn glommio::sync::RwLockWriteGuard<'_, T>::drop(&mut self)
 impl<'a, T> core::marker::Freeze for glommio::sync::RwLockWriteGuard<'a, T>
 impl<'a, T> !core::marker::Send for glommio::sync::RwLockWriteGuard<'a, T>
 impl<'a, T> !core::marker::Sync for glommio::sync::RwLockWriteGuard<'a, T>
@@ -5634,8 +5309,6 @@ pub fn glommio::sync::Semaphore::try_acquire_permit(&self, units: u64) -> glommi
 pub fn glommio::sync::Semaphore::try_acquire_static_permit(self: &alloc::rc::Rc<Self>, units: u64) -> glommio::Result<glommio::sync::StaticPermit, ()>
 impl core::fmt::Debug for glommio::sync::Semaphore
 pub fn glommio::sync::Semaphore::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::ops::drop::Drop for glommio::sync::Semaphore
-pub fn glommio::sync::Semaphore::drop(&mut self)
 impl !core::marker::Freeze for glommio::sync::Semaphore
 impl !core::marker::Send for glommio::sync::Semaphore
 impl !core::marker::Sync for glommio::sync::Semaphore
@@ -6008,84 +5681,25 @@ pub unsafe fn glommio::BuilderErrorKind::init(init: <T as crossbeam_epoch::atomi
 impl<T> tracing::instrument::Instrument for glommio::BuilderErrorKind
 impl<T> tracing::instrument::WithSubscriber for glommio::BuilderErrorKind
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::BuilderErrorKind where T: ?core::marker::Sized
-pub enum glommio::ExecutorErrorKind
-pub glommio::ExecutorErrorKind::InvalidId(usize)
-pub glommio::ExecutorErrorKind::QueueError
-pub glommio::ExecutorErrorKind::QueueError::index: usize
-pub glommio::ExecutorErrorKind::QueueError::kind: glommio::QueueErrorKind
-impl core::clone::Clone for glommio::ExecutorErrorKind
-pub fn glommio::ExecutorErrorKind::clone(&self) -> glommio::ExecutorErrorKind
-impl core::cmp::Eq for glommio::ExecutorErrorKind
-impl core::cmp::PartialEq for glommio::ExecutorErrorKind
-pub fn glommio::ExecutorErrorKind::eq(&self, other: &glommio::ExecutorErrorKind) -> bool
-impl core::fmt::Debug for glommio::ExecutorErrorKind
-pub fn glommio::ExecutorErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for glommio::ExecutorErrorKind
-pub fn glommio::ExecutorErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::ExecutorErrorKind
-impl core::marker::StructuralPartialEq for glommio::ExecutorErrorKind
-impl core::marker::Freeze for glommio::ExecutorErrorKind
-impl core::marker::Send for glommio::ExecutorErrorKind
-impl core::marker::Sync for glommio::ExecutorErrorKind
-impl core::marker::Unpin for glommio::ExecutorErrorKind
-impl core::marker::UnsafeUnpin for glommio::ExecutorErrorKind
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::ExecutorErrorKind
-impl core::panic::unwind_safe::UnwindSafe for glommio::ExecutorErrorKind
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::ExecutorErrorKind where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::ExecutorErrorKind where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::ExecutorErrorKind where U: core::convert::From<T>
-pub fn glommio::ExecutorErrorKind::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::ExecutorErrorKind where U: core::convert::Into<T>
-pub type glommio::ExecutorErrorKind::Error = core::convert::Infallible
-pub fn glommio::ExecutorErrorKind::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::ExecutorErrorKind where U: core::convert::TryFrom<T>
-pub type glommio::ExecutorErrorKind::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::ExecutorErrorKind::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::ExecutorErrorKind where T: core::clone::Clone
-pub type glommio::ExecutorErrorKind::Owned = T
-pub fn glommio::ExecutorErrorKind::clone_into(&self, target: &mut T)
-pub fn glommio::ExecutorErrorKind::to_owned(&self) -> T
-impl<T> alloc::string::ToString for glommio::ExecutorErrorKind where T: core::fmt::Display + ?core::marker::Sized
-pub fn glommio::ExecutorErrorKind::to_string(&self) -> alloc::string::String
-impl<T> core::any::Any for glommio::ExecutorErrorKind where T: 'static + ?core::marker::Sized
-pub fn glommio::ExecutorErrorKind::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::ExecutorErrorKind where T: ?core::marker::Sized
-pub fn glommio::ExecutorErrorKind::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::ExecutorErrorKind where T: ?core::marker::Sized
-pub fn glommio::ExecutorErrorKind::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::ExecutorErrorKind where T: core::clone::Clone
-pub unsafe fn glommio::ExecutorErrorKind::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::ExecutorErrorKind
-pub fn glommio::ExecutorErrorKind::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::ExecutorErrorKind
-pub type glommio::ExecutorErrorKind::Init = T
-pub const glommio::ExecutorErrorKind::ALIGN: usize
-pub unsafe fn glommio::ExecutorErrorKind::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::ExecutorErrorKind::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::ExecutorErrorKind::drop(ptr: usize)
-pub unsafe fn glommio::ExecutorErrorKind::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::ExecutorErrorKind
-impl<T> tracing::instrument::WithSubscriber for glommio::ExecutorErrorKind
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ExecutorErrorKind where T: ?core::marker::Sized
 pub enum glommio::GlommioError<T>
 pub glommio::GlommioError::BuilderError(glommio::BuilderErrorKind)
-pub glommio::GlommioError::CanNotBeClosed(glommio::ResourceType<T>, &'static str)
-pub glommio::GlommioError::Closed(glommio::ResourceType<T>)
+pub glommio::GlommioError::CanNotBeClosed(glommio_core::error::ResourceType<T>, &'static str)
+pub glommio::GlommioError::Closed(glommio_core::error::ResourceType<T>)
 pub glommio::GlommioError::EnhancedIoError
 pub glommio::GlommioError::EnhancedIoError::fd: core::option::Option<std::os::fd::raw::RawFd>
 pub glommio::GlommioError::EnhancedIoError::op: &'static str
 pub glommio::GlommioError::EnhancedIoError::path: core::option::Option<std::path::PathBuf>
 pub glommio::GlommioError::EnhancedIoError::source: std::io::error::Error
-pub glommio::GlommioError::ExecutorError(glommio::ExecutorErrorKind)
+pub glommio::GlommioError::ExecutorError(glommio_core::error::ExecutorErrorKind)
 pub glommio::GlommioError::IoError(std::io::error::Error)
 pub glommio::GlommioError::ReactorError(glommio::ReactorErrorKind)
 pub glommio::GlommioError::TimedOut(core::time::Duration)
-pub glommio::GlommioError::WouldBlock(glommio::ResourceType<T>)
+pub glommio::GlommioError::WouldBlock(glommio_core::error::ResourceType<T>)
 impl<T> glommio::GlommioError<T>
 pub fn glommio::GlommioError<T>::into_inner(self) -> core::option::Option<T>
 pub fn glommio::GlommioError<T>::raw_os_error(&self) -> core::option::Option<i32>
-impl<T> core::convert::From<(std::io::error::Error, glommio::ResourceType<T>)> for glommio::GlommioError<T>
-pub fn glommio::GlommioError<T>::from(tuple: (std::io::error::Error, glommio::ResourceType<T>)) -> Self
+impl<T> core::convert::From<(std::io::error::Error, glommio_core::error::ResourceType<T>)> for glommio::GlommioError<T>
+pub fn glommio::GlommioError<T>::from(tuple: (std::io::error::Error, glommio_core::error::ResourceType<T>)) -> Self
 impl<T> core::convert::From<glommio::GlommioError<T>> for std::io::error::Error
 pub fn std::io::error::Error::from(err: glommio::GlommioError<T>) -> Self
 impl<T> core::convert::From<std::io::error::Error> for glommio::GlommioError<T>
@@ -6307,63 +5921,6 @@ pub unsafe fn glommio::PoolPlacement::init(init: <T as crossbeam_epoch::atomic::
 impl<T> tracing::instrument::Instrument for glommio::PoolPlacement
 impl<T> tracing::instrument::WithSubscriber for glommio::PoolPlacement
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::PoolPlacement where T: ?core::marker::Sized
-pub enum glommio::QueueErrorKind
-pub glommio::QueueErrorKind::NotFound
-pub glommio::QueueErrorKind::StillActive
-impl core::clone::Clone for glommio::QueueErrorKind
-pub fn glommio::QueueErrorKind::clone(&self) -> glommio::QueueErrorKind
-impl core::cmp::Eq for glommio::QueueErrorKind
-impl core::cmp::PartialEq for glommio::QueueErrorKind
-pub fn glommio::QueueErrorKind::eq(&self, other: &glommio::QueueErrorKind) -> bool
-impl core::fmt::Debug for glommio::QueueErrorKind
-pub fn glommio::QueueErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for glommio::QueueErrorKind
-pub fn glommio::QueueErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for glommio::QueueErrorKind
-impl core::marker::StructuralPartialEq for glommio::QueueErrorKind
-impl core::marker::Freeze for glommio::QueueErrorKind
-impl core::marker::Send for glommio::QueueErrorKind
-impl core::marker::Sync for glommio::QueueErrorKind
-impl core::marker::Unpin for glommio::QueueErrorKind
-impl core::marker::UnsafeUnpin for glommio::QueueErrorKind
-impl core::panic::unwind_safe::RefUnwindSafe for glommio::QueueErrorKind
-impl core::panic::unwind_safe::UnwindSafe for glommio::QueueErrorKind
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::QueueErrorKind where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::QueueErrorKind where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::QueueErrorKind where U: core::convert::From<T>
-pub fn glommio::QueueErrorKind::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::QueueErrorKind where U: core::convert::Into<T>
-pub type glommio::QueueErrorKind::Error = core::convert::Infallible
-pub fn glommio::QueueErrorKind::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::QueueErrorKind where U: core::convert::TryFrom<T>
-pub type glommio::QueueErrorKind::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::QueueErrorKind::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::QueueErrorKind where T: core::clone::Clone
-pub type glommio::QueueErrorKind::Owned = T
-pub fn glommio::QueueErrorKind::clone_into(&self, target: &mut T)
-pub fn glommio::QueueErrorKind::to_owned(&self) -> T
-impl<T> alloc::string::ToString for glommio::QueueErrorKind where T: core::fmt::Display + ?core::marker::Sized
-pub fn glommio::QueueErrorKind::to_string(&self) -> alloc::string::String
-impl<T> core::any::Any for glommio::QueueErrorKind where T: 'static + ?core::marker::Sized
-pub fn glommio::QueueErrorKind::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::QueueErrorKind where T: ?core::marker::Sized
-pub fn glommio::QueueErrorKind::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::QueueErrorKind where T: ?core::marker::Sized
-pub fn glommio::QueueErrorKind::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::QueueErrorKind where T: core::clone::Clone
-pub unsafe fn glommio::QueueErrorKind::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::QueueErrorKind
-pub fn glommio::QueueErrorKind::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::QueueErrorKind
-pub type glommio::QueueErrorKind::Init = T
-pub const glommio::QueueErrorKind::ALIGN: usize
-pub unsafe fn glommio::QueueErrorKind::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::QueueErrorKind::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::QueueErrorKind::drop(ptr: usize)
-pub unsafe fn glommio::QueueErrorKind::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::QueueErrorKind
-impl<T> tracing::instrument::WithSubscriber for glommio::QueueErrorKind
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::QueueErrorKind where T: ?core::marker::Sized
 pub enum glommio::ReactorErrorKind
 pub glommio::ReactorErrorKind::IncorrectSourceType(alloc::string::String)
 pub glommio::ReactorErrorKind::MemLockLimit(u64, u64)
@@ -6420,105 +5977,6 @@ pub unsafe fn glommio::ReactorErrorKind::init(init: <T as crossbeam_epoch::atomi
 impl<T> tracing::instrument::Instrument for glommio::ReactorErrorKind
 impl<T> tracing::instrument::WithSubscriber for glommio::ReactorErrorKind
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ReactorErrorKind where T: ?core::marker::Sized
-pub enum glommio::ResourceType<T>
-pub glommio::ResourceType::Channel(T)
-pub glommio::ResourceType::File(alloc::string::String)
-pub glommio::ResourceType::Gate
-pub glommio::ResourceType::RwLock
-pub glommio::ResourceType::Semaphore
-pub glommio::ResourceType::Semaphore::available: u64
-pub glommio::ResourceType::Semaphore::requested: u64
-impl<T: core::fmt::Debug> core::fmt::Debug for glommio::ResourceType<T>
-pub fn glommio::ResourceType<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::fmt::Display for glommio::ResourceType<T>
-pub fn glommio::ResourceType<T>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<T> core::marker::Freeze for glommio::ResourceType<T> where T: core::marker::Freeze
-impl<T> core::marker::Send for glommio::ResourceType<T> where T: core::marker::Send
-impl<T> core::marker::Sync for glommio::ResourceType<T> where T: core::marker::Sync
-impl<T> core::marker::Unpin for glommio::ResourceType<T> where T: core::marker::Unpin
-impl<T> core::marker::UnsafeUnpin for glommio::ResourceType<T> where T: core::marker::UnsafeUnpin
-impl<T> core::panic::unwind_safe::RefUnwindSafe for glommio::ResourceType<T> where T: core::panic::unwind_safe::RefUnwindSafe
-impl<T> core::panic::unwind_safe::UnwindSafe for glommio::ResourceType<T> where T: core::panic::unwind_safe::UnwindSafe
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::ResourceType<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::ResourceType<T> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::ResourceType<T> where U: core::convert::From<T>
-pub fn glommio::ResourceType<T>::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::ResourceType<T> where U: core::convert::Into<T>
-pub type glommio::ResourceType<T>::Error = core::convert::Infallible
-pub fn glommio::ResourceType<T>::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::ResourceType<T> where U: core::convert::TryFrom<T>
-pub type glommio::ResourceType<T>::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::ResourceType<T>::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::string::ToString for glommio::ResourceType<T> where T: core::fmt::Display + ?core::marker::Sized
-pub fn glommio::ResourceType<T>::to_string(&self) -> alloc::string::String
-impl<T> core::any::Any for glommio::ResourceType<T> where T: 'static + ?core::marker::Sized
-pub fn glommio::ResourceType<T>::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::ResourceType<T> where T: ?core::marker::Sized
-pub fn glommio::ResourceType<T>::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::ResourceType<T> where T: ?core::marker::Sized
-pub fn glommio::ResourceType<T>::borrow_mut(&mut self) -> &mut T
-impl<T> core::convert::From<T> for glommio::ResourceType<T>
-pub fn glommio::ResourceType<T>::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::ResourceType<T>
-pub type glommio::ResourceType<T>::Init = T
-pub const glommio::ResourceType<T>::ALIGN: usize
-pub unsafe fn glommio::ResourceType<T>::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::ResourceType<T>::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::ResourceType<T>::drop(ptr: usize)
-pub unsafe fn glommio::ResourceType<T>::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::ResourceType<T>
-impl<T> tracing::instrument::WithSubscriber for glommio::ResourceType<T>
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::ResourceType<T> where T: ?core::marker::Sized
-pub enum glommio::Shares
-pub glommio::Shares::Dynamic(alloc::rc::Rc<dyn glommio::SharesManager>)
-pub glommio::Shares::Static(usize)
-impl core::clone::Clone for glommio::Shares
-pub fn glommio::Shares::clone(&self) -> glommio::Shares
-impl core::default::Default for glommio::Shares
-pub fn glommio::Shares::default() -> Self
-impl core::fmt::Debug for glommio::Shares
-pub fn glommio::Shares::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Freeze for glommio::Shares
-impl !core::marker::Send for glommio::Shares
-impl !core::marker::Sync for glommio::Shares
-impl core::marker::Unpin for glommio::Shares
-impl core::marker::UnsafeUnpin for glommio::Shares
-impl !core::panic::unwind_safe::RefUnwindSafe for glommio::Shares
-impl !core::panic::unwind_safe::UnwindSafe for glommio::Shares
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::Shares where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::Shares where ST: ?core::marker::Sized, DT: ?core::marker::Sized
-impl<T, U> core::convert::Into<U> for glommio::Shares where U: core::convert::From<T>
-pub fn glommio::Shares::into(self) -> U
-impl<T, U> core::convert::TryFrom<U> for glommio::Shares where U: core::convert::Into<T>
-pub type glommio::Shares::Error = core::convert::Infallible
-pub fn glommio::Shares::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
-impl<T, U> core::convert::TryInto<U> for glommio::Shares where U: core::convert::TryFrom<T>
-pub type glommio::Shares::Error = <U as core::convert::TryFrom<T>>::Error
-pub fn glommio::Shares::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
-impl<T> alloc::borrow::ToOwned for glommio::Shares where T: core::clone::Clone
-pub type glommio::Shares::Owned = T
-pub fn glommio::Shares::clone_into(&self, target: &mut T)
-pub fn glommio::Shares::to_owned(&self) -> T
-impl<T> core::any::Any for glommio::Shares where T: 'static + ?core::marker::Sized
-pub fn glommio::Shares::type_id(&self) -> core::any::TypeId
-impl<T> core::borrow::Borrow<T> for glommio::Shares where T: ?core::marker::Sized
-pub fn glommio::Shares::borrow(&self) -> &T
-impl<T> core::borrow::BorrowMut<T> for glommio::Shares where T: ?core::marker::Sized
-pub fn glommio::Shares::borrow_mut(&mut self) -> &mut T
-impl<T> core::clone::CloneToUninit for glommio::Shares where T: core::clone::Clone
-pub unsafe fn glommio::Shares::clone_to_uninit(&self, dest: *mut u8)
-impl<T> core::convert::From<T> for glommio::Shares
-pub fn glommio::Shares::from(t: T) -> T
-impl<T> crossbeam_epoch::atomic::Pointable for glommio::Shares
-pub type glommio::Shares::Init = T
-pub const glommio::Shares::ALIGN: usize
-pub unsafe fn glommio::Shares::deref<'a>(ptr: usize) -> &'a T
-pub unsafe fn glommio::Shares::deref_mut<'a>(ptr: usize) -> &'a mut T
-pub unsafe fn glommio::Shares::drop(ptr: usize)
-pub unsafe fn glommio::Shares::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
-impl<T> tracing::instrument::Instrument for glommio::Shares
-impl<T> tracing::instrument::WithSubscriber for glommio::Shares
-impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::Shares where T: ?core::marker::Sized
 #[non_exhaustive] pub enum glommio::UnobservedPanic
 pub glommio::UnobservedPanic::Abort
 pub glommio::UnobservedPanic::Handler(alloc::sync::Arc<(dyn core::ops::function::Fn(alloc::boxed::Box<(dyn core::any::Any + core::marker::Send)>) + core::marker::Send + core::marker::Sync)>)
@@ -6790,7 +6248,7 @@ impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusi
 pub struct glommio::ExecutorProxy
 impl glommio::ExecutorProxy
 pub fn glommio::ExecutorProxy::all_task_queue_stats<V>(&self, output: V) -> V where V: core::iter::traits::collect::Extend<glommio::TaskQueueStats>
-pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
+pub fn glommio::ExecutorProxy::create_task_queue(&self, shares: glommio_core::shares::Shares, latency: glommio::Latency, name: &str) -> glommio::TaskQueueHandle
 pub fn glommio::ExecutorProxy::current_task_queue(&self) -> glommio::TaskQueueHandle
 pub fn glommio::ExecutorProxy::executor_stats(&self) -> glommio::ExecutorStats
 pub fn glommio::ExecutorProxy::id(&self) -> usize
@@ -7596,19 +7054,6 @@ pub unsafe fn glommio::TaskQueueStats::init(init: <T as crossbeam_epoch::atomic:
 impl<T> tracing::instrument::Instrument for glommio::TaskQueueStats
 impl<T> tracing::instrument::WithSubscriber for glommio::TaskQueueStats
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::TaskQueueStats where T: ?core::marker::Sized
-pub trait glommio::ByteSliceExt
-pub fn glommio::ByteSliceExt::read_at<D: core::convert::AsMut<[u8]> + ?core::marker::Sized>(&self, offset: usize, destination: &mut D) -> usize
-impl<T: core::convert::AsRef<[u8]> + ?core::marker::Sized> glommio::ByteSliceExt for T
-pub fn T::read_at<D>(&self, offset: usize, destination: &mut D) -> usize where D: core::convert::AsMut<[u8]> + ?core::marker::Sized
-pub trait glommio::ByteSliceMutExt
-pub fn glommio::ByteSliceMutExt::memset(&mut self, value: u8)
-pub fn glommio::ByteSliceMutExt::write_at<S: core::convert::AsRef<[u8]> + ?core::marker::Sized>(&mut self, offset: usize, src: &S) -> usize
-impl<T: core::convert::AsMut<[u8]> + ?core::marker::Sized> glommio::ByteSliceMutExt for T
-pub fn T::memset(&mut self, value: u8)
-pub fn T::write_at<S: core::convert::AsRef<[u8]> + ?core::marker::Sized>(&mut self, offset: usize, src: &S) -> usize
-pub trait glommio::SharesManager
-pub fn glommio::SharesManager::adjustment_period(&self) -> core::time::Duration
-pub fn glommio::SharesManager::shares(&self) -> usize
 pub trait glommio::StallDetectionHandler: core::fmt::Debug + core::marker::Send + core::marker::Sync
 pub fn glommio::StallDetectionHandler::signal(&self) -> u8
 pub fn glommio::StallDetectionHandler::stall(&self, detection: glommio::StallDetection<'_>)

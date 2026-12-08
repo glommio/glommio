@@ -81,15 +81,17 @@ impl<S: FromRawFd + AsRawFd + From<socket2::Socket>> FromRawFd for GlommioDatagr
 impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
     async fn consume_receive_buffer(&self, source: Source, buf: &mut [u8]) -> io::Result<usize> {
         let sz = source.collect_rw().await?;
-        let src = match source.extract_source_type() {
-            SourceType::SockRecv(mut buf) => {
-                let mut buf = buf.take().unwrap();
-                buf.trim_to_size(sz);
-                buf
+        match source.extract_source_type() {
+            SourceType::SockRecv(mut src) => {
+                if let Some(mut src) = src.take() {
+                    src.trim_to_size(sz);
+                    buf[0..sz].copy_from_slice(&src.as_bytes()[0..sz]);
+                } else {
+                    assert_eq!(sz, 0);
+                }
             }
             _ => unreachable!(),
-        };
-        buf[0..sz].copy_from_slice(&src.as_bytes()[0..sz]);
+        }
         self.rx_yolo.set(true);
         Ok(sz)
     }
@@ -133,17 +135,19 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
                     self.read_timeout.get(),
                 )?;
                 let real_len = source.collect_rw().await?;
-                let src = match source.extract_source_type() {
+                let copied = match source.extract_source_type() {
                     SourceType::SockRecv(mut dma) => {
-                        let mut dma = dma.take().unwrap();
-                        let copied = real_len.min(buf.len()).min(dma.len());
-                        dma.trim_to_size(copied);
-                        dma
+                        if let Some(mut dma) = dma.take() {
+                            let copied = real_len.min(buf.len()).min(dma.len());
+                            dma.trim_to_size(copied);
+                            buf[..copied].copy_from_slice(&dma.as_bytes()[..copied]);
+                            copied
+                        } else {
+                            0
+                        }
                     }
                     _ => unreachable!(),
                 };
-                let copied = src.len();
-                buf[..copied].copy_from_slice(&src.as_bytes()[..copied]);
                 self.rx_yolo.set(true);
                 Ok((copied, real_len > copied))
             }
@@ -183,9 +187,12 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         let sz = source.collect_rw().await?;
         match source.extract_source_type() {
             SourceType::SockRecvMsg(mut src, storage) => {
-                let mut src = src.take().unwrap();
-                src.trim_to_size(sz);
-                buf[0..sz].copy_from_slice(&src.as_bytes()[0..sz]);
+                if let Some(mut src) = src.take() {
+                    src.trim_to_size(sz);
+                    buf[0..sz].copy_from_slice(&src.as_bytes()[0..sz]);
+                } else {
+                    assert_eq!(sz, 0);
+                }
                 let addr = unsafe { storage.into_sockaddr()? };
                 self.rx_yolo.set(true);
                 Ok((sz, addr))

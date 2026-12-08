@@ -491,12 +491,15 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
 ///
 /// # Safety
 ///
-/// The `unsafe { storage.prepare(buf.as_mut_ptr(), len) }` call inside the
+/// The `unsafe { storage.prepare(buf_ptr, len) }` call inside the
 /// `UringOpDescriptor::SockRecvMsg` arm is sound because the preceding
-/// `assert!(slot.is_none())` guarantees this `SourceType::SockRecvMsg` has not
-/// yet been submitted to the kernel, and storing `buf` into `*slot = Some(buf)`
-/// inside the `Source` retained by `SourceMap` keeps `(buf_ptr, len)` live for
-/// kernel writes until CQE retirement (or ring teardown).
+/// `assert!(slot.is_none())` and `RecvMsgStorage::prepare`'s own
+/// single-preparation assertion guarantee this `SourceType::SockRecvMsg` has
+/// not yet been submitted to the kernel; when `len == 0`, `storage.prepare`
+/// configures zero iovecs and touches no buffer pointer, and when `len > 0`,
+/// storing `buf` into `*slot = Some(buf)` inside the `Source` retained by
+/// `SourceMap` keeps `(buf_ptr, len)` live for kernel writes until CQE
+/// retirement (or ring teardown).
 ///
 /// # Notes
 ///
@@ -697,14 +700,23 @@ where
         }
         UringOpDescriptor::SockRecv(len, flags) => {
             let len = len.min(MAX_RW_COUNT);
-            let mut buf = DmaBuffer::new(len).expect("failed to allocate buffer");
-            let entry = opcode::Recv::new(fd, buf.as_mut_ptr(), entry_len(len))
+            let mut buf = if len == 0 {
+                None
+            } else {
+                Some(DmaBuffer::new(len).expect("failed to allocate buffer"))
+            };
+            let buf_ptr = buf.as_mut().map_or(ptr::null_mut(), DmaBuffer::as_mut_ptr);
+            let entry = opcode::Recv::new(fd, buf_ptr, entry_len(len))
                 .flags(flags)
                 .build();
             source_map.peek_source_mut(from_user_data(op.user_data), |mut src| {
                 match &mut src.source_type {
                     SourceType::SockRecv(slot) => {
-                        *slot = Some(buf);
+                        assert!(
+                            slot.is_none(),
+                            "SockRecv source already has a receive buffer attached"
+                        );
+                        *slot = buf;
                     }
                     _ => unreachable!(),
                 };
@@ -712,7 +724,12 @@ where
             entry
         }
         UringOpDescriptor::SockRecvMsg(len, flags) => {
-            let mut buf = DmaBuffer::new(len).expect("failed to allocate buffer");
+            let len = len.min(MAX_RW_COUNT);
+            let mut buf = if len == 0 {
+                None
+            } else {
+                Some(DmaBuffer::new(len).expect("failed to allocate buffer"))
+            };
             source_map.peek_source_mut(from_user_data(op.user_data), |mut src| {
                 match &mut src.source_type {
                     SourceType::SockRecvMsg(slot, storage) => {
@@ -720,9 +737,10 @@ where
                             slot.is_none(),
                             "SockRecvMsg source already has a receive buffer attached"
                         );
-                        let hdr = unsafe { storage.prepare(buf.as_mut_ptr(), len) };
+                        let buf_ptr = buf.as_mut().map_or(ptr::null_mut(), DmaBuffer::as_mut_ptr);
+                        let hdr = unsafe { storage.prepare(buf_ptr, len) };
                         let entry = opcode::RecvMsg::new(fd, hdr).flags(flags as u32).build();
-                        *slot = Some(buf);
+                        *slot = buf;
                         entry
                     }
                     _ => unreachable!("Expected SockRecvMsg source type"),
@@ -8325,6 +8343,123 @@ mod tests {
             );
             assert_eq!(map2.borrow().occupied(), 0);
             assert_eq!(map2.borrow().link_timeout_occupied(), 0);
+        }
+
+        /// Verifies that zero-length `SockRecv` and `SockRecvMsg` descriptors
+        /// build valid SQEs without allocating a `DmaBuffer`, leave the buffer
+        /// slot `None`, and still decode peer addresses cleanly on completion.
+        ///
+        /// # Safety
+        ///
+        /// Simulated kernel writes target `msg_name` and `msg_namelen` in the
+        /// `RecvMsgStorage` retained by `SourceMap` until `process_one_event`
+        /// retires the CQE.
+        #[test]
+        fn empty_sock_recv_and_recvmsg_build_sqes_without_allocating() {
+            let recv_source = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::SockRecv(None),
+                None,
+                None,
+            );
+            let mut ring = MockRing::new();
+            let mut map = SourceMap::default();
+            queue_request_into_ring(
+                &mut ring,
+                &recv_source,
+                UringOpDescriptor::SockRecv(0, libc::MSG_PEEK),
+                &mut map,
+            );
+            let ops = ring.extract_next_chain(&mut map);
+            assert_eq!(ops.len(), 1);
+            let ud = ops[0].user_data;
+            let entry = fill_sqe(&ops[0], |_| None, &mut map);
+            assert_eq!(sqe_addr(&entry), 0);
+            assert_eq!(sqe_user_data(&entry), ud);
+            assert!(matches!(
+                &*recv_source.source_type(),
+                SourceType::SockRecv(None)
+            ));
+
+            let map = Rc::new(RefCell::new(map));
+            process_one_event(
+                Some(synthetic_cqe(ud, 0)),
+                |_| None,
+                |_, r| r,
+                map.clone(),
+                0,
+            );
+            assert_eq!(recv_source.result().unwrap().unwrap(), 0);
+            assert!(matches!(
+                recv_source.extract_source_type(),
+                SourceType::SockRecv(None)
+            ));
+
+            let recvmsg_source = Source::new(
+                IoRequirements::default(),
+                -1,
+                SourceType::SockRecvMsg(None, crate::sys::source::RecvMsgStorage::new()),
+                None,
+                None,
+            );
+            let hdr_ptr = match &*recvmsg_source.source_type() {
+                SourceType::SockRecvMsg(_, storage) => storage.as_msghdr_ptr(),
+                other => panic!("unexpected source type: {other:?}"),
+            };
+            let mut map2 = SourceMap::default();
+            queue_request_into_ring(
+                &mut ring,
+                &recvmsg_source,
+                UringOpDescriptor::SockRecvMsg(0, libc::MSG_PEEK),
+                &mut map2,
+            );
+            let ops2 = ring.extract_next_chain(&mut map2);
+            assert_eq!(ops2.len(), 1);
+            let ud2 = ops2[0].user_data;
+            let entry2 = fill_sqe(&ops2[0], |_| None, &mut map2);
+            assert_eq!(sqe_addr(&entry2), hdr_ptr.addr() as u64);
+            assert!(matches!(
+                &*recvmsg_source.source_type(),
+                SourceType::SockRecvMsg(None, _)
+            ));
+
+            let peer = nix::sys::socket::SockaddrIn::from(std::net::SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                4321,
+            ));
+            let peer_len = nix::sys::socket::SockaddrLike::len(&peer);
+            let sqe_hdr_ptr = hdr_ptr.with_addr(sqe_addr(&entry2) as usize);
+            unsafe {
+                assert!(std::ptr::addr_of!((*sqe_hdr_ptr).msg_iov).read().is_null());
+                assert_eq!(std::ptr::addr_of!((*sqe_hdr_ptr).msg_iovlen).read(), 0);
+                let name_ptr = std::ptr::addr_of!((*sqe_hdr_ptr).msg_name).read();
+                std::ptr::copy_nonoverlapping(
+                    nix::sys::socket::SockaddrLike::as_ptr(&peer).cast::<u8>(),
+                    name_ptr.cast::<u8>(),
+                    peer_len as usize,
+                );
+                std::ptr::addr_of_mut!((*sqe_hdr_ptr).msg_namelen).write(peer_len);
+            }
+
+            let map2 = Rc::new(RefCell::new(map2));
+            process_one_event(
+                Some(synthetic_cqe(ud2, 0)),
+                |_| None,
+                |_, r| r,
+                map2.clone(),
+                0,
+            );
+            assert_eq!(recvmsg_source.result().unwrap().unwrap(), 0);
+            match recvmsg_source.extract_source_type() {
+                SourceType::SockRecvMsg(None, storage) => {
+                    let decoded: nix::sys::socket::SockaddrIn =
+                        unsafe { storage.into_sockaddr().unwrap() };
+                    assert_eq!(decoded.ip(), Ipv4Addr::LOCALHOST);
+                    assert_eq!(decoded.port(), 4321);
+                }
+                other => panic!("unexpected source type: {other:?}"),
+            }
         }
 
         /// Verifies the exact `SleepableRing::install_eventfd` lifecycle

@@ -2114,4 +2114,94 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
         });
     }
+
+    /// Regression test for #124: `UnixDatagram` `peek`, `recv`, `peek_from`,
+    /// and `recv_from` with an empty buffer must not panic inside the reactor
+    /// on either the immediate `yolo` path or the blocking `io_uring` path,
+    /// must wait for a datagram (honoring `read_timeout`), and must preserve
+    /// peek vs. consume semantics.
+    #[test]
+    fn unix_datagram_empty_buffer_peek_and_recv_both_yolo_and_ring() {
+        test_executor!(async move {
+            let (a, b) = UnixDatagram::pair().unwrap();
+            a.send(b"x").await.unwrap();
+            assert_eq!(b.peek(&mut []).await.unwrap(), 0);
+            let mut one = [0u8; 4];
+            assert_eq!(b.recv(&mut one).await.unwrap(), 1);
+            assert_eq!(&one[..1], b"x");
+
+            a.send(b"drop_yolo").await.unwrap();
+            assert_eq!(b.recv(&mut []).await.unwrap(), 0);
+            a.send(b"after_yolo").await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = b.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"after_yolo");
+
+            let delayed = crate::spawn_local(async move {
+                crate::timer::Timer::new(Duration::from_millis(15)).await;
+                a.send(b"ring_peek").await.unwrap();
+                crate::timer::Timer::new(Duration::from_millis(15)).await;
+                a.send(b"ring_drop").await.unwrap();
+                a.send(b"ring_keep").await.unwrap();
+                a
+            });
+            assert_eq!(b.peek(&mut []).await.unwrap(), 0);
+            let n = b.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ring_peek");
+
+            assert_eq!(b.recv(&mut []).await.unwrap(), 0);
+            let n = b.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ring_keep");
+            let _a = delayed.await;
+
+            b.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let err: io::Error = b.peek(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            let err: io::Error = b.recv(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+            let dir = make_tmp_test_directory("unix_dgram_empty_buf");
+            let rx_path = dir.path.join("rx.sock");
+            let tx_path = dir.path.join("tx.sock");
+            let rx = UnixDatagram::bind(&rx_path).unwrap();
+            let tx = UnixDatagram::bind(&tx_path).unwrap();
+
+            tx.send_to(b"hello", &rx_path).await.unwrap();
+            let (sz, addr) = rx.peek_from(&mut []).await.unwrap();
+            assert_eq!(sz, 0);
+            assert_eq!(addr.path(), Some(tx_path.as_path()));
+            let (sz, addr) = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..sz], b"hello");
+            assert_eq!(addr.path(), Some(tx_path.as_path()));
+
+            let rx_path_clone = rx_path.clone();
+            let sender = crate::spawn_local(async move {
+                crate::timer::Timer::new(Duration::from_millis(15)).await;
+                tx.send_to(b"from_ring_peek", &rx_path_clone).await.unwrap();
+                crate::timer::Timer::new(Duration::from_millis(15)).await;
+                tx.send_to(b"from_ring_drop", &rx_path_clone).await.unwrap();
+                tx.send_to(b"from_ring_keep", &rx_path_clone).await.unwrap();
+                tx
+            });
+            let (sz, addr) = rx.peek_from(&mut []).await.unwrap();
+            assert_eq!(sz, 0);
+            assert_eq!(addr.path(), Some(tx_path.as_path()));
+            let (sz, _) = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..sz], b"from_ring_peek");
+
+            let (sz, addr) = rx.recv_from(&mut []).await.unwrap();
+            assert_eq!(sz, 0);
+            assert_eq!(addr.path(), Some(tx_path.as_path()));
+            let (sz, _) = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..sz], b"from_ring_keep");
+            let _tx = sender.await;
+
+            rx.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let err: io::Error = rx.peek_from(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            let err: io::Error = rx.recv_from(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        });
+    }
 }

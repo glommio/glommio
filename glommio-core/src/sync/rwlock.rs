@@ -162,9 +162,7 @@ impl<T> Future for Waiter<'_, T> {
                             let wakers = RwLock::<T>::wake_up_fibers(&mut rw);
                             rw.debug_assert_invariants();
                             drop(rw);
-                            let wake_guard = scopeguard::guard(wakers, wake_all);
-                            drop(displaced);
-                            drop(wake_guard);
+                            drop_and_wake_all(displaced, wakers);
                         } else {
                             rw.debug_assert_invariants();
                             drop(rw);
@@ -181,6 +179,61 @@ impl<T> Future for Waiter<'_, T> {
                 }
             }
         }
+    }
+}
+
+/// Drops an optional displaced or cancelled waker and wakes every waker in
+/// `wakers` outside any lock state borrow.
+///
+/// With the `std` feature enabled, both the drop and all wake calls share a
+/// single panic boundary: every waker is still woken even if dropping
+/// `dropped` or waking an earlier waiter panics, secondary panics (and all
+/// panics when already unwinding) are suppressed, and at most the first panic
+/// is resumed when not already unwinding.
+///
+/// Without `std`, `core` provides no unwind containment; on `panic = "unwind"`
+/// a drop guard still drains and wakes `wakers` if dropping `dropped` or an
+/// earlier wake panics (standard Rust double-panic rules apply if a second
+/// panic occurs while unwinding), and on `panic = "abort"` each operation runs
+/// directly.
+fn drop_and_wake_all(dropped: Option<Waker>, wakers: Wakers) {
+    #[cfg(feature = "std")]
+    {
+        use std::panic::{self, AssertUnwindSafe};
+
+        if dropped.is_none() && wakers.is_empty() {
+            return;
+        }
+        let unwinding = std::thread::panicking();
+        let mut panicked = None;
+        if let Some(waker) = dropped {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(waker))) {
+                if !unwinding {
+                    panicked = Some(payload);
+                } else {
+                    let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
+                }
+            }
+        }
+        for waker in wakers {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || waker.wake())) {
+                if !unwinding && panicked.is_none() {
+                    panicked = Some(payload);
+                } else {
+                    let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
+                }
+            }
+        }
+        if let Some(payload) = panicked {
+            panic::resume_unwind(payload);
+        }
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        let wake_guard = scopeguard::guard(wakers, wake_all);
+        drop(dropped);
+        drop(wake_guard);
     }
 }
 
@@ -201,12 +254,16 @@ impl<T> PinnedDrop for Waiter<'_, T> {
         } else if pinned_node.is_parked() {
             let mut state = this.rw.state.borrow_mut();
             let removed = Waiter::<T>::remove_from_waiting_queue(pinned_node, &mut state);
-            if removed && *pinned_node.tag() == WaiterKind::Writer && !state.closed {
+            let cancelled_waker = pinned_node.take_waker();
+            let wakers = if removed && *pinned_node.tag() == WaiterKind::Writer && !state.closed {
                 let wakers = RwLock::<T>::wake_up_fibers(&mut state);
                 state.debug_assert_invariants();
-                drop(state);
-                wake_all(wakers);
-            }
+                wakers
+            } else {
+                Wakers::new()
+            };
+            drop(state);
+            drop_and_wake_all(cancelled_waker, wakers);
         }
     }
 }
@@ -1326,6 +1383,178 @@ mod tests {
         };
         assert_eq!(*guard, 42);
         drop(guard);
+        assert_counts(&rw, 0, 0, 0);
+    }
+
+    /// Cancelling a parked writer whose own waker panics on final drop while
+    /// waking trailing readers whose waker panics on wake must keep both in a
+    /// single panic boundary: every trailing reader is still woken and at most
+    /// one panic escapes instead of double-panic aborting.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cancelled_writer_waker_drop_and_handoff_wake_share_one_panic_boundary() {
+        use alloc::sync::Arc;
+        use core::{
+            pin::pin,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use std::panic::{self, AssertUnwindSafe};
+
+        struct PanicOnDropWaker(Arc<AtomicBool>);
+
+        impl Drop for PanicOnDropWaker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("writer waker drop panic");
+            }
+        }
+
+        impl std::task::Wake for PanicOnDropWaker {
+            fn wake(self: Arc<Self>) {
+                unreachable!("cancelled writer should not be woken");
+            }
+        }
+
+        struct PanicOnWakeWaker(Arc<AtomicBool>);
+
+        impl std::task::Wake for PanicOnWakeWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("reader wake panic");
+            }
+        }
+
+        let rw = RwLock::new(7u32);
+        let r0 = rw.try_read().unwrap();
+        let writer_dropped = Arc::new(AtomicBool::new(false));
+        let r1_woken = Arc::new(AtomicBool::new(false));
+        let (r2_flag, r2_waker) = flagged_waker();
+
+        let mut r1 = pin!(rw.read());
+        let mut r2 = pin!(rw.read());
+
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut w = pin!(rw.write());
+            {
+                let writer_waker = Waker::from(Arc::new(PanicOnDropWaker(writer_dropped.clone())));
+                assert!(w
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&writer_waker))
+                    .is_pending());
+            }
+            let r1_waker = Waker::from(Arc::new(PanicOnWakeWaker(r1_woken.clone())));
+            assert!(r1
+                .as_mut()
+                .poll(&mut Context::from_waker(&r1_waker))
+                .is_pending());
+            assert!(r2
+                .as_mut()
+                .poll(&mut Context::from_waker(&r2_waker))
+                .is_pending());
+            assert_counts(&rw, 1, 0, 0);
+            assert!(!writer_dropped.load(Ordering::Relaxed));
+        }));
+
+        assert!(res.is_err());
+        assert!(writer_dropped.load(Ordering::Relaxed));
+        assert!(r1_woken.load(Ordering::Relaxed));
+        assert!(was_woken(&r2_flag));
+        assert_counts(&rw, 0, 0, 2);
+
+        let Poll::Ready(Ok(g1)) = r1.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("first trailing reader must acquire");
+        };
+        let Poll::Ready(Ok(g2)) = r2.as_mut().poll(&mut Context::from_waker(&r2_waker)) else {
+            panic!("second trailing reader must acquire");
+        };
+        assert_eq!((*g1, *g2), (7, 7));
+        drop((r0, g1, g2));
+        assert_counts(&rw, 0, 0, 0);
+    }
+
+    /// Dropping a parked writer during an outer unwind must still wake trailing
+    /// readers and suppress panics from both the cancelled writer's waker drop
+    /// and the woken readers' wakers so the outer panic remains catchable.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cancelled_writer_handoff_during_outer_unwind_does_not_abort() {
+        use alloc::sync::Arc;
+        use core::{
+            pin::pin,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use std::panic::{self, AssertUnwindSafe};
+
+        struct PanicOnDropWaker(Arc<AtomicBool>);
+
+        impl Drop for PanicOnDropWaker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("writer waker drop panic during unwind");
+            }
+        }
+
+        impl std::task::Wake for PanicOnDropWaker {
+            fn wake(self: Arc<Self>) {
+                unreachable!("cancelled writer should not be woken");
+            }
+        }
+
+        struct PanicOnWakeWaker(Arc<AtomicBool>);
+
+        impl std::task::Wake for PanicOnWakeWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("reader wake panic during unwind");
+            }
+        }
+
+        let rw = RwLock::new(9u32);
+        let r0 = rw.try_read().unwrap();
+        let writer_dropped = Arc::new(AtomicBool::new(false));
+        let r1_woken = Arc::new(AtomicBool::new(false));
+        let (r2_flag, r2_waker) = flagged_waker();
+
+        let mut r1 = pin!(rw.read());
+        let mut r2 = pin!(rw.read());
+
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut w = pin!(rw.write());
+            {
+                let writer_waker = Waker::from(Arc::new(PanicOnDropWaker(writer_dropped.clone())));
+                assert!(w
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&writer_waker))
+                    .is_pending());
+            }
+            let r1_waker = Waker::from(Arc::new(PanicOnWakeWaker(r1_woken.clone())));
+            assert!(r1
+                .as_mut()
+                .poll(&mut Context::from_waker(&r1_waker))
+                .is_pending());
+            assert!(r2
+                .as_mut()
+                .poll(&mut Context::from_waker(&r2_waker))
+                .is_pending());
+            assert!(!writer_dropped.load(Ordering::Relaxed));
+            panic!("outer panic");
+        }));
+
+        let payload = res.expect_err("outer panic must remain catchable");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer panic"));
+        assert!(writer_dropped.load(Ordering::Relaxed));
+        assert!(r1_woken.load(Ordering::Relaxed));
+        assert!(was_woken(&r2_flag));
+        assert_counts(&rw, 0, 0, 2);
+
+        let Poll::Ready(Ok(g1)) = r1.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("first trailing reader must acquire after outer unwind");
+        };
+        let Poll::Ready(Ok(g2)) = r2.as_mut().poll(&mut Context::from_waker(&r2_waker)) else {
+            panic!("second trailing reader must acquire after outer unwind");
+        };
+        assert_eq!((*g1, *g2), (9, 9));
+        drop((r0, g1, g2));
         assert_counts(&rw, 0, 0, 0);
     }
 }

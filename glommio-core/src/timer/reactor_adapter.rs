@@ -241,6 +241,44 @@ impl<I: MonotonicInstant> ReactorTimers<I> {
         }
     }
 
+    /// Attempts to register a timer without reading a clock.
+    ///
+    /// Returns `Ok(id)` on the fast path, or `Err(waker)` when the wheel needs
+    /// a fresh clock reading first (either to initialize the lazy latency wheel
+    /// or to catch up an empty wheel whose anchor is more than
+    /// `EMPTY_INSERT_CATCHUP` behind `expires_at`), allowing callers to read
+    /// the clock after releasing any surrounding `RefCell` borrow.
+    pub(crate) fn try_insert_without_clock(
+        &mut self,
+        expires_at: I,
+        waker: Waker,
+        latency: bool,
+    ) -> Result<TimerId, Waker> {
+        let tracked = if latency {
+            let Some(tracked) = self.latency.as_deref_mut() else {
+                return Err(waker);
+            };
+            tracked
+        } else {
+            &mut self.wheel
+        };
+        if tracked.wheel.is_empty()
+            && expires_at.saturating_duration_since(tracked.wheel.last_advanced())
+                >= EMPTY_INSERT_CATCHUP
+        {
+            return Err(waker);
+        }
+        Ok(TimerId {
+            key: tracked.insert(
+                None,
+                || unreachable!("catchup threshold checked above"),
+                expires_at,
+                waker,
+            ),
+            latency,
+        })
+    }
+
     /// Like [`Self::insert_with_clock`], reusing a clock reading `now` already
     /// taken by the caller so an empty wheel catches up in O(1) without a
     /// second clock read.

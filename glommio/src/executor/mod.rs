@@ -1181,14 +1181,13 @@ impl<T> PoolThreadHandles<T> {
     }
 }
 
-/// Whether a task queue's slice of the executor that owns `reactor` is known
+/// Whether a task queue's slice of the executor with `executor_id` is known
 /// to be running on this thread: false outside its run, during another
 /// executor's, and while its queues are borrowed.
-pub(crate) fn slice_is_running_on(reactor: &reactor::Reactor) -> bool {
+#[inline]
+pub(crate) fn slice_is_running_on_id(executor_id: usize) -> bool {
     CoreContext::<LinuxBackend>::with_optional(|context| {
-        context.is_some_and(|context| {
-            std::ptr::eq(Rc::as_ptr(context.backend().reactor()), reactor) && context.in_slice_try()
-        })
+        context.is_some_and(|context| context.id() == executor_id && context.in_slice_try())
     })
 }
 

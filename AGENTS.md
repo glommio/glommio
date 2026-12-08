@@ -98,7 +98,8 @@ cargo test -p glommio-core --lib --release -- window_model --nocapture    # wide
 WINDOW_MODEL_EVENTS=16 cargo test -p glommio-core --lib --release -- window_model::tests::current_rule  # deep
 WINDOW_MODEL_PRINT_FINGERPRINTS=1 cargo test -p glommio-core --lib -- window_model::tests::mirrored --nocapture
 ```
-The model also relies on `Reactor::react` running timer wakers before `sys.wait` drains the rings and on
+The model also relies on `CoreReactor::react` running timer wakers before `ReactorDriver::wait` drains completions (with
+`LinuxUringDriver` forwarding to `sys.wait_with_recheck`) and on
 `LinuxBackend` forwarding `prepare_round_iteration`, `react`, `spin_poll`, and `before_park` in accordance with
 `ExecutorBackend::react`'s contract, which no fingerprint covers: review the model by hand if that order changes.
 CI runs these tests under nextest, with the `ci` profile and, in one job, the musl target; reproduce that with

@@ -297,7 +297,19 @@ pub struct CpuSet(HashSet<CpuLocation>);
 
 impl Hash for CpuSet {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for loc in &self.0 {
+        let mut locs: Vec<&CpuLocation> = self.0.iter().collect();
+        locs.sort_unstable_by_key(|loc| {
+            let &CpuLocation {
+                cpu,
+                core,
+                package,
+                numa_node,
+                cache_domain,
+            } = *loc;
+            (cpu, core, package, numa_node, cache_domain)
+        });
+        locs.len().hash(state);
+        for loc in locs {
             loc.hash(state);
         }
     }
@@ -1484,5 +1496,98 @@ mod test {
             i += 1
         }
         assert_eq!(i, expected.len());
+    }
+
+    /// Regression test (#125): equal `CpuSet`s (and `PoolPlacement`s wrapping
+    /// them) must always produce the same hash regardless of `HashSet` seed or
+    /// insertion order, including when entries share a `cpu` id and differ only
+    /// in other topology fields.
+    #[test]
+    fn cpuset_hash_agrees_with_eq() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let base_locs: Vec<CpuLocation> = (0..64)
+            .map(|i| CpuLocation {
+                cpu: i,
+                core: i / 2,
+                package: i / 32,
+                numa_node: i / 16,
+                cache_domain: i / 8,
+            })
+            .collect();
+
+        let reference = CpuSet::from_iter(base_locs.iter().cloned());
+        let expected_hash = hash_of(&reference);
+        let mut sets = HashSet::new();
+        for _ in 0..32 {
+            let copy = CpuSet::from_iter(base_locs.iter().cloned());
+            assert_eq!(copy, reference);
+            assert_eq!(hash_of(&copy), expected_hash);
+            sets.insert(copy);
+        }
+        assert_eq!(sets.len(), 1);
+
+        let mut placements = HashSet::new();
+        for _ in 0..16 {
+            let copy = CpuSet::from_iter(base_locs.iter().rev().cloned());
+            placements.insert(PoolPlacement::MaxSpread(2, Some(copy)));
+        }
+        assert_eq!(placements.len(), 1);
+
+        let tie_locs = [
+            CpuLocation {
+                cpu: 0,
+                core: 0,
+                package: 0,
+                numa_node: 0,
+                cache_domain: 0,
+            },
+            CpuLocation {
+                cpu: 0,
+                core: 1,
+                package: 0,
+                numa_node: 0,
+                cache_domain: 0,
+            },
+            CpuLocation {
+                cpu: 0,
+                core: 0,
+                package: 1,
+                numa_node: 0,
+                cache_domain: 0,
+            },
+            CpuLocation {
+                cpu: 0,
+                core: 0,
+                package: 0,
+                numa_node: 1,
+                cache_domain: 0,
+            },
+            CpuLocation {
+                cpu: 0,
+                core: 0,
+                package: 0,
+                numa_node: 0,
+                cache_domain: 1,
+            },
+        ];
+        let mut tie_sets = HashSet::new();
+        for _ in 0..32 {
+            tie_sets.insert(CpuSet::from_iter(tie_locs.iter().cloned()));
+            tie_sets.insert(CpuSet::from_iter(tie_locs.iter().rev().cloned()));
+        }
+        assert_eq!(tie_sets.len(), 1);
+
+        let mut online_sets = HashSet::new();
+        for _ in 0..20 {
+            online_sets.insert(CpuSet::online().unwrap());
+        }
+        assert_eq!(online_sets.len(), 1);
     }
 }

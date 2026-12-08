@@ -365,44 +365,186 @@ fn react_runs_due_timer_wakers_before_driver_wait() {
 
 #[test]
 fn react_retries_on_deferred_and_fired_latency_timer_without_double_parking() {
-    let driver = SimDriver::new();
-    let state = Rc::clone(&driver.state);
-    let reactor = Rc::new(CoreReactor::new(driver));
-    reactor.inform_latency_queues(true);
+    for trigger_fired in [false, true] {
+        let driver = SimDriver::new();
+        let state = Rc::clone(&driver.state);
+        let reactor = Rc::new(CoreReactor::new(driver));
+        reactor.inform_latency_queues(true);
 
-    let now = reactor.clock().now();
-    let first_woken = Arc::new(AtomicFlagWaker(std::sync::atomic::AtomicBool::new(false)));
-    let first = reactor.insert_timer(
-        now.checked_add(Duration::from_millis(5)).unwrap(),
-        Waker::from(Arc::clone(&first_woken)),
-    );
-    assert!(first.is_latency());
-    assert_eq!(state.hastened_deadlines.borrow().len(), 1);
+        let now = reactor.clock().now();
+        let first_woken = Arc::new(AtomicFlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let first = reactor.insert_timer(
+            now.checked_add(Duration::from_millis(5)).unwrap(),
+            Waker::from(Arc::clone(&first_woken)),
+        );
+        assert!(first.is_latency());
+        assert_eq!(state.hastened_deadlines.borrow().len(), 1);
 
-    let deferred_woken = Arc::new(AtomicFlagWaker(std::sync::atomic::AtomicBool::new(false)));
-    {
-        let r = Rc::clone(&reactor);
-        let st = Rc::clone(&state);
-        let flag = Arc::clone(&deferred_woken);
-        *state.on_wait.borrow_mut() = Some(alloc::boxed::Box::new(move || {
-            let cur = r.clock().now();
-            let id = r.insert_timer(cur, Waker::from(flag));
-            assert!(id.is_latency());
-            st.latency_deferred_once.set(true);
-        }));
+        let retry_woken = Arc::new(AtomicFlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        {
+            let r = Rc::clone(&reactor);
+            let st = Rc::clone(&state);
+            let flag = Arc::clone(&retry_woken);
+            *state.on_wait.borrow_mut() = Some(alloc::boxed::Box::new(move || {
+                let cur = r.clock().now();
+                let id = r.insert_timer(cur, Waker::from(flag));
+                assert!(id.is_latency());
+                if trigger_fired {
+                    st.latency_fired_once.set(true);
+                } else {
+                    st.latency_deferred_once.set(true);
+                }
+            }));
+        }
+
+        let parked = reactor.react(|| None, true).unwrap();
+        assert!(
+            parked,
+            "retry pass must preserve Ok(true) (trigger_fired={trigger_fired})"
+        );
+        assert_eq!(
+            state.park_calls.get(),
+            1,
+            "retry pass must not park a second time (trigger_fired={trigger_fired})"
+        );
+        assert_eq!(state.wait_calls.get(), 2);
+        assert!(first_woken.0.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(retry_woken.0.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(crate::reactor::internal::defer_next_react_recheck(&reactor));
+    }
+}
+
+#[test]
+fn update_timer_waker_releases_borrow_before_cloning_replacement_waker() {
+    use core::task::{RawWaker, RawWakerVTable};
+
+    std::thread_local! {
+        static CLONE_HOOK: RefCell<Option<alloc::boxed::Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+        static DROP_HOOK: RefCell<Option<alloc::boxed::Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
     }
 
-    let parked = reactor.react(|| None, true).unwrap();
-    assert!(parked, "retry pass must preserve Ok(true)");
-    assert_eq!(
-        state.park_calls.get(),
-        1,
-        "retry pass must not park a second time"
+    struct HookData;
+
+    /// # Safety
+    /// `data` is an `Arc<HookData>` pointer produced by `Arc::into_raw` with a
+    /// matching `Arc::from_raw` in `drop_waker` and `Arc::increment_strong_count`
+    /// in `clone_waker`.
+    #[allow(unsafe_code)]
+    unsafe fn clone_waker(data: *const ()) -> RawWaker {
+        if let Some(hook) = CLONE_HOOK.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+        unsafe { Arc::increment_strong_count(data.cast::<HookData>()) };
+        RawWaker::new(data, &VTABLE)
+    }
+
+    /// # Safety
+    /// Consumes one `Arc<HookData>` reference produced by `Arc::into_raw` or
+    /// `clone_waker`.
+    #[allow(unsafe_code)]
+    unsafe fn wake_waker(data: *const ()) {
+        unsafe { drop_waker(data) };
+    }
+
+    fn wake_by_ref(_data: *const ()) {}
+
+    /// # Safety
+    /// Consumes one `Arc<HookData>` reference produced by `Arc::into_raw` or
+    /// `clone_waker`.
+    #[allow(unsafe_code)]
+    unsafe fn drop_waker(data: *const ()) {
+        if let Some(hook) = DROP_HOOK.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+        drop(unsafe { Arc::from_raw(data.cast::<HookData>()) });
+    }
+
+    static VTABLE: RawWakerVTable =
+        RawWakerVTable::new(clone_waker, wake_waker, wake_by_ref, drop_waker);
+
+    /// Builds a `Waker` backed by `VTABLE`, which preserves `Arc<HookData>`
+    /// reference counts across clone, wake, and drop.
+    #[allow(unsafe_code)]
+    fn make_hook_waker() -> Waker {
+        let ptr = Arc::into_raw(Arc::new(HookData)).cast::<()>();
+        unsafe { Waker::from_raw(RawWaker::new(ptr, &VTABLE)) }
+    }
+
+    let _clear_hooks = scopeguard::guard((), |()| {
+        CLONE_HOOK.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+        DROP_HOOK.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    });
+
+    let driver = SimDriver::new();
+    let reactor = Rc::new(CoreReactor::new(driver));
+    let deadline = reactor
+        .clock()
+        .now()
+        .checked_add(Duration::from_secs(10))
+        .unwrap();
+
+    let id = reactor.insert_timer(deadline, Waker::noop().clone());
+    let extra = Rc::new(Cell::new(None));
+    CLONE_HOOK.with(|cell| {
+        let r = Rc::clone(&reactor);
+        let extra = Rc::clone(&extra);
+        *cell.borrow_mut() = Some(alloc::boxed::Box::new(move || {
+            assert!(r.timer_exists(id));
+            let other = r.insert_timer(deadline, Waker::noop().clone());
+            extra.set(Some(other));
+        }));
+    });
+    let replacement = make_hook_waker();
+    let displaced = reactor
+        .update_timer_waker(id, &replacement)
+        .expect("timer must still be live");
+    assert!(displaced.is_some());
+    assert!(extra
+        .get()
+        .is_some_and(|other| reactor.remove_timer(other).is_some()));
+
+    assert!(
+        reactor
+            .update_timer_waker(id, &replacement)
+            .expect("same-waker update must succeed")
+            .is_none(),
+        "matching waker must not displace or clone"
     );
-    assert_eq!(state.wait_calls.get(), 2);
-    assert!(first_woken.0.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(deferred_woken.0.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(crate::reactor::internal::defer_next_react_recheck(&reactor));
+
+    let drop_checked = Rc::new(Cell::new(false));
+    CLONE_HOOK.with(|cell| {
+        let r = Rc::clone(&reactor);
+        let checked = Rc::clone(&drop_checked);
+        *cell.borrow_mut() = Some(alloc::boxed::Box::new(move || {
+            assert!(r.remove_timer(id).is_some());
+            DROP_HOOK.with(|drop_cell| {
+                let r2 = Rc::clone(&r);
+                *drop_cell.borrow_mut() = Some(alloc::boxed::Box::new(move || {
+                    assert!(!r2.timer_exists(id));
+                    let tmp = r2.insert_timer(deadline, Waker::noop().clone());
+                    assert!(r2.remove_timer(tmp).is_some());
+                    checked.set(true);
+                }));
+            });
+        }));
+    });
+    let removed_during_clone = make_hook_waker();
+    assert!(
+        reactor
+            .update_timer_waker(id, &removed_during_clone)
+            .is_none(),
+        "removing the timer inside Waker::clone must return None"
+    );
+    assert!(
+        drop_checked.get(),
+        "unused replacement clone must drop outside the timers borrow"
+    );
 }
 
 #[test]

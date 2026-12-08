@@ -29,6 +29,11 @@ const EMPTY_INSERT_CATCHUP: Duration = Duration::from_secs(60);
 
 /// A registered timer: its handle in the wheel that holds it, and which
 /// wheel that is.
+///
+/// Handles are local to the [`ReactorTimers`] (and [`CoreReactor`](crate::reactor::CoreReactor))
+/// that issued them: passing a handle to a different timer set or reactor may
+/// match and affect an unrelated timer with the same wheel-local slot and
+/// generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimerId {
     key: Key,
@@ -314,6 +319,33 @@ impl<I: MonotonicInstant> ReactorTimers<I> {
             return Some(None);
         }
         Some(Some(mem::replace(current, waker.clone())))
+    }
+
+    /// Returns `None` when `id` no longer names a live timer, `Some(true)`
+    /// when its stored waker already satisfies [`Waker::will_wake`], or
+    /// `Some(false)` when a replacement clone is required.
+    #[inline]
+    pub(crate) fn waker_matches(&self, id: TimerId, waker: &Waker) -> Option<bool> {
+        let wheel = if id.latency {
+            &self.latency.as_deref()?.wheel
+        } else {
+            &self.wheel.wheel
+        };
+        Some(wheel.get(id.key)?.will_wake(waker))
+    }
+
+    /// Installs an already-cloned `waker` on `id`, returning `Ok(displaced)`
+    /// if `id` is still live or `Err(waker)` if `id` disappeared before the
+    /// swap so the caller can drop `waker` outside any surrounding borrow.
+    #[inline]
+    pub(crate) fn replace_waker(&mut self, id: TimerId, waker: Waker) -> Result<Waker, Waker> {
+        let Some(current) = self
+            .tracked_wheel_of(id)
+            .and_then(|tracked| tracked.wheel.get_mut(id.key))
+        else {
+            return Err(waker);
+        };
+        Ok(mem::replace(current, waker))
     }
 
     /// Whether a handle still names a live timer.

@@ -97,7 +97,13 @@ pub trait ReactorDriver {
     }
 
     /// Submits and reaps platform events, optionally blocking when `may_sleep`
-    /// is `true`.
+    /// is `true` and no work has been made runnable.
+    ///
+    /// `woke` is the number of tasks already woken during the current pass's
+    /// timer and remote-event drain. Drivers **must not** block whenever
+    /// `!may_sleep`, `woke > 0`, or the driver's own pre-sleep event drain
+    /// wakes any task; blocking with runnable work can stall the executor
+    /// indefinitely until an unrelated external event arrives.
     ///
     /// `next_user_timer` is computed lazily only if the driver commits to
     /// sleeping. `latency_timer` provides the earliest armed latency timer's
@@ -142,6 +148,11 @@ pub trait ReactorDriver {
 /// or a platform wrapper (such as Linux's `Reactor`), allowing
 /// [`Timer`](crate::timer::Timer) to hold a single `Weak<R>` with zero extra
 /// indirection and unambiguous type inference.
+///
+/// Implementations must consistently return the same underlying
+/// [`CoreReactor`] instance for the lifetime of `self`: [`Timer`](crate::timer::Timer)
+/// resolves [`Self::core_reactor`] again on poll, reset, and drop using the
+/// reactor-local [`TimerId`] minted during registration.
 pub trait AsCoreReactor {
     /// Platform driver backing the embedded [`CoreReactor`].
     type Driver: ReactorDriver;
@@ -238,8 +249,12 @@ impl<D: ReactorDriver> CoreReactor<D> {
         self.driver.tighten_preempt_timer(latency);
     }
 
-    /// Registers a timer expiring at `when`, returning a handle that remains
-    /// valid across wheel cascades until the timer fires or is removed.
+    /// Registers a timer expiring at `when`, returning a reactor-local handle
+    /// that remains valid across wheel cascades until the timer fires or is
+    /// removed.
+    ///
+    /// The returned [`TimerId`] is local to this [`CoreReactor`] instance and
+    /// must not be passed to another reactor.
     #[inline]
     pub fn insert_timer(&self, when: <D::Clock as Clock>::Instant, waker: Waker) -> TimerId {
         self.insert_timer_inner(None, when, waker)
@@ -248,6 +263,9 @@ impl<D: ReactorDriver> CoreReactor<D> {
     /// Like [`Self::insert_timer`], reusing a clock reading `now` already
     /// taken by the caller so an empty wheel catches up without an extra clock
     /// read.
+    ///
+    /// The returned [`TimerId`] is local to this [`CoreReactor`] instance and
+    /// must not be passed to another reactor.
     #[inline]
     pub fn insert_timer_at(
         &self,
@@ -297,6 +315,9 @@ impl<D: ReactorDriver> CoreReactor<D> {
     }
 
     /// Deregisters a timer, returning its waker if it had not yet fired.
+    ///
+    /// `id` must have been issued by this [`CoreReactor`]; passing a handle
+    /// from another reactor may match and remove an unrelated timer.
     #[inline]
     pub fn remove_timer(&self, id: TimerId) -> Option<Waker> {
         let mut timers = self.timers.borrow_mut();
@@ -306,13 +327,34 @@ impl<D: ReactorDriver> CoreReactor<D> {
     /// Updates a registered timer's waker in place, returning `None` if `id`
     /// is no longer live or `Some(displaced)` after releasing the `timers`
     /// borrow.
+    ///
+    /// `id` must have been issued by this [`CoreReactor`]; passing a handle
+    /// from another reactor may match and update an unrelated timer.
+    ///
+    /// Checks [`Waker::will_wake`] under a shared borrow and releases the
+    /// borrow before cloning a replacement waker so reentrant `Waker::clone`
+    /// implementations can safely access timer methods on this reactor.
     #[inline]
     pub fn update_timer_waker(&self, id: TimerId, waker: &Waker) -> Option<Option<Waker>> {
-        let mut timers = self.timers.borrow_mut();
-        timers.update_waker(id, waker)
+        let matches = self.timers.borrow().waker_matches(id, waker)?;
+        if matches {
+            return Some(None);
+        }
+        let cloned = waker.clone();
+        let replaced = self.timers.borrow_mut().replace_waker(id, cloned);
+        match replaced {
+            Ok(displaced) => Some(Some(displaced)),
+            Err(unused) => {
+                drop(unused);
+                None
+            }
+        }
     }
 
     /// Returns whether `id` still names a live registered timer.
+    ///
+    /// `id` must have been issued by this [`CoreReactor`]; passing a handle
+    /// from another reactor may match an unrelated timer.
     #[inline]
     pub fn timer_exists(&self, id: TimerId) -> bool {
         self.timers.borrow().contains(id)

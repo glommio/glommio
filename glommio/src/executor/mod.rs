@@ -1449,6 +1449,18 @@ impl LocalExecutor {
         glommio_core::__private::executor::context_queues(self.core.context())
     }
 
+    /// Removes a task queue from the available map without checking for live
+    /// tasks, for white-box tests of defensive missing-queue cleanup paths.
+    #[cfg(test)]
+    pub(crate) fn detach_task_queue(&self, handle: TaskQueueHandle) {
+        let removed = self
+            .queues()
+            .borrow_mut()
+            .available_executors
+            .remove(&handle.index());
+        drop(removed);
+    }
+
     #[cfg(test)]
     fn get_queue(
         &self,
@@ -9031,21 +9043,64 @@ mod test {
         let ex = LocalExecutorBuilder::default().make().unwrap();
         let exr = &ex;
         ex.run(async move {
+            let pure_timer_tq = crate::executor().create_task_queue(
+                Shares::default(),
+                Latency::NotImportant,
+                "pure-timer-victim",
+            );
+            let pure_timer_started = Rc::new(Cell::new(false));
+            let pure_timer_handle = crate::spawn_local_into(
+                enclose! { (pure_timer_started) async move {
+                    pure_timer_started.set(true);
+                    crate::timer::sleep(Duration::from_secs(60)).await;
+                }},
+                pure_timer_tq,
+            )
+            .unwrap()
+            .detach();
+            while !pure_timer_started.get() {
+                crate::executor().yield_task_queue_now().await;
+            }
+            assert!(matches!(
+                exr.remove_task_queue(pure_timer_tq),
+                Err(GlommioError::ExecutorError(ExecutorErrorKind::QueueError {
+                    kind: QueueErrorKind::StillActive,
+                    ..
+                }))
+            ));
+            pure_timer_handle.cancel();
+            assert_eq!(pure_timer_handle.await, None);
+            exr.remove_task_queue(pure_timer_tq).unwrap();
+
             let tq = crate::executor().create_task_queue(
                 Shares::default(),
                 Latency::NotImportant,
                 "victim",
             );
+            let timer_started = Rc::new(Cell::new(false));
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
             let h = crate::spawn_local_into(
-                async {
-                    crate::timer::sleep(Duration::from_millis(20)).await;
-                    42
-                },
+                enclose! { (timer_started) async move {
+                    timer_started.set(true);
+                    futures_lite::future::or(
+                        async {
+                            crate::timer::sleep(Duration::from_secs(60)).await;
+                            0
+                        },
+                        async {
+                            let _ = release_rx.await;
+                            42
+                        },
+                    )
+                    .await
+                }},
                 tq,
             )
             .unwrap()
             .detach();
-            crate::timer::sleep(Duration::from_millis(1)).await;
+            while !timer_started.get() {
+                crate::executor().yield_task_queue_now().await;
+            }
             assert!(matches!(
                 exr.remove_task_queue(tq),
                 Err(GlommioError::ExecutorError(ExecutorErrorKind::QueueError {
@@ -9053,6 +9108,7 @@ mod test {
                     ..
                 }))
             ));
+            release_tx.send(()).unwrap();
             assert_eq!(h.await, Some(42));
             exr.remove_task_queue(tq).unwrap();
 
@@ -9077,7 +9133,7 @@ mod test {
             while !started.get() {
                 crate::executor().yield_task_queue_now().await;
             }
-            crate::timer::sleep(Duration::from_millis(1)).await;
+            crate::executor().yield_task_queue_now().await;
             assert!(matches!(
                 exr.remove_task_queue(io_tq),
                 Err(GlommioError::ExecutorError(ExecutorErrorKind::QueueError {

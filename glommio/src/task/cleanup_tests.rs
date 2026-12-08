@@ -1001,9 +1001,16 @@ fn cancel_after_queue_removal_can_release_executor() {
             (handle, queue)
         });
         let allocation = AllocationProbe::track_handle(&handle);
-        owner
-            .remove_task_queue(queue)
-            .expect("queue removal failed");
+        assert!(matches!(
+            owner.remove_task_queue(queue),
+            Err(crate::GlommioError::ExecutorError(
+                crate::ExecutorErrorKind::QueueError {
+                    kind: crate::QueueErrorKind::StillActive,
+                    ..
+                }
+            ))
+        ));
+        owner.detach_task_queue(queue);
         drop(owner);
 
         handle.cancel();
@@ -1084,9 +1091,16 @@ fn timer_waker_replacement(remove_queue: bool) {
         drop(handle);
         started_rx.await.expect("task did not start");
         if let Some(queue) = queue {
-            owner_ref
-                .remove_task_queue(queue)
-                .expect("queue removal failed");
+            assert!(matches!(
+                owner_ref.remove_task_queue(queue),
+                Err(crate::GlommioError::ExecutorError(
+                    crate::ExecutorErrorKind::QueueError {
+                        kind: crate::QueueErrorKind::StillActive,
+                        ..
+                    }
+                ))
+            ));
+            owner_ref.detach_task_queue(queue);
         }
 
         futures_lite::future::poll_fn(|cx| {

@@ -47,14 +47,18 @@ pub type TryLockResult<T> = Result<T, GlommioError<()>>;
 /// of the underlying data (exclusive access) and the read portion of this lock
 /// typically allows for read-only access (shared access).
 ///
-/// An `RwLock` will allow any number of readers to acquire the
-/// lock as long as a writer is not holding the lock.
+/// An `RwLock` will allow any number of readers to acquire the lock as long as
+/// a writer is neither holding the lock nor already waiting for it.
 ///
 /// The priority policy of the lock is based on FIFO policy. Fibers will be
-/// granted access in the order in which access to the lock was requested.
+/// granted access in the order in which access to the lock was requested. Once
+/// a waiting future is woken, it reserves its turn until it is polled or
+/// dropped so newly arriving callers cannot barge past it.
 ///
-/// Lock is not reentrant, yet. That means that two subsequent calls to request
-/// write access to the lock will lead to deadlock problem.
+/// The lock is not reentrant. Requesting write access while already holding any
+/// guard on the same fiber always deadlocks, and requesting a second read guard
+/// on the same fiber while holding a read guard can deadlock if a writer queues
+/// between the two calls.
 ///
 /// The type parameter `T` represents the data that this lock protects. The RAII
 /// guards returned from the locking methods implement [`Deref`] (and
@@ -187,9 +191,13 @@ impl<T> RwLock<T> {
     /// Locks this RwLock with shared read access, suspending the current fiber
     /// until lock can be acquired.
     ///
-    /// The calling fiber will be suspended until there are no more writers
-    /// which hold the lock. There may be other readers currently inside the
-    /// lock when this method returns.
+    /// The calling fiber will be suspended until no writer holds the lock or is
+    /// already waiting ahead of it. There may be other readers currently inside
+    /// the lock when this method returns.
+    ///
+    /// Because new readers wait behind queued writers, calling `read` a second
+    /// time on the same fiber while still holding a read guard can deadlock if
+    /// a writer queues in between.
     ///
     /// Returns an RAII guard which will release this fiber's shared access
     /// once guard is dropped.
@@ -272,7 +280,8 @@ impl<T> RwLock<T> {
 
     /// Attempts to acquire this RwLock with shared read access.
     ///
-    /// If the access could not be granted at this time, then `Err` is returned.
+    /// If the access could not be granted at this time (because a writer holds
+    /// the lock or is waiting ahead of this caller), then `Err` is returned.
     /// Otherwise, an RAII guard is returned which will release the shared
     /// access when guard is dropped.
     ///
@@ -303,9 +312,10 @@ impl<T> RwLock<T> {
 
     /// Attempts to lock this RwLock with exclusive write access.
     ///
-    /// If the lock could not be acquired at this time, then `Err` is returned.
-    /// Otherwise, an RAII guard is returned which will release the lock when
-    /// guard is dropped.
+    /// If the lock could not be acquired at this time (because any reader or
+    /// writer holds the lock or any waiter is waiting ahead of this caller),
+    /// then `Err` is returned. Otherwise, an RAII guard is returned which will
+    /// release the lock when guard is dropped.
     ///
     /// This function does not suspend.
     ///
@@ -580,84 +590,276 @@ mod test {
     }
 
     #[test]
-    fn a_woken_writer_that_finds_a_writer_holding_the_lock_wakes_nobody() {
+    fn a_woken_writer_blocks_barging_writers_and_readers() {
         let rw = RwLock::new(());
         let held = rw.try_write().unwrap();
         let mut writer = Box::pin(rw.write());
         let mut reader = Box::pin(rw.read());
-        let (woken, waker) = flagged();
-        assert!(!ready(writer.as_mut()));
+        let (writer_woken, writer_waker) = flagged();
+        let (reader_woken, reader_waker) = flagged();
+        assert!(writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&writer_waker))
+            .is_pending());
         assert!(reader
             .as_mut()
-            .poll(&mut Context::from_waker(&waker))
+            .poll(&mut Context::from_waker(&reader_waker))
             .is_pending());
 
         drop(held);
-        let barged = rw.try_write().unwrap();
-        assert!(!ready(writer.as_mut()));
+        assert!(writer_woken.0.load(Ordering::Relaxed));
         assert!(
-            !woken.0.load(Ordering::Relaxed),
-            "the reader was woken for a lock a writer holds"
+            !reader_woken.0.load(Ordering::Relaxed),
+            "the reader was woken before the writer ahead of it"
         );
-        drop(reader);
-        drop(writer);
-        drop(barged);
+        assert!(matches!(
+            rw.try_write(),
+            Err(GlommioError::WouldBlock(ResourceType::RwLock))
+        ));
+        assert!(matches!(
+            rw.try_read(),
+            Err(GlommioError::WouldBlock(ResourceType::RwLock))
+        ));
+        let Poll::Ready(Ok(writing)) = writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&writer_waker))
+        else {
+            panic!("the woken writer was not granted the lock");
+        };
+        assert!(!reader_woken.0.load(Ordering::Relaxed));
+        drop(writing);
+        assert!(reader_woken.0.load(Ordering::Relaxed));
+        assert!(ready(reader.as_mut()));
     }
 
     #[test]
     fn a_reader_queued_behind_a_writer_is_not_woken_past_it() {
         let rw = RwLock::new(());
-        let held = rw.try_write().unwrap();
+        let reading = rw.try_read().unwrap();
         let mut w1 = Box::pin(rw.write());
         let mut w2 = Box::pin(rw.write());
         let mut r1 = Box::pin(rw.read());
         let (reader, reader_waker) = flagged();
         assert!(!ready(w1.as_mut()));
         assert!(!ready(w2.as_mut()));
+        assert!(matches!(
+            rw.try_read(),
+            Err(GlommioError::WouldBlock(ResourceType::RwLock))
+        ));
         assert!(r1
             .as_mut()
             .poll(&mut Context::from_waker(&reader_waker))
             .is_pending());
 
-        drop(held);
-        let reading = rw.try_read().unwrap();
-        assert!(!ready(w1.as_mut()));
+        drop(w1);
         assert!(
             !reader.0.load(Ordering::Relaxed),
-            "the reader was woken past the writer queued before it"
+            "the reader was woken past the second writer queued before it"
         );
-        drop(r1);
         drop(w2);
-        drop(w1);
+        assert!(
+            reader.0.load(Ordering::Relaxed),
+            "the reader was not woken once every writer ahead of it left"
+        );
+        assert!(ready(r1.as_mut()));
         drop(reading);
     }
 
-    /// Guards against a woken writer that cannot take the lock going back
-    /// to sleep with the wakeup, while a reader that could take it sleeps on.
+    /// Guards against waking a queued writer concurrently with readers ahead
+    /// of it or letting readers behind a queued writer jump past it in FIFO
+    /// order.
     #[test]
-    fn a_woken_writer_that_sleeps_again_passes_the_wakeup_on() {
+    fn a_writer_behind_a_reader_keeps_its_fifo_place_ahead_of_later_readers() {
         let rw = RwLock::new(());
         let held = rw.try_write().unwrap();
         let mut r0 = Box::pin(rw.read());
         let mut w1 = Box::pin(rw.write());
         let mut r1 = Box::pin(rw.read());
-        let (woken, waker) = flagged();
+        let (w1_woken, w1_waker) = flagged();
+        let (r1_woken, r1_waker) = flagged();
         assert!(!ready(r0.as_mut()));
-        assert!(!ready(w1.as_mut()));
+        assert!(w1
+            .as_mut()
+            .poll(&mut Context::from_waker(&w1_waker))
+            .is_pending());
         assert!(r1
             .as_mut()
-            .poll(&mut Context::from_waker(&waker))
+            .poll(&mut Context::from_waker(&r1_waker))
             .is_pending());
+
         drop(held);
+        assert!(
+            !w1_woken.0.load(Ordering::Relaxed),
+            "writer should wait until leading readers finish"
+        );
+        assert!(
+            !r1_woken.0.load(Ordering::Relaxed),
+            "later reader should stay queued behind w1"
+        );
         let Poll::Ready(reading) = r0.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("the first reader was not let in");
         };
-        let _reading = reading.unwrap();
-        assert!(!ready(w1.as_mut()));
+        let reading = reading.unwrap();
+        assert!(w1
+            .as_mut()
+            .poll(&mut Context::from_waker(&w1_waker))
+            .is_pending());
+        assert!(!r1_woken.0.load(Ordering::Relaxed));
+
+        drop(reading);
+        assert!(w1_woken.0.load(Ordering::Relaxed));
+        assert!(!r1_woken.0.load(Ordering::Relaxed));
+        let Poll::Ready(writing) = w1.as_mut().poll(&mut Context::from_waker(&w1_waker)) else {
+            panic!("w1 must acquire before r1");
+        };
+        drop(writing.unwrap());
+        assert!(r1_woken.0.load(Ordering::Relaxed));
+        assert!(ready(r1.as_mut()));
+    }
+
+    /// Regression test for #192: overlapping reader loops must not starve a
+    /// queued writer on a single-threaded cooperative executor.
+    #[test]
+    fn overlapping_readers_do_not_starve_a_queued_writer() {
+        test_executor!(async move {
+            let rw = Rc::new(RwLock::new(0usize));
+            let writer_done = Rc::new(Cell::new(false));
+            let reader_iters = Rc::new(Cell::new(0usize));
+
+            let reader_one =
+                crate::spawn_local(enclose! { (rw, writer_done, reader_iters) async move {
+                    while !writer_done.get() {
+                        let guard = rw.read().await.unwrap();
+                        let seen = *guard;
+                        reader_iters.set(reader_iters.get() + 1);
+                        assert!(
+                            reader_iters.get() < 50,
+                            "writer was starved by overlapping readers (value still {seen})"
+                        );
+                        crate::executor().yield_task_queue_now().await;
+                        drop(guard);
+                    }
+                }});
+
+            let reader_two =
+                crate::spawn_local(enclose! { (rw, writer_done, reader_iters) async move {
+                    while !writer_done.get() {
+                        let guard = rw.read().await.unwrap();
+                        let seen = *guard;
+                        reader_iters.set(reader_iters.get() + 1);
+                        assert!(
+                            reader_iters.get() < 50,
+                            "writer was starved by overlapping readers (value still {seen})"
+                        );
+                        crate::executor().yield_task_queue_now().await;
+                        drop(guard);
+                    }
+                }});
+
+            crate::executor().yield_task_queue_now().await;
+            {
+                let mut guard = rw.write().await.unwrap();
+                *guard = 1;
+                writer_done.set(true);
+            }
+
+            reader_one.await;
+            reader_two.await;
+            assert_eq!(*rw.read().await.unwrap(), 1);
+        });
+    }
+
+    /// Regression test for #192: even a single reader task that immediately
+    /// loops back to `read().await` on the same poll after dropping its guard
+    /// must not starve a queued writer.
+    #[test]
+    fn single_looping_reader_does_not_starve_a_queued_writer() {
+        test_executor!(async move {
+            let rw = Rc::new(RwLock::new(0usize));
+            let writer_done = Rc::new(Cell::new(false));
+            let reader_iters = Rc::new(Cell::new(0usize));
+
+            let reader =
+                crate::spawn_local(enclose! { (rw, writer_done, reader_iters) async move {
+                    while !writer_done.get() {
+                        let _guard = rw.read().await.unwrap();
+                        reader_iters.set(reader_iters.get() + 1);
+                        assert!(
+                            reader_iters.get() < 20,
+                            "writer was starved by a single looping reader"
+                        );
+                        crate::executor().yield_task_queue_now().await;
+                    }
+                }});
+
+            crate::executor().yield_task_queue_now().await;
+            {
+                let mut guard = rw.write().await.unwrap();
+                *guard = 7;
+                writer_done.set(true);
+            }
+
+            reader.await;
+            assert_eq!(*rw.read().await.unwrap(), 7);
+        });
+    }
+
+    /// Guards against an inline waker dropping the first reader's guard and
+    /// prematurely waking a queued writer while a sibling reader from the same
+    /// batch is still woken and unpolled.
+    #[test]
+    fn inline_waker_dropping_guard_waits_for_sibling_woken_readers() {
+        let rw = Rc::new(RwLock::new(1u32));
+        let writing = rw.try_write().unwrap();
+        let first_done = Rc::new(Cell::new(false));
+        crate::test_utils::poll_on_wake(enclose! { (rw, first_done) async move {
+            let guard = rw.read().await.unwrap();
+            assert_eq!(*guard, 1);
+            first_done.set(true);
+        }});
+        let mut second_reader = Box::pin(rw.read());
+        let mut queued_writer = Box::pin(rw.write());
+        let (second_flag, second_waker) = flagged();
+        let (writer_flag, writer_waker) = flagged();
+
+        assert!(second_reader
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+        assert!(queued_writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&writer_waker))
+            .is_pending());
+
+        drop(writing);
+
+        assert!(first_done.get());
+        assert!(second_flag.0.load(Ordering::Relaxed));
         assert!(
-            woken.0.load(Ordering::Relaxed),
-            "a reader that could take the lock was never woken"
+            !writer_flag.0.load(Ordering::Relaxed),
+            "writer was woken while second_reader from the leading batch was still woken"
         );
+
+        let Poll::Ready(Ok(second_guard)) = second_reader
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+        else {
+            panic!("second_reader must acquire the lock");
+        };
+        assert!(!writer_flag.0.load(Ordering::Relaxed));
+
+        drop(second_guard);
+        assert!(writer_flag.0.load(Ordering::Relaxed));
+        let Poll::Ready(Ok(mut write_guard)) = queued_writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&writer_waker))
+        else {
+            panic!("queued_writer must acquire once all leading readers finish");
+        };
+        *write_guard = 2;
+        drop(write_guard);
+        assert_eq!(*rw.try_read().unwrap(), 2);
+        rw.close().unwrap();
     }
 
     struct Panics;

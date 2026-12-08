@@ -2211,12 +2211,20 @@ enum BlockingOutcome<R> {
 }
 
 /// Marks the active task queue for yield and returns `true` when the current
-/// executor's preemption timer has fired. Returns `false` when no preemption
-/// is due or no executor is installed on this thread.
+/// executor's preemption timer has fired and a task queue is active. Returns
+/// `false` when no preemption is due, no executor is installed on this thread,
+/// or no task queue is currently active (for example, during a reactor timer
+/// waker pass between slices).
 #[inline(always)]
 pub(crate) fn try_mark_yield_if_needed() -> bool {
     CoreContext::<LinuxBackend>::try_with_current(|local_ex| {
-        if local_ex.need_preempt() {
+        if !local_ex.need_preempt() {
+            return false;
+        }
+        let has_active_queue = glommio_core::__private::executor::context_queues(local_ex)
+            .try_borrow()
+            .is_ok_and(|queues| queues.active_executing.is_some());
+        if has_active_queue {
             local_ex.mark_me_for_yield();
             true
         } else {

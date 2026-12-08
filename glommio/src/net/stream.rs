@@ -833,7 +833,9 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 timeout.maybe_set_timer(&reactor, cx.waker());
                 Poll::Pending
             })
-            .await?;
+            .await;
+            self.stream.rx_consecutive.set(true);
+            let read = read?;
             let len = read.min(buf.len());
             match &*source.source_type() {
                 SourceType::SockRecvInto(Some(lent)) => {
@@ -869,6 +871,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 if !armed {
                     if let Some(ended) = Self::final_result(multi) {
                         timeout.cancel_timer_on(&reactor);
+                        self.stream.rx_consecutive.set(true);
                         return ended;
                     }
                     break;

@@ -881,6 +881,172 @@ mod test {
             });
     }
 
+    /// Repeated `peek` calls on a stream with a completed `rx_source` (left
+    /// behind by a cancelled buffered read) or a terminal multishot receive
+    /// must yield on preemption instead of starving peer tasks.
+    #[test]
+    fn completed_rx_source_and_terminal_multishot_peek_loops_yield_on_preemption() {
+        use super::{Preallocated, TcpListener, TcpStream};
+        use futures_lite::io::AsyncReadExt;
+
+        assert_yolo_loop_does_not_starve_sleeper("completed rx_source peek loop", || async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept = crate::spawn_local(async move { listener.accept().await.unwrap() });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = accept.await.buffered_with(Preallocated::new(128));
+            assert!(!server.multishot_armed());
+            let mut small = [0u8; 4];
+            assert!(
+                futures_lite::future::poll_once(server.read(&mut small))
+                    .await
+                    .is_none(),
+                "empty buffered tcp read must arm rx_source"
+            );
+            assert!(
+                server.rx_source_pending(),
+                "cancelled buffered read must leave rx_source armed"
+            );
+            client.write_all(b"hello").await.unwrap();
+            crate::timer::sleep(Duration::from_millis(5)).await;
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut buf = [0u8; 8];
+            let mut ops = 0usize;
+            while !stop.get() {
+                let n = server.peek(&mut buf).await.unwrap();
+                assert_eq!((n, &buf[..n]), (5, &b"hello"[..]));
+                ops += 1;
+            }
+            assert!(server.rx_source_pending());
+            (ops, sleeper.await)
+        });
+
+        assert_yolo_loop_does_not_starve_sleeper("terminal multishot peek loop", || async move {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept = crate::spawn_local(async move { listener.accept().await.unwrap() });
+            let client = TcpStream::connect(addr).await.unwrap();
+            let mut server = accept.await.buffered();
+            let mut scratch = [0u8; 8];
+            assert!(
+                futures_lite::future::poll_once(server.read(&mut scratch))
+                    .await
+                    .is_none(),
+                "empty buffered tcp read must arm receive"
+            );
+            drop(client);
+            crate::timer::sleep(Duration::from_millis(5)).await;
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut buf = [0u8; 8];
+            let mut ops = 0usize;
+            while !stop.get() {
+                let n = server.peek(&mut buf).await.unwrap();
+                assert_eq!(n, 0);
+                ops += 1;
+            }
+            (ops, sleeper.await)
+        });
+    }
+
+    /// A timer waker invoked by the reactor between slices (while no task
+    /// queue is active and `need_preempt()` is still set) may poll a future
+    /// that performs repeated immediate socket reads or calls
+    /// `yield_if_needed()` without panicking.
+    #[test]
+    fn preempted_timer_waker_without_active_queue_does_not_panic() {
+        use super::UnixStream;
+        use crate::timer::Timer;
+        use futures_lite::io::AsyncReadExt;
+        use std::{
+            cell::RefCell,
+            future::Future,
+            pin::{pin, Pin},
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            },
+            task::{Context, Poll, Wake, Waker},
+            time::Instant,
+        };
+
+        thread_local! {
+            static INLINE_STREAM: RefCell<Option<UnixStream>> = const { RefCell::new(None) };
+        }
+
+        struct InlinePollingWaker {
+            saw_preempt_without_queue: Arc<AtomicBool>,
+        }
+
+        impl Wake for InlinePollingWaker {
+            fn wake(self: Arc<Self>) {
+                if !crate::executor().need_preempt() {
+                    return;
+                }
+                assert!(
+                    !crate::executor::try_mark_yield_if_needed(),
+                    "must not mark yield when no task queue is active"
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(pin!(crate::executor().yield_if_needed())
+                    .poll(&mut cx)
+                    .is_ready());
+                INLINE_STREAM.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let rx = borrow.as_mut().expect("inline stream missing");
+                    let mut b1 = [0u8; 1];
+                    let mut b2 = [0u8; 1];
+                    assert!(matches!(
+                        pin!(rx.read(&mut b1)).poll(&mut cx),
+                        Poll::Ready(Ok(1))
+                    ));
+                    assert!(matches!(
+                        pin!(rx.read(&mut b2)).poll(&mut cx),
+                        Poll::Ready(Ok(1))
+                    ));
+                    assert_eq!((b1[0], b2[0]), (b'a', b'b'));
+                });
+                self.saw_preempt_without_queue
+                    .store(true, Ordering::Relaxed);
+            }
+        }
+
+        let _cleanup = scopeguard::guard((), |()| {
+            INLINE_STREAM.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+        });
+
+        LocalExecutorBuilder::new(Placement::Unbound)
+            .preempt_timer(Duration::from_millis(1))
+            .make()
+            .unwrap()
+            .run(async {
+                let (mut tx, rx) = UnixStream::pair().unwrap();
+                tx.write_all(b"ab").await.unwrap();
+                INLINE_STREAM.with(|slot| {
+                    *slot.borrow_mut() = Some(rx);
+                });
+
+                let saw = Arc::new(AtomicBool::new(false));
+                let waker = Waker::from(Arc::new(InlinePollingWaker {
+                    saw_preempt_without_queue: saw.clone(),
+                }));
+                let mut timer = pin!(Timer::new(Duration::from_millis(1)));
+                let mut cx = Context::from_waker(&waker);
+                assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
+
+                let start = Instant::now();
+                while !crate::executor().need_preempt()
+                    || start.elapsed() < Duration::from_millis(3)
+                {}
+                crate::executor().yield_now().await;
+                assert!(
+                    saw.load(Ordering::Relaxed),
+                    "timer waker must run between slices with preemption pending"
+                );
+            });
+    }
+
     rusty_fork_test! {
         /// An accept loop that keeps failing with `EMFILE` still lets the
         /// task that would free a descriptor run, although each accept fails

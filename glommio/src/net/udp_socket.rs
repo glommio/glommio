@@ -197,11 +197,18 @@ impl Future for UdpConnectFuture<'_> {
 enum UdpSendToFuture<'a> {
     ImmediateOk(Option<usize>),
     ImmediateErr(Option<Box<GlommioError<()>>>),
+    YieldThenSend {
+        socket: &'a UdpSocket,
+        buf: &'a [u8],
+        addr: SocketAddr,
+        yielded: bool,
+    },
     Ring {
         socket: &'a UdpSocket,
         source: Source,
     },
     Boxed(Pin<Box<dyn Future<Output = Result<usize>> + 'a>>),
+    Done,
 }
 
 impl UdpSendToFuture<'_> {
@@ -214,21 +221,62 @@ impl Future for UdpSendToFuture<'_> {
     type Output = Result<usize>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match &mut *self {
-            Self::ImmediateOk(n) => Poll::Ready(Ok(n
-                .take()
-                .expect("UdpSendToFuture polled after completion"))),
-            Self::ImmediateErr(err) => Poll::Ready(Err(*err
-                .take()
-                .expect("UdpSendToFuture polled after completion"))),
-            Self::Ring { socket, source } => match ready!(source.poll_collect_rw(cx)) {
-                Ok(ret) => {
-                    socket.socket.tx_yolo.set(true);
-                    Poll::Ready(Ok(ret))
+        loop {
+            match &mut *self {
+                Self::ImmediateOk(n) => {
+                    let n = n.take().expect("UdpSendToFuture polled after completion");
+                    *self = Self::Done;
+                    return Poll::Ready(Ok(n));
                 }
-                Err(err) => Poll::Ready(Err(err.into())),
-            },
-            Self::Boxed(fut) => fut.as_mut().poll(cx),
+                Self::ImmediateErr(err) => {
+                    let err = *err.take().expect("UdpSendToFuture polled after completion");
+                    *self = Self::Done;
+                    return Poll::Ready(Err(err));
+                }
+                Self::YieldThenSend {
+                    socket,
+                    buf,
+                    addr,
+                    yielded,
+                } => {
+                    if !*yielded && crate::executor::try_mark_yield_if_needed() {
+                        socket.socket.tx_consecutive.set(false);
+                        *yielded = true;
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    let socket = *socket;
+                    let buf = *buf;
+                    let addr = *addr;
+                    match socket
+                        .socket
+                        .start_send_to(buf, SockaddrStorage::from(addr))
+                    {
+                        SendToStart::Ready(res) => {
+                            socket.socket.tx_consecutive.set(true);
+                            *self = Self::Done;
+                            return Poll::Ready(res.map_err(Into::into));
+                        }
+                        SendToStart::Pending(source) => {
+                            socket.socket.tx_consecutive.set(false);
+                            *self = Self::Ring { socket, source };
+                        }
+                    }
+                }
+                Self::Ring { socket, source } => match ready!(source.poll_collect_rw(cx)) {
+                    Ok(ret) => {
+                        socket.socket.tx_yolo.set(true);
+                        *self = Self::Done;
+                        return Poll::Ready(Ok(ret));
+                    }
+                    Err(err) => {
+                        *self = Self::Done;
+                        return Poll::Ready(Err(err.into()));
+                    }
+                },
+                Self::Boxed(fut) => return fut.as_mut().poll(cx),
+                Self::Done => panic!("UdpSendToFuture polled after completion"),
+            }
         }
     }
 }
@@ -998,15 +1046,33 @@ impl UdpSocket {
                 Ok(mut resolved) => match resolved.next() {
                     Some(addr) => {
                         drop(resolved);
+                        if self.socket.tx_yolo.get()
+                            && self.socket.tx_consecutive.get()
+                            && crate::executor().need_preempt()
+                        {
+                            return UdpSendToFuture::YieldThenSend {
+                                socket: self,
+                                buf,
+                                addr,
+                                yielded: false,
+                            };
+                        }
                         match self.socket.start_send_to(buf, SockaddrStorage::from(addr)) {
-                            SendToStart::Ready(Ok(n)) => UdpSendToFuture::ImmediateOk(Some(n)),
+                            SendToStart::Ready(Ok(n)) => {
+                                self.socket.tx_consecutive.set(true);
+                                UdpSendToFuture::ImmediateOk(Some(n))
+                            }
                             SendToStart::Ready(Err(err)) => {
+                                self.socket.tx_consecutive.set(true);
                                 UdpSendToFuture::immediate_err(err.into())
                             }
-                            SendToStart::Pending(source) => UdpSendToFuture::Ring {
-                                socket: self,
-                                source,
-                            },
+                            SendToStart::Pending(source) => {
+                                self.socket.tx_consecutive.set(false);
+                                UdpSendToFuture::Ring {
+                                    socket: self,
+                                    source,
+                                }
+                            }
                         }
                     }
                     None => UdpSendToFuture::immediate_err(empty_send_to_addr_error().into()),
@@ -1023,9 +1089,20 @@ impl UdpSocket {
         let mut resolved = dns::resolve_hostname_async(host, port).await?;
         let addr = resolved.next().ok_or_else(empty_send_to_addr_error)?;
         drop(resolved);
+        if self.socket.tx_yolo.get()
+            && self.socket.tx_consecutive.get()
+            && crate::executor().need_preempt()
+        {
+            self.socket.tx_consecutive.set(false);
+            crate::executor().yield_if_needed().await;
+        }
         match self.socket.start_send_to(buf, SockaddrStorage::from(addr)) {
-            SendToStart::Ready(res) => res.map_err(Into::into),
+            SendToStart::Ready(res) => {
+                self.socket.tx_consecutive.set(true);
+                res.map_err(Into::into)
+            }
             SendToStart::Pending(source) => {
+                self.socket.tx_consecutive.set(false);
                 let ret = source.collect_rw().await?;
                 self.socket.tx_yolo.set(true);
                 Ok(ret)
@@ -1058,6 +1135,16 @@ impl UdpSocket {
     /// `[UdpSocket::connect`]: UdpSocket::connect
     pub async fn send(&self, buf: &[u8]) -> Result<usize> {
         self.socket.send(buf).await.map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rx_yolo(&self) -> bool {
+        self.socket.rx_yolo.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tx_yolo(&self) -> bool {
+        self.socket.tx_yolo.get()
     }
 }
 

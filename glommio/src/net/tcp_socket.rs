@@ -2349,6 +2349,13 @@ impl<B: RxBuf> TcpStream<B> {
         self.stream.multishot_armed()
     }
 
+    /// Whether a completion-based buffered receive (`rx_source`) is pending,
+    /// for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn rx_source_pending(&self) -> bool {
+        self.stream.rx_source_pending()
+    }
+
     /// See [`GlommioStream::multishot_parked`].
     #[cfg(test)]
     pub(crate) fn multishot_parked(&self) -> bool {

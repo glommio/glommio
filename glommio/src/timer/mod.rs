@@ -8,9 +8,7 @@ mod timer_impl;
 
 /// The handle to a registered timer, named where the rest of the crate
 /// expects it.
-pub(crate) use reactor_adapter::TimerId;
-
-pub(crate) mod reactor_adapter;
+pub(crate) use glommio_core::timer::TimerId;
 
 #[cfg(feature = "bench")]
 #[doc(hidden)]

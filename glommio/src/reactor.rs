@@ -5,12 +5,15 @@
 //!
 //!
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{btree_map::Entry, BTreeMap},
     fmt,
     future::Future,
     io, mem,
+    ops::Deref,
     os::unix::io::{AsRawFd, OwnedFd, RawFd},
     rc::Rc,
     sync::Arc,
@@ -18,6 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use glommio_core::{
+    reactor::{AsCoreReactor, CoreReactor, ReactorDriver},
+    time::StdClock,
+};
 use io_uring::CompletionStatus;
 use nix::sys::socket::{MsgFlags, SockaddrLike, SockaddrStorage};
 use smallvec::SmallVec;
@@ -85,57 +92,138 @@ impl SharedChannels {
     }
 }
 
-/// The reactor's timers.
+/// Linux `io_uring` platform driver backing [`CoreReactor`] inside [`Reactor`].
 ///
-/// A thin wrapper so the reactor does not name the wheel directly.
-struct Timers {
-    wheel: crate::timer::reactor_adapter::ReactorTimers,
+/// Field declaration order drops `preempt_status` and `shared_channels` before
+/// `sys` so raw completion-queue pointers in `preempt_status` and pending
+/// channel wakers never outlive the underlying `io_uring` rings.
+pub(crate) struct LinuxUringDriver {
+    /// Whether the latency ring has events waiting. Taken once at startup:
+    /// `need_preempt` runs constantly and must not borrow the ring to ask.
+    preempt_status: CompletionStatus,
+
+    /// Cached owning executor ID so hot timer registration avoids chasing
+    /// `sys.notifier`'s `Arc`.
+    executor_id: usize,
+
+    shared_channels: RefCell<SharedChannels>,
+
+    io_scheduler: Rc<IoScheduler>,
+
+    /// Raw `io_uring` reactor bindings.
+    pub(crate) sys: sys::Reactor,
+
+    /// Counts how many times `wait_with_recheck` parked in the kernel, so tests
+    /// can assert exact park counts without wall-clock timeouts.
+    #[cfg(test)]
+    park_count: Cell<usize>,
 }
 
-impl Timers {
-    fn new() -> Timers {
-        Timers {
-            wheel: crate::timer::reactor_adapter::ReactorTimers::new(),
+impl LinuxUringDriver {
+    /// Releases the channel registry before local or foreign wake callbacks.
+    fn process_shared_channels(&self) -> usize {
+        let ready = self.shared_channels.borrow_mut().take_ready_wakers();
+        let processed = ready.len();
+        for waker in ready {
+            wake!(waker);
         }
+        processed + self.sys.process_foreign_wakes()
+    }
+}
+
+impl fmt::Debug for LinuxUringDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("LinuxUringDriver { .. }")
+    }
+}
+
+impl ReactorDriver for LinuxUringDriver {
+    type Clock = StdClock;
+    type Error = io::Error;
+
+    #[inline(always)]
+    fn clock(&self) -> &Self::Clock {
+        &StdClock
     }
 
-    fn insert(&mut self, when: Instant, waker: Waker, latency: bool) -> TimerId {
-        self.wheel.insert(when, waker, latency)
+    #[inline(always)]
+    fn need_preempt(&self) -> bool {
+        !self.preempt_status.is_empty()
     }
 
-    fn insert_at(&mut self, now: Instant, when: Instant, waker: Waker, latency: bool) -> TimerId {
-        self.wheel.insert_at(now, when, waker, latency)
+    #[inline]
+    fn current_slice_is_latency_sensitive(&self) -> Option<bool> {
+        crate::executor::slice_is_running_on_id(self.executor_id).then(|| {
+            matches!(
+                self.io_scheduler.requirements().latency_req,
+                Latency::Matters(_)
+            )
+        })
     }
 
-    fn remove(&mut self, id: TimerId) -> Option<Waker> {
-        self.wheel.remove(id)
+    #[inline]
+    fn begin_pass(&self) {
+        self.sys.begin_pass();
     }
 
-    fn update_waker(&mut self, id: TimerId, waker: &Waker) -> Option<Option<Waker>> {
-        self.wheel.update_waker(id, waker)
+    #[inline]
+    fn poll_io(&self, woke: &mut usize) -> io::Result<()> {
+        self.sys.poll_io(woke)
     }
 
-    fn exists(&self, id: TimerId) -> bool {
-        self.wheel.contains(id)
+    #[inline]
+    fn process_remote_events(&self) -> usize {
+        self.process_shared_channels()
     }
 
-    fn is_empty(&self) -> bool {
-        self.wheel.is_empty()
+    #[inline]
+    fn wake_timer(&self, waker: Waker) {
+        wake!(waker);
     }
 
-    /// Appends the wakers of everything that has come due as of `now`.
-    fn process_timers_at(&mut self, now: Instant, wakers: &mut Vec<Waker>) {
-        self.wheel.process_timers_at(now, wakers)
+    fn wait(
+        &self,
+        preempt_timer: impl Fn() -> Option<Duration>,
+        next_user_timer: impl FnOnce() -> Option<Duration>,
+        latency_timer: Option<(Instant, Duration)>,
+        may_sleep: bool,
+        recheck_throttles: bool,
+        woke: usize,
+    ) -> io::Result<bool> {
+        let parked = self.sys.wait_with_recheck(
+            preempt_timer,
+            next_user_timer,
+            latency_timer,
+            may_sleep,
+            recheck_throttles,
+            woke,
+            || self.process_shared_channels(),
+        )?;
+        #[cfg(test)]
+        if parked {
+            self.park_count.set(self.park_count.get() + 1);
+        }
+        Ok(parked)
     }
 
-    /// When the next latency timer is due, if any.
-    fn next_latency_expiry(&mut self) -> Option<Instant> {
-        self.wheel.next_latency_expiry()
+    #[inline]
+    fn tighten_preempt_timer(&self, latency: Duration) {
+        let _ = self.sys.tighten_preempt_timer(latency);
     }
 
-    /// When the next armed timer (plain or latency) is due, if any.
-    fn next_expiry(&mut self) -> Option<Instant> {
-        self.wheel.next_expiry()
+    #[inline]
+    fn hasten_latency_timer(&self, deadline: Instant) {
+        let _ = self.sys.hasten_latency_timer(deadline);
+    }
+
+    #[inline]
+    fn latency_timer_fired(&self) -> bool {
+        self.sys.latency_timer_fired()
+    }
+
+    #[inline]
+    fn take_deferred_latency_timer(&self) -> bool {
+        self.sys.take_deferred_latency_timer()
     }
 }
 
@@ -143,43 +231,32 @@ impl Timers {
 ///
 /// Every async I/O handle and every timer is registered here. Invocations of
 /// [`run()`][`crate::run()`] poll the reactor to periodically check for new
-/// events
+/// events.
 ///
-/// There is only one global instance of this type, accessible by
-/// [`Local::get_reactor()`].
+/// Embeds [`CoreReactor<LinuxUringDriver>`] inline so timers hold a single
+/// `Weak<Reactor>` and [`Self::need_preempt`] stays a single atomic load
+/// without extra indirection.
 pub(crate) struct Reactor {
-    /// Raw bindings to `epoll`/`kqueue`/`wepoll`.
-    pub(crate) sys: sys::Reactor,
-
-    timers: RefCell<Timers>,
-
-    /// Reused across polls so expiring a batch of timers allocates nothing.
-    /// Lives outside `timers` so it can be filled under that borrow and
-    /// drained after it is released.
-    timer_wakers: RefCell<Vec<Waker>>,
-
-    shared_channels: RefCell<SharedChannels>,
-
-    io_scheduler: Rc<IoScheduler>,
+    core: CoreReactor<LinuxUringDriver>,
     record_io_latencies: bool,
+}
 
-    /// Whether the latency ring has events waiting. Taken once at startup:
-    /// `need_preempt` runs constantly and must not borrow the ring to ask.
-    preempt_status: CompletionStatus,
+impl Deref for Reactor {
+    type Target = LinuxUringDriver;
 
-    /// Whether any `Latency::Matters` queue exists, which is what a timer
-    /// registered outside a queue's slice is classed by.
-    latency_queues: Cell<bool>,
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.core.driver()
+    }
+}
 
-    /// Whether the next non-sleeping [`Self::react`] pass immediately follows
-    /// an idle wakeup (`spin_poll_io` or sleeping `react`), before task queues
-    /// have had a turn to run and drain any multishot arrivals that woke them.
-    defer_next_react_recheck: Cell<bool>,
+impl AsCoreReactor for Reactor {
+    type Driver = LinuxUringDriver;
 
-    /// Counts how many times `wait_with_recheck` parked in the kernel, so tests
-    /// can assert exact park counts without wall-clock timeouts.
-    #[cfg(test)]
-    park_count: Cell<usize>,
+    #[inline(always)]
+    fn core_reactor(&self) -> &CoreReactor<LinuxUringDriver> {
+        &self.core
+    }
 }
 
 impl Reactor {
@@ -199,24 +276,25 @@ impl Reactor {
             recv_buffers,
         )?;
         let preempt_status = sys.preempt_status();
-        Ok(Reactor {
-            sys,
-            timers: RefCell::new(Timers::new()),
-            timer_wakers: RefCell::new(Vec::new()),
+        let executor_id = sys.id();
+        let driver = LinuxUringDriver {
+            preempt_status,
+            executor_id,
             shared_channels: RefCell::new(SharedChannels::new()),
             io_scheduler: Rc::new(IoScheduler::new()),
-            record_io_latencies,
-            preempt_status,
-            latency_queues: Cell::new(false),
-            defer_next_react_recheck: Cell::new(false),
+            sys,
             #[cfg(test)]
             park_count: Cell::new(0),
+        };
+        Ok(Reactor {
+            core: CoreReactor::new(driver),
+            record_io_latencies,
         })
     }
 
     /// Says whether any `Latency::Matters` queue exists.
     pub(crate) fn inform_latency_queues(&self, exist: bool) {
-        self.latency_queues.set(exist);
+        self.core.inform_latency_queues(exist);
     }
 
     /// Ends the running slice within `latency` of now, that of a queue just
@@ -225,7 +303,7 @@ impl Reactor {
     /// under the one armed before the queue existed. A submission the kernel
     /// refuses is left for the next pass to report.
     pub(crate) fn tighten_preempt_timer(&self, latency: Duration) {
-        let _ = self.sys.tighten_preempt_timer(latency);
+        self.core.tighten_preempt_timer(latency);
     }
 
     pub(crate) fn io_stats(&self) -> IoStats {
@@ -238,7 +316,7 @@ impl Reactor {
 
     #[inline(always)]
     pub(crate) fn need_preempt(&self) -> bool {
-        !self.preempt_status.is_empty()
+        self.core.need_preempt()
     }
 
     pub(crate) fn install_eventfd(&self) {
@@ -941,103 +1019,23 @@ impl Reactor {
     /// unnoticed for a whole slice. A registration that cannot tell whether a
     /// slice runs is treated alike.
     pub(crate) fn insert_timer(&self, when: Instant, waker: Waker) -> TimerId {
-        self.insert_timer_inner(None, when, waker)
-    }
-
-    /// Like [`Self::insert_timer`], reusing a clock reading `now` already
-    /// taken by the caller so an empty wheel catches up without an extra clock
-    /// read.
-    pub(crate) fn insert_timer_at(&self, now: Instant, when: Instant, waker: Waker) -> TimerId {
-        self.insert_timer_inner(Some(now), when, waker)
-    }
-
-    fn insert_timer_inner(&self, now: Option<Instant>, when: Instant, waker: Waker) -> TimerId {
-        let latency = if crate::executor::slice_is_running_on(self) {
-            matches!(
-                self.io_scheduler.requirements().latency_req,
-                Latency::Matters(_)
-            )
-        } else {
-            self.latency_queues.get()
-        };
-        let id = match now {
-            Some(now) => self
-                .timers
-                .borrow_mut()
-                .insert_at(now, when, waker, latency),
-            None => self.timers.borrow_mut().insert(when, waker, latency),
-        };
-        if latency {
-            let _ = self.sys.hasten_latency_timer(when);
-        }
-        id
+        self.core.insert_timer(when, waker)
     }
 
     /// Deregisters a timer, handing back its waker if it had not fired.
     pub(crate) fn remove_timer(&self, id: TimerId) -> Option<Waker> {
-        let mut timers = self.timers.borrow_mut();
-        timers.remove(id)
+        self.core.remove_timer(id)
     }
 
-    /// Points a registered timer at `waker`, as
-    /// [`ReactorTimers::update_waker`](crate::timer::reactor_adapter::ReactorTimers::update_waker)
-    /// describes. The displaced waker is returned after the `timers` borrow
-    /// has ended.
+    /// Points a registered timer at `waker`, returning any displaced waker
+    /// after releasing the timer wheel borrow.
     pub(crate) fn update_timer_waker(&self, id: TimerId, waker: &Waker) -> Option<Option<Waker>> {
-        let mut timers = self.timers.borrow_mut();
-        timers.update_waker(id, waker)
+        self.core.update_timer_waker(id, waker)
     }
 
     /// Whether a handle still names a registered timer.
     pub(crate) fn timer_exists(&self, id: TimerId) -> bool {
-        let timers = self.timers.borrow();
-        timers.exists(id)
-    }
-
-    /// Wakes everything that has come due, and says how many that was.
-    ///
-    /// Reads no clock when no timers are armed.
-    fn process_timers(&self) -> usize {
-        if self.timers.borrow().is_empty() {
-            return 0;
-        }
-        self.process_timers_at(Instant::now())
-    }
-
-    /// Wakes everything that has come due as of `now`, and says how many that
-    /// was.
-    ///
-    /// The wakers are collected under the `timers` borrow and woken after it
-    /// ends, since one that arms or cancels a timer would otherwise re-enter
-    /// and panic on the second borrow.
-    fn process_timers_at(&self, now: Instant) -> usize {
-        let mut scratch = std::mem::take(&mut *self.timer_wakers.borrow_mut());
-        debug_assert!(
-            scratch.is_empty(),
-            "scratch is drained before it is returned"
-        );
-
-        self.timers
-            .borrow_mut()
-            .process_timers_at(now, &mut scratch);
-
-        let woke = scratch.len();
-        for waker in scratch.drain(..) {
-            wake!(waker);
-        }
-        *self.timer_wakers.borrow_mut() = scratch;
-
-        woke
-    }
-
-    /// Releases the channel registry before local or foreign wake callbacks.
-    fn process_shared_channels(&self) -> usize {
-        let ready = self.shared_channels.borrow_mut().take_ready_wakers();
-        let processed = ready.len();
-        for waker in ready {
-            wake!(waker);
-        }
-        processed + self.sys.process_foreign_wakes()
+        self.core.timer_exists(id)
     }
 
     pub(crate) fn process_shared_channels_by_id(&self, id: u64) -> usize {
@@ -1062,109 +1060,21 @@ impl Reactor {
     ///
     /// This doesn't ever sleep, and does not touch the preemption timer.
     pub(crate) fn spin_poll_io(&self) -> io::Result<bool> {
-        let mut woke = 0;
-        self.sys.poll_io(&mut woke)?;
-        woke += self.process_timers();
-        woke += self.process_shared_channels();
-        let woke_any = woke > 0;
-        self.defer_next_react_recheck.set(woke_any);
-
-        Ok(woke_any)
-    }
-
-    /// Wakes what is due, and says when the next latency timer is due (with
-    /// how long remains until then) and how many tasks were woken.
-    ///
-    /// Reads no clock when no timer is armed. When a latency timer remains
-    /// armed after running due timer and shared-channel wakers, reads a fresh
-    /// timestamp so callback duration does not delay the armed latency
-    /// timeout. The plain timer wheel is queried lazily through
-    /// [`Self::next_user_timer`] only when the reactor commits to sleeping.
-    fn process_external_events(&self) -> (Option<(Instant, Duration)>, usize) {
-        let mut woke = if self.timers.borrow().is_empty() {
-            0
-        } else {
-            self.process_timers_at(Instant::now())
-        };
-        woke += self.process_shared_channels();
-        let latency = self.timers.borrow_mut().next_latency_expiry();
-        let latency_timer = latency.map(|at| {
-            let now = Instant::now();
-            (at, at.saturating_duration_since(now))
-        });
-        (latency_timer, woke)
-    }
-
-    /// How long until the next armed timer (plain or latency) expires, computed
-    /// lazily right before parking so busy passes never query the plain wheel.
-    fn next_user_timer(&self) -> Option<Duration> {
-        let next = self.timers.borrow_mut().next_expiry()?;
-        Some(next.saturating_duration_since(Instant::now()))
+        self.core.spin_poll()
     }
 
     /// Processes new events, blocking until the first event or the timeout.
     ///
-    /// A latency timer due within the `wait` itself fires there, and the
-    /// wait drains its completion with everything else, so nothing would
-    /// preempt the slice that follows for it. The timer it stands for is
-    /// due then, so the pass is made again to wake its task before any
-    /// queue runs. So is a pass in whose wait a waker registered a latency
-    /// timer: the wait read the earliest deadline before running any waker,
-    /// and the ring it held could not be armed for it. That applies to a
-    /// pass that parked as well, since its post-sleep drain runs wakers
-    /// while holding the latency ring and can also reap a latency timeout
-    /// that fired during sleep; retrying checks those flags before running
-    /// post-sleep timer wakers so a new timer registered by a woken task
-    /// cannot mask an earlier latency timer still in the wheel, and the
-    /// return value still reports `Ok(true)` if any pass parked. Each pass
-    /// made again needs another such timer, so the passes end. A pass made
-    /// again never parks, because the one before it may have woken a task
-    /// that the new pass would not count.
+    /// Delegates to [`CoreReactor::react`] over [`LinuxUringDriver`], running
+    /// due timer and shared-channel wakers before draining `io_uring`
+    /// completions and retrying on fired or deferred latency timers without
+    /// parking twice.
     pub(crate) fn react(
         &self,
         timeout: impl Fn() -> Option<Duration>,
-        mut may_sleep: bool,
+        may_sleep: bool,
     ) -> io::Result<bool> {
-        let started_idle = may_sleep;
-        let deferred = self.defer_next_react_recheck.replace(false);
-        let mut recheck_throttles = started_idle || !deferred;
-        let mut slept = false;
-        loop {
-            self.sys.begin_pass();
-            let (latency_timer, woke) = self.process_external_events();
-
-            let parked = self.sys.wait_with_recheck(
-                &timeout,
-                || self.next_user_timer(),
-                latency_timer,
-                may_sleep,
-                recheck_throttles,
-                woke,
-                || self.process_shared_channels(),
-            )?;
-
-            if parked {
-                slept = true;
-                #[cfg(test)]
-                self.park_count.set(self.park_count.get() + 1);
-            }
-
-            if self.sys.latency_timer_fired() || self.sys.take_deferred_latency_timer() {
-                may_sleep = false;
-                recheck_throttles = false;
-                continue;
-            }
-
-            if parked {
-                self.process_timers();
-                self.process_shared_channels();
-            }
-
-            if started_idle {
-                self.defer_next_react_recheck.set(true);
-            }
-            return Ok(slept);
-        }
+        self.core.react(timeout, may_sleep)
     }
 
     pub(crate) fn io_scheduler(&self) -> &Rc<IoScheduler> {
@@ -1330,7 +1240,7 @@ mod tests {
             "deferred latency timer flag was left set after react returned"
         );
         assert!(
-            reactor.defer_next_react_recheck.get(),
+            glommio_core::__private::reactor::defer_next_react_recheck(&reactor.core),
             "idle park must still set defer_next_react_recheck"
         );
     }
@@ -1422,7 +1332,9 @@ mod tests {
             !reactor.sys.take_deferred_latency_timer(),
             "deferred latency timer flag was left set after react returned"
         );
-        assert!(reactor.defer_next_react_recheck.get());
+        assert!(glommio_core::__private::reactor::defer_next_react_recheck(
+            &reactor.core
+        ));
     }
 
     /// Regression test (fails before the fix): when an armed latency timer
@@ -1502,10 +1414,7 @@ mod tests {
             .sys
             .armed_latency_timer_deadline()
             .expect("latency timer for T2 must be armed after retry pass");
-        let wheel_next = reactor
-            .timers
-            .borrow_mut()
-            .next_latency_expiry()
+        let wheel_next = glommio_core::__private::reactor::next_latency_expiry(&reactor.core)
             .expect("T2 must remain the wheel's next latency expiry");
         assert_eq!(
             armed, wheel_next,

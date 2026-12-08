@@ -957,13 +957,14 @@ impl<B: ExecutorBackend> CoreExecutor<B> {
                         break t.unwrap();
                     } else {
                         while !this.context.backend.spin_poll().unwrap() {
-                            if this
-                                .context
-                                .backend
-                                .clock()
-                                .now()
-                                .saturating_duration_since(pre_time)
-                                > spin_before_park
+                            if spin_before_park.is_zero()
+                                || this
+                                    .context
+                                    .backend
+                                    .clock()
+                                    .now()
+                                    .saturating_duration_since(pre_time)
+                                    >= spin_before_park
                             {
                                 this.context.end_preempted_window();
                                 this.context.backend.before_park();

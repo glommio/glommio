@@ -30,13 +30,13 @@ pub mod error;
 /// OS-agnostic `#![no_std]` + `alloc` cooperative executor engine.
 pub mod executor;
 mod free_list;
+pub mod reactor;
 mod shares;
 /// Single-core `!Send` async synchronization primitives.
 pub mod sync;
 pub mod task;
 /// Monotonic clock and timestamp traits (`MonotonicInstant`, `Clock`, `NanosInstant`).
 pub mod time;
-/// Hierarchical timing wheel and dual-wheel reactor timer adapter.
 pub mod timer;
 
 pub use crate::{
@@ -64,6 +64,10 @@ pub mod __private {
 
     pub mod free_list {
         pub use crate::free_list::{FreeList, Idx};
+    }
+
+    pub mod reactor {
+        pub use crate::reactor::internal::{defer_next_react_recheck, next_latency_expiry};
     }
 
     pub mod spsc {
@@ -98,5 +102,9 @@ pub mod __private {
             spawn_local_with_hooks, spawn_local_with_hooks_unchecked, task_meta_ptr, CompactHeader,
             TaskHooks,
         };
+    }
+
+    pub mod timer {
+        pub use crate::timer::internal::{timer_has_parked, timer_id, timer_set_parked};
     }
 }

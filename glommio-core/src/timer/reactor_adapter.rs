@@ -29,6 +29,11 @@ const EMPTY_INSERT_CATCHUP: Duration = Duration::from_secs(60);
 
 /// A registered timer: its handle in the wheel that holds it, and which
 /// wheel that is.
+///
+/// Handles are local to the [`ReactorTimers`] (and [`CoreReactor`](crate::reactor::CoreReactor))
+/// that issued them: passing a handle to a different timer set or reactor may
+/// match and affect an unrelated timer with the same wheel-local slot and
+/// generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimerId {
     key: Key,
@@ -241,6 +246,44 @@ impl<I: MonotonicInstant> ReactorTimers<I> {
         }
     }
 
+    /// Attempts to register a timer without reading a clock.
+    ///
+    /// Returns `Ok(id)` on the fast path, or `Err(waker)` when the wheel needs
+    /// a fresh clock reading first (either to initialize the lazy latency wheel
+    /// or to catch up an empty wheel whose anchor is more than
+    /// `EMPTY_INSERT_CATCHUP` behind `expires_at`), allowing callers to read
+    /// the clock after releasing any surrounding `RefCell` borrow.
+    pub(crate) fn try_insert_without_clock(
+        &mut self,
+        expires_at: I,
+        waker: Waker,
+        latency: bool,
+    ) -> Result<TimerId, Waker> {
+        let tracked = if latency {
+            let Some(tracked) = self.latency.as_deref_mut() else {
+                return Err(waker);
+            };
+            tracked
+        } else {
+            &mut self.wheel
+        };
+        if tracked.wheel.is_empty()
+            && expires_at.saturating_duration_since(tracked.wheel.last_advanced())
+                >= EMPTY_INSERT_CATCHUP
+        {
+            return Err(waker);
+        }
+        Ok(TimerId {
+            key: tracked.insert(
+                None,
+                || unreachable!("catchup threshold checked above"),
+                expires_at,
+                waker,
+            ),
+            latency,
+        })
+    }
+
     /// Like [`Self::insert_with_clock`], reusing a clock reading `now` already
     /// taken by the caller so an empty wheel catches up in O(1) without a
     /// second clock read.
@@ -276,6 +319,33 @@ impl<I: MonotonicInstant> ReactorTimers<I> {
             return Some(None);
         }
         Some(Some(mem::replace(current, waker.clone())))
+    }
+
+    /// Returns `None` when `id` no longer names a live timer, `Some(true)`
+    /// when its stored waker already satisfies [`Waker::will_wake`], or
+    /// `Some(false)` when a replacement clone is required.
+    #[inline]
+    pub(crate) fn waker_matches(&self, id: TimerId, waker: &Waker) -> Option<bool> {
+        let wheel = if id.latency {
+            &self.latency.as_deref()?.wheel
+        } else {
+            &self.wheel.wheel
+        };
+        Some(wheel.get(id.key)?.will_wake(waker))
+    }
+
+    /// Installs an already-cloned `waker` on `id`, returning `Ok(displaced)`
+    /// if `id` is still live or `Err(waker)` if `id` disappeared before the
+    /// swap so the caller can drop `waker` outside any surrounding borrow.
+    #[inline]
+    pub(crate) fn replace_waker(&mut self, id: TimerId, waker: Waker) -> Result<Waker, Waker> {
+        let Some(current) = self
+            .tracked_wheel_of(id)
+            .and_then(|tracked| tracked.wheel.get_mut(id.key))
+        else {
+            return Err(waker);
+        };
+        Ok(mem::replace(current, waker))
     }
 
     /// Whether a handle still names a live timer.

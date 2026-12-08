@@ -8,145 +8,14 @@ use std::{
     cell::RefCell,
     future::Future,
     pin::Pin,
-    rc::{Rc, Weak},
-    task::{Context, Poll, Waker},
+    rc::Rc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use crate::Result;
 
-#[derive(Debug)]
-struct Inner {
-    /// Handle to the registered timer. `None` until the first poll registers
-    /// it, since the reactor mints the handle rather than the caller.
-    ///
-    /// Holding a handle is what it means to be registered. Every insert mints
-    /// a new one, so a handle still held when re-registering has to be removed
-    /// first, or the timer it names can no longer be reached.
-    id: Option<crate::timer::TimerId>,
-
-    /// When this timer fires, or `None` for a duration past what an
-    /// `Instant` can hold, which never fires and is never registered.
-    when: Option<Instant>,
-
-    /// The waiting task's waker while `when` is `None`, so a reset to a real
-    /// deadline can register it.
-    parked: Option<Waker>,
-
-    reactor: Weak<Reactor>,
-}
-
-impl Inner {
-    fn new(when: Option<Instant>) -> Self {
-        let reactor = crate::executor().reactor();
-        Inner {
-            id: None,
-            when,
-            parked: None,
-            reactor: Rc::downgrade(&reactor),
-        }
-    }
-
-    /// Deregisters the timer from the reactor, updates the deadline, and
-    /// re-registers the timer with the new deadline. `None` is a deadline
-    /// that never comes.
-    ///
-    /// Reuses `now` when the caller already read the clock so an empty wheel
-    /// catches up in O(1) without a second clock read.
-    ///
-    /// If the reactor has already been dropped, updates `self.when`, clears
-    /// any prior registration handle, and returns any previously parked waker
-    /// for the caller to drop after releasing any surrounding `RefCell` borrow.
-    fn reset(&mut self, now: Option<Instant>, when: Option<Instant>) -> Option<Waker> {
-        let waker = self.parked.take();
-        let id = self.id.take();
-        self.when = when;
-
-        if id.is_none() && waker.is_none() {
-            return None;
-        }
-
-        let Some(reactor) = self.reactor.upgrade() else {
-            return waker;
-        };
-
-        let waker = match id {
-            Some(id) => {
-                debug_assert!(waker.is_none());
-                reactor.remove_timer(id).or(waker)
-            }
-            None => waker,
-        };
-
-        if let Some(waker) = waker {
-            match self.when {
-                Some(when) => {
-                    self.id = Some(match now {
-                        Some(now) => reactor.insert_timer_at(now, when, waker),
-                        None => reactor.insert_timer(when, waker),
-                    });
-                }
-                None => self.parked = Some(waker),
-            }
-        }
-
-        None
-    }
-
-    /// Detaches any parked or registered waker without dropping it so callers
-    /// that hold a `RefCell` borrow release it before dropping the waker.
-    fn deregister(&mut self) -> (Option<Waker>, Option<Waker>) {
-        let parked = self.parked.take();
-        let registered = self
-            .id
-            .take()
-            .and_then(|id| self.reactor.upgrade()?.remove_timer(id));
-        (parked, registered)
-    }
-
-    /// Polls this timer, returning any removed or displaced waker for the
-    /// caller to drop after releasing any surrounding `RefCell` borrow.
-    ///
-    /// If the reactor has already been dropped:
-    /// * a finite deadline that has already passed (`Instant::now() >= when`)
-    ///   clears any stale registration handle and resolves to
-    ///   `Poll::Ready(when)`;
-    /// * an unexpired finite deadline clears any stale registration handle and
-    ///   returns `Poll::Pending`;
-    /// * an infinite deadline (`None`) releases any previously parked waker
-    ///   without retaining `cx.waker()` and returns `Poll::Pending`.
-    fn poll_inner(&mut self, cx: &mut Context<'_>) -> (Poll<Instant>, Option<Waker>) {
-        let Some(when) = self.when else {
-            let replaced = if self.reactor.strong_count() > 0 {
-                self.parked.replace(cx.waker().clone())
-            } else {
-                self.parked.take()
-            };
-            return (Poll::Pending, replaced);
-        };
-        let now = Instant::now();
-        if now >= when {
-            let removed = self
-                .id
-                .take()
-                .and_then(|id| self.reactor.upgrade()?.remove_timer(id));
-            (Poll::Ready(when), removed)
-        } else {
-            let Some(reactor) = self.reactor.upgrade() else {
-                self.id = None;
-                return (Poll::Pending, None);
-            };
-            if let Some(id) = self.id.take() {
-                if let Some(displaced) = reactor.update_timer_waker(id, cx.waker()) {
-                    self.id = Some(id);
-                    return (Poll::Pending, displaced);
-                }
-            }
-            self.id = Some(reactor.insert_timer_at(now, when, cx.waker().clone()));
-            (Poll::Pending, None)
-        }
-    }
-}
+type Inner = glommio_core::timer::Timer<Reactor>;
 
 /// Shared timer future used exclusively by [`TimerActionOnce`], which needs
 /// concurrent handle access for [`TimerActionOnce::rearm_in`],
@@ -158,8 +27,9 @@ struct SharedTimer {
 
 impl SharedTimer {
     fn new(when: Option<Instant>) -> Self {
+        let reactor = crate::executor().reactor();
         Self {
-            inner: Rc::new(RefCell::new(Inner::new(when))),
+            inner: Rc::new(RefCell::new(Inner::with_deadline(&reactor, when))),
         }
     }
 }
@@ -167,7 +37,7 @@ impl SharedTimer {
 impl Drop for SharedTimer {
     fn drop(&mut self) {
         let mut inner = self.inner.borrow_mut();
-        let dropped = inner.deregister();
+        let dropped = inner.deregister_detached();
         drop(inner);
         drop(dropped);
     }
@@ -178,7 +48,7 @@ impl Future for SharedTimer {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut inner = self.inner.borrow_mut();
-        let (poll, dropped) = inner.poll_inner(cx);
+        let (poll, dropped) = inner.poll_detached(cx);
         drop(inner);
         drop(dropped);
         poll
@@ -252,7 +122,9 @@ impl Timer {
     /// });
     /// ```
     pub fn new(dur: Duration) -> Timer {
-        Self::with_deadline(Instant::now().checked_add(dur))
+        Timer {
+            inner: Inner::new(&crate::executor().reactor(), dur),
+        }
     }
 
     /// Creates a timer that expires at the given instant.
@@ -274,12 +146,8 @@ impl Timer {
     /// ```
     /// [`deadline`]: Timer::deadline
     pub fn at(when: Instant) -> Timer {
-        Self::with_deadline(Some(when))
-    }
-
-    fn with_deadline(when: Option<Instant>) -> Timer {
         Timer {
-            inner: Inner::new(when),
+            inner: Inner::at(&crate::executor().reactor(), when),
         }
     }
 
@@ -305,7 +173,7 @@ impl Timer {
     /// });
     /// ```
     pub fn deadline(&self) -> Option<Instant> {
-        self.inner.when
+        self.inner.deadline()
     }
 
     /// Resets the timer to expire after the new duration of time.
@@ -333,9 +201,7 @@ impl Timer {
     /// });
     /// ```
     pub fn reset(&mut self, dur: Duration) {
-        let now = Instant::now();
-        let dropped = self.inner.reset(Some(now), now.checked_add(dur));
-        drop(dropped);
+        self.inner.reset(dur);
     }
 
     /// Resets the timer to expire at the given instant.
@@ -364,14 +230,16 @@ impl Timer {
     /// });
     /// ```
     pub fn reset_at(&mut self, when: Instant) {
-        let dropped = self.inner.reset(None, Some(when));
-        drop(dropped);
+        self.inner.reset_at(when);
     }
 }
 
+/// Preserves the public `Drop` impl on [`Timer`] (the inner core timer's
+/// `Drop` sees the already-cleared handle as a no-op).
 impl Drop for Timer {
+    #[inline]
     fn drop(&mut self) {
-        let dropped = self.inner.deregister();
+        let dropped = self.inner.deregister_detached();
         drop(dropped);
     }
 }
@@ -379,10 +247,9 @@ impl Drop for Timer {
 impl Future for Timer {
     type Output = Instant;
 
+    #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (poll, dropped) = self.inner.poll_inner(cx);
-        drop(dropped);
-        poll
+        Pin::new(&mut self.inner).poll(cx)
     }
 }
 
@@ -428,7 +295,6 @@ impl Future for Timer {
 pub struct TimerActionOnce<T> {
     handle: JoinHandle<T>,
     inner: Rc<RefCell<Inner>>,
-    reactor: Weak<Reactor>,
 }
 
 /// The [`TimerActionRepeat`] struct provides an ergonomic way to fire a
@@ -534,7 +400,6 @@ impl<T: 'static> TimerActionOnce<T> {
         action: impl Future<Output = T> + 'static,
         tq: TaskQueueHandle,
     ) -> Result<TimerActionOnce<T>> {
-        let reactor = crate::executor().reactor();
         let timer = SharedTimer::new(when);
         let inner = timer.inner.clone();
 
@@ -549,7 +414,6 @@ impl<T: 'static> TimerActionOnce<T> {
         Ok(TimerActionOnce {
             handle: task.detach(),
             inner,
-            reactor: Rc::downgrade(&reactor),
         })
     }
 
@@ -692,13 +556,9 @@ impl<T: 'static> TimerActionOnce<T> {
     /// [`join`]: struct.TimerActionOnce.html#method.join
     pub fn destroy(&self) {
         let mut inner = self.inner.borrow_mut();
-        let parked = inner.parked.take();
-        let registered = inner
-            .id
-            .take()
-            .and_then(|id| self.reactor.upgrade()?.remove_timer(id));
+        let dropped = inner.deregister_detached();
         drop(inner);
-        drop((parked, registered));
+        drop(dropped);
         self.handle.cancel();
     }
 
@@ -758,7 +618,7 @@ impl<T: 'static> TimerActionOnce<T> {
     pub fn rearm_in(&self, dur: Duration) {
         let now = Instant::now();
         let mut inner = self.inner.borrow_mut();
-        let dropped = inner.reset(Some(now), now.checked_add(dur));
+        let dropped = inner.reset_detached(Some(now), now.checked_add(dur));
         drop(inner);
         drop(dropped);
     }
@@ -789,7 +649,7 @@ impl<T: 'static> TimerActionOnce<T> {
     /// [`Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html
     pub fn rearm_at(&self, when: Instant) {
         let mut inner = self.inner.borrow_mut();
-        let dropped = inner.reset(None, Some(when));
+        let dropped = inner.reset_detached(None, Some(when));
         drop(inner);
         drop(dropped);
     }
@@ -987,10 +847,12 @@ impl TimerActionRepeat {
 mod test {
     use super::*;
     use crate::LocalExecutorBuilder;
+    use glommio_core::__private::timer::{timer_has_parked, timer_id, timer_set_parked};
     use rusty_fork::rusty_fork_test;
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
+        task::Waker,
     };
 
     struct CountWakes(std::sync::atomic::AtomicUsize);
@@ -1016,16 +878,16 @@ mod test {
             let (_, waker) = counting_waker();
             let mut cx = Context::from_waker(&waker);
             assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
-            let armed = timer.inner.id;
+            let armed = timer_id(&timer.inner);
             assert!(armed.is_some());
 
             assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
-            assert_eq!(timer.inner.id, armed);
+            assert_eq!(timer_id(&timer.inner), armed);
 
             let (_, other) = counting_waker();
             let mut cx = Context::from_waker(&other);
             assert!(Pin::new(&mut timer).poll(&mut cx).is_pending());
-            assert_eq!(timer.inner.id, armed);
+            assert_eq!(timer_id(&timer.inner), armed);
         });
     }
 
@@ -1110,14 +972,11 @@ mod test {
             let action = TimerActionOnce::do_in(Duration::MAX, async {});
             crate::timer::sleep(Duration::from_millis(10)).await;
             action.rearm_in(Duration::from_secs(60));
-            let registered = action
-                .inner
-                .borrow()
-                .id
-                .expect("the rearm registered nothing");
+            let registered =
+                timer_id(&action.inner.borrow()).expect("the rearm registered nothing");
             action.rearm_in(Duration::MAX);
             assert!(!crate::executor().reactor().timer_exists(registered));
-            assert!(action.inner.borrow().id.is_none());
+            assert!(timer_id(&action.inner.borrow()).is_none());
             action.destroy();
         });
     }
@@ -1132,15 +991,15 @@ mod test {
             let future = Instant::now() + Duration::from_secs(60);
 
             let action = TimerActionOnce::do_at(future, async {});
-            assert_eq!(action.inner.borrow().when, Some(future));
+            assert_eq!(action.inner.borrow().deadline(), Some(future));
             action.rearm_at(past);
-            assert_eq!(action.inner.borrow().when, Some(past));
+            assert_eq!(action.inner.borrow().deadline(), Some(past));
             action.join().await.unwrap();
 
             let action = TimerActionOnce::do_at(past, async {});
-            assert_eq!(action.inner.borrow().when, Some(past));
+            assert_eq!(action.inner.borrow().deadline(), Some(past));
             action.rearm_at(future);
-            assert_eq!(action.inner.borrow().when, Some(future));
+            assert_eq!(action.inner.borrow().deadline(), Some(future));
             action.destroy();
         });
     }
@@ -1151,7 +1010,7 @@ mod test {
             let mut timer = Timer::new(Duration::MAX);
             assert!(futures::poll!(&mut timer).is_pending());
             timer.reset(Duration::from_secs(60));
-            let registered = timer.inner.id.expect("the reset registered nothing");
+            let registered = timer_id(&timer.inner).expect("the reset registered nothing");
             assert!(crate::executor().reactor().timer_exists(registered));
             drop(timer);
             assert!(!crate::executor().reactor().timer_exists(registered));
@@ -1163,7 +1022,7 @@ mod test {
         test_executor!(async move {
             let action = TimerActionOnce::do_in(Duration::MAX, async {});
             let deadline = Instant::now() + Duration::from_secs(10);
-            while action.inner.borrow().parked.is_none() {
+            while !timer_has_parked(&action.inner.borrow()) {
                 assert!(
                     Instant::now() < deadline,
                     "the action's task never parked on its forever timer"
@@ -1171,10 +1030,10 @@ mod test {
                 crate::executor().yield_now().await;
             }
             action.destroy();
-            assert!(action.inner.borrow().parked.is_none());
+            assert!(!timer_has_parked(&action.inner.borrow()));
             action.rearm_in(Duration::from_secs(60));
             assert!(
-                action.inner.borrow().id.is_none(),
+                timer_id(&action.inner.borrow()).is_none(),
                 "a rearm after destroy registered the cancelled task's waker"
             );
         });
@@ -1878,7 +1737,7 @@ mod test {
             assert!(Pin::new(&mut armed)
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending());
-            assert!(armed.inner.id.is_some());
+            assert!(timer_id(&armed.inner).is_some());
             (unpolled, armed)
         });
         drop(ex);
@@ -1886,9 +1745,9 @@ mod test {
         let (count, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut unpolled).poll(&mut cx).is_pending());
-        assert!(unpolled.inner.id.is_none());
+        assert!(timer_id(&unpolled.inner).is_none());
         assert!(Pin::new(&mut armed).poll(&mut cx).is_pending());
-        assert!(armed.inner.id.is_none());
+        assert!(timer_id(&armed.inner).is_none());
         assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 0);
 
         let ex2 = LocalExecutorBuilder::new(crate::Placement::Unbound)
@@ -1896,7 +1755,7 @@ mod test {
             .unwrap();
         ex2.run(async move {
             assert!(Pin::new(&mut armed).poll(&mut cx).is_pending());
-            assert!(armed.inner.id.is_none());
+            assert!(timer_id(&armed.inner).is_none());
         });
         assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
@@ -1917,7 +1776,7 @@ mod test {
             assert!(Pin::new(&mut armed)
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending());
-            assert!(armed.inner.id.is_some());
+            assert!(timer_id(&armed.inner).is_some());
             let past = Instant::now() - Duration::from_millis(5);
             let unpolled_past = Timer::at(past);
             (armed, when, unpolled_past, past)
@@ -1931,7 +1790,7 @@ mod test {
         let (_, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
         assert_eq!(Pin::new(&mut armed).poll(&mut cx), Poll::Ready(when));
-        assert!(armed.inner.id.is_none());
+        assert!(timer_id(&armed.inner).is_none());
         assert_eq!(
             Pin::new(&mut unpolled_past).poll(&mut cx),
             Poll::Ready(past)
@@ -1952,7 +1811,7 @@ mod test {
             let mut arm = || {
                 let mut t = Timer::new(Duration::from_secs(60));
                 assert!(Pin::new(&mut t).poll(&mut cx).is_pending());
-                assert!(t.inner.id.is_some());
+                assert!(timer_id(&t.inner).is_some());
                 t
             };
             (arm(), arm(), arm())
@@ -1964,7 +1823,7 @@ mod test {
 
         let before = Instant::now();
         to_future.reset(Duration::from_secs(30));
-        assert!(to_future.inner.id.is_none());
+        assert!(timer_id(&to_future.inner).is_none());
         assert!(to_future
             .deadline()
             .is_some_and(|d| d >= before + Duration::from_secs(30)));
@@ -1972,12 +1831,12 @@ mod test {
 
         let past = Instant::now() - Duration::from_secs(1);
         to_past.reset_at(past);
-        assert!(to_past.inner.id.is_none());
+        assert!(timer_id(&to_past.inner).is_none());
         assert_eq!(to_past.deadline(), Some(past));
         assert_eq!(Pin::new(&mut to_past).poll(&mut cx), Poll::Ready(past));
 
         to_forever.reset(Duration::MAX);
-        assert!(to_forever.inner.id.is_none());
+        assert!(timer_id(&to_forever.inner).is_none());
         assert_eq!(to_forever.deadline(), None);
         assert!(Pin::new(&mut to_forever).poll(&mut cx).is_pending());
     }
@@ -2000,7 +1859,7 @@ mod test {
                         .is_pending());
                     drop(waker);
                     assert_eq!(std::sync::Arc::strong_count(&count), 2);
-                    assert!(t.inner.parked.is_some());
+                    assert!(timer_has_parked(&t.inner));
                     (t, count)
                 };
                 let (t1, c1) = park();
@@ -2011,15 +1870,15 @@ mod test {
         drop(ex);
 
         to_future.reset(Duration::from_secs(30));
-        assert!(to_future.inner.id.is_none());
-        assert!(to_future.inner.parked.is_none());
+        assert!(timer_id(&to_future.inner).is_none());
+        assert!(!timer_has_parked(&to_future.inner));
         assert!(to_future.deadline().is_some());
         assert_eq!(std::sync::Arc::strong_count(&count_future), 1);
 
         let past = Instant::now() - Duration::from_secs(1);
         to_past.reset_at(past);
-        assert!(to_past.inner.id.is_none());
-        assert!(to_past.inner.parked.is_none());
+        assert!(timer_id(&to_past.inner).is_none());
+        assert!(!timer_has_parked(&to_past.inner));
         assert_eq!(to_past.deadline(), Some(past));
         assert_eq!(std::sync::Arc::strong_count(&count_past), 1);
         let (_, waker) = counting_waker();
@@ -2029,8 +1888,8 @@ mod test {
         );
 
         to_forever.reset(Duration::MAX);
-        assert!(to_forever.inner.id.is_none());
-        assert!(to_forever.inner.parked.is_none());
+        assert!(timer_id(&to_forever.inner).is_none());
+        assert!(!timer_has_parked(&to_forever.inner));
         assert_eq!(to_forever.deadline(), None);
         assert_eq!(std::sync::Arc::strong_count(&count_forever), 1);
     }
@@ -2060,7 +1919,7 @@ mod test {
             .poll(&mut Context::from_waker(&new_waker))
             .is_pending());
         drop(new_waker);
-        assert!(timer.inner.parked.is_none());
+        assert!(!timer_has_parked(&timer.inner));
         assert_eq!(std::sync::Arc::strong_count(&old_count), 1);
         assert_eq!(std::sync::Arc::strong_count(&new_count), 1);
     }
@@ -2093,27 +1952,33 @@ mod test {
             .is_pending());
         HOOKED.with(|hooked| hooked.borrow_mut().take());
         assert_eq!(HOOK_BORROWED.with(Cell::get), Some(true));
-        assert!(shared.inner.borrow().parked.is_none());
+        assert!(!timer_has_parked(&shared.inner.borrow()));
 
         HOOK_BORROWED.with(|cell| cell.set(None));
         HOOKED.with(|hooked| *hooked.borrow_mut() = Some(action.inner.clone()));
-        action.inner.borrow_mut().parked =
-            Some(futures::task::waker(std::sync::Arc::new(BorrowOnDrop)));
+        let prev = timer_set_parked(
+            &mut action.inner.borrow_mut(),
+            Some(futures::task::waker(std::sync::Arc::new(BorrowOnDrop))),
+        );
+        drop(prev);
         action.rearm_in(Duration::from_secs(10));
         HOOKED.with(|hooked| hooked.borrow_mut().take());
         assert_eq!(HOOK_BORROWED.with(Cell::get), Some(true));
-        assert!(action.inner.borrow().parked.is_none());
+        assert!(!timer_has_parked(&action.inner.borrow()));
 
         HOOK_BORROWED.with(|cell| cell.set(None));
         HOOKED.with(|hooked| *hooked.borrow_mut() = Some(action.inner.clone()));
-        action.inner.borrow_mut().parked =
-            Some(futures::task::waker(std::sync::Arc::new(BorrowOnDrop)));
+        let prev = timer_set_parked(
+            &mut action.inner.borrow_mut(),
+            Some(futures::task::waker(std::sync::Arc::new(BorrowOnDrop))),
+        );
+        drop(prev);
         let when = Instant::now() + Duration::from_secs(5);
         action.rearm_at(when);
         HOOKED.with(|hooked| hooked.borrow_mut().take());
         assert_eq!(HOOK_BORROWED.with(Cell::get), Some(true));
-        assert!(action.inner.borrow().parked.is_none());
-        assert_eq!(action.inner.borrow().when, Some(when));
+        assert!(!timer_has_parked(&action.inner.borrow()));
+        assert_eq!(action.inner.borrow().deadline(), Some(when));
     }
 
     /// Design guard verifying consistent panic-free behavior across
@@ -2144,8 +2009,8 @@ mod test {
                 TimerActionRepeat::repeat(|| async { Some(Duration::from_secs(60)) });
 
             let deadline = Instant::now() + Duration::from_secs(10);
-            while pending_once.inner.borrow().id.is_none()
-                || forever_once.inner.borrow().parked.is_none()
+            while timer_id(&pending_once.inner.borrow()).is_none()
+                || !timer_has_parked(&forever_once.inner.borrow())
                 || !completed_once.handle.is_finished()
                 || !completed_repeat.handle.is_finished()
             {
@@ -2174,7 +2039,7 @@ mod test {
         let past = Instant::now() - Duration::from_secs(1);
         pending_once.rearm_in(Duration::from_secs(5));
         pending_once.rearm_at(past);
-        assert_eq!(pending_once.inner.borrow().when, Some(past));
+        assert_eq!(pending_once.inner.borrow().deadline(), Some(past));
         pending_once.destroy();
         let mut join = Box::pin(pending_once.join());
         assert_eq!(join.as_mut().poll(&mut cx), Poll::Ready(None));

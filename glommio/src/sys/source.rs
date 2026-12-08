@@ -312,30 +312,47 @@ impl RecvMsgStorage {
     /// `iovec` / `msg_name` pointers into the heap-pinned `libc::msghdr`,
     /// returning the raw `*mut libc::msghdr` pointer for `IORING_OP_RECVMSG`.
     ///
+    /// When `buf_len == 0`, `msg_iov` is left null with `msg_iovlen = 0` so no
+    /// receive buffer allocation or user pointer is dereferenced by the kernel
+    /// while `msg_name` still receives the peer address.
+    ///
     /// All writes go through raw field projections (`ptr::addr_of_mut!`) from
     /// `self.ptr` so no intermediate `&mut RecvMsgInner` reference is formed.
     ///
     /// # Safety
     ///
-    /// Must only be called when no `IORING_OP_RECVMSG` SQE referencing this
-    /// [`RecvMsgStorage`] is currently in flight in the kernel, and the caller
-    /// must keep `(buf_ptr, buf_len)` valid for kernel writes until the
-    /// submitted SQE retires.
+    /// Must only be called once per [`RecvMsgStorage`] when no
+    /// `IORING_OP_RECVMSG` SQE referencing this storage is currently in flight
+    /// in the kernel; when `buf_len > 0`, the caller must keep
+    /// `(buf_ptr, buf_len)` valid for kernel writes until the submitted SQE
+    /// retires.
     pub(crate) unsafe fn prepare(&mut self, buf_ptr: *mut u8, buf_len: usize) -> *mut libc::msghdr {
         let raw = self.ptr.as_ptr();
         let hdr = ptr::addr_of_mut!((*raw).hdr);
         let iov = ptr::addr_of_mut!((*raw).iov);
         let msg_name = ptr::addr_of_mut!((*raw).msg_name);
 
-        ptr::addr_of_mut!((*iov).iov_base).write(buf_ptr.cast::<libc::c_void>());
-        ptr::addr_of_mut!((*iov).iov_len).write(buf_len);
+        assert_eq!(
+            ptr::addr_of!((*hdr).msg_namelen).read(),
+            0,
+            "RecvMsgStorage has already been prepared"
+        );
 
         let msg_namelen =
             std::mem::size_of::<nix::sys::socket::sockaddr_storage>() as libc::socklen_t;
         ptr::addr_of_mut!((*hdr).msg_name).write(msg_name.cast::<libc::c_void>());
         ptr::addr_of_mut!((*hdr).msg_namelen).write(msg_namelen);
-        ptr::addr_of_mut!((*hdr).msg_iov).write(iov);
-        ptr::addr_of_mut!((*hdr).msg_iovlen).write(1);
+        if buf_len == 0 {
+            ptr::addr_of_mut!((*iov).iov_base).write(ptr::null_mut());
+            ptr::addr_of_mut!((*iov).iov_len).write(0);
+            ptr::addr_of_mut!((*hdr).msg_iov).write(ptr::null_mut());
+            ptr::addr_of_mut!((*hdr).msg_iovlen).write(0);
+        } else {
+            ptr::addr_of_mut!((*iov).iov_base).write(buf_ptr.cast::<libc::c_void>());
+            ptr::addr_of_mut!((*iov).iov_len).write(buf_len);
+            ptr::addr_of_mut!((*hdr).msg_iov).write(iov);
+            ptr::addr_of_mut!((*hdr).msg_iovlen).write(1);
+        }
 
         hdr
     }

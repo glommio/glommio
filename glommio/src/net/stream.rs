@@ -497,7 +497,11 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         .await?;
         match source.extract_source_type() {
             SourceType::SockRecv(mut src) => {
-                buf[0..sz].copy_from_slice(&src.take().unwrap().as_bytes()[0..sz]);
+                if let Some(src) = src.take() {
+                    buf[0..sz].copy_from_slice(&src.as_bytes()[0..sz]);
+                } else {
+                    assert_eq!(sz, 0);
+                }
             }
             _ => unreachable!(),
         }

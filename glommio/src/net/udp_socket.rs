@@ -1720,6 +1720,98 @@ mod tests {
         });
     }
 
+    /// Regression test for #124: `UdpSocket` `peek`, `recv`, `peek_from`,
+    /// `recv_from`, and `recv_with_trunc` with an empty buffer must not panic
+    /// inside the reactor on either the `yolo` path or the `io_uring` path,
+    /// must wait for a datagram (honoring `read_timeout`), and must report
+    /// truncation accurately for empty vs. non-empty datagrams.
+    #[test]
+    fn udp_empty_buffer_peek_recv_and_trunc_both_yolo_and_ring() {
+        test_executor!(async move {
+            let (s1, s2) = connected_pair!();
+            let mut buf = [0u8; 32];
+
+            s2.send(b"yolo_peek").await.unwrap();
+            assert_eq!(s1.peek(&mut []).await.unwrap(), 0);
+            let n = s1.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"yolo_peek");
+
+            s2.send(b"yolo_drop").await.unwrap();
+            assert_eq!(s1.recv(&mut []).await.unwrap(), 0);
+            s2.send(b"yolo_trunc").await.unwrap();
+            assert_eq!(s1.recv_with_trunc(&mut []).await.unwrap(), (0, true));
+            s2.send(&[]).await.unwrap();
+            assert_eq!(s1.recv_with_trunc(&mut []).await.unwrap(), (0, false));
+
+            let sender = crate::spawn_local(async move {
+                Timer::new(Duration::from_millis(15)).await;
+                s2.send(b"ring_peek").await.unwrap();
+                Timer::new(Duration::from_millis(15)).await;
+                s2.send(b"ring_drop").await.unwrap();
+                s2.send(b"ring_keep").await.unwrap();
+                Timer::new(Duration::from_millis(15)).await;
+                s2.send(b"ring_trunc").await.unwrap();
+                Timer::new(Duration::from_millis(15)).await;
+                s2.send(&[]).await.unwrap();
+                s2
+            });
+
+            assert_eq!(s1.peek(&mut []).await.unwrap(), 0);
+            let n = s1.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ring_peek");
+
+            assert_eq!(s1.recv(&mut []).await.unwrap(), 0);
+            let n = s1.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ring_keep");
+
+            assert_eq!(s1.recv_with_trunc(&mut []).await.unwrap(), (0, true));
+            assert_eq!(s1.recv_with_trunc(&mut []).await.unwrap(), (0, false));
+            let _s2 = sender.await;
+
+            s1.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let err: io::Error = s1.peek(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            let err: io::Error = s1.recv(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx_addr = rx.local_addr().unwrap();
+            let tx_addr = tx.local_addr().unwrap();
+
+            tx.send_to(b"hello", rx_addr).await.unwrap();
+            assert_eq!(rx.peek_from(&mut []).await.unwrap(), (0, tx_addr));
+            let (n, addr) = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], addr), (&b"hello"[..], tx_addr));
+
+            let sender = crate::spawn_local(async move {
+                Timer::new(Duration::from_millis(15)).await;
+                tx.send_to(b"from_peek", rx_addr).await.unwrap();
+                Timer::new(Duration::from_millis(15)).await;
+                tx.send_to(b"from_drop", rx_addr).await.unwrap();
+                tx.send_to(b"from_keep", rx_addr).await.unwrap();
+                tx
+            });
+
+            assert_eq!(rx.peek_from(&mut []).await.unwrap(), (0, tx_addr));
+            let (n, addr) = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], addr), (&b"from_peek"[..], tx_addr));
+
+            assert_eq!(rx.recv_from(&mut []).await.unwrap(), (0, tx_addr));
+            let (n, addr) = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], addr), (&b"from_keep"[..], tx_addr));
+            let _tx = sender.await;
+
+            rx.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let err: io::Error = rx.peek_from(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            let err: io::Error = rx.recv_from(&mut []).await.unwrap_err().into();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
     /// Verifies `recv_with_trunc` reports truncation cleanly without panicking
     /// on both the immediate `yolo` path and the asynchronous `io_uring` path,
     /// and that a connected UDP socket immediately surfaces `ECONNREFUSED`

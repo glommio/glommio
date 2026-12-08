@@ -402,7 +402,12 @@ impl<B: ExecutorBackend> CoreContext<B> {
         handle
     }
 
-    /// Removes an idle non-default task queue.
+    /// Removes an idle non-default task queue with no live tasks.
+    ///
+    /// Returns [`QueueErrorKind::StillActive`] if `handle` is the default
+    /// queue, is currently executing, has runnable tasks, or still owns any
+    /// live task (including tasks parked on timers, I/O, or synchronization
+    /// primitives, or pending cancellation cleanup).
     ///
     /// The removed queue is dropped after the queues are released: a dynamic
     /// shares manager it owns may run destructors that reach the executor.
@@ -427,8 +432,11 @@ impl<B: ExecutorBackend> CoreContext<B> {
             let Entry::Occupied(entry) = queue_entry else {
                 return Err(QueueErrorKind::NotFound);
             };
-            if entry.get().borrow().is_active() {
-                return Err(QueueErrorKind::StillActive);
+            {
+                let queue = entry.get().borrow();
+                if queue.is_active() || queue.has_live_tasks() {
+                    return Err(QueueErrorKind::StillActive);
+                }
             }
             let removed = entry.remove();
             queues.remove_latency(removed.borrow().latency);

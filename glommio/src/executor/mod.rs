@@ -1346,7 +1346,10 @@ impl LocalExecutor {
 
     /// Removes a task queue.
     ///
-    /// The task queue cannot be removed if there are still pending tasks.
+    /// The task queue cannot be removed if it still has any live tasks
+    /// (runnable, currently executing, parked on timers/I/O/synchronization
+    /// primitives, or pending cancellation cleanup). Attempting to remove such
+    /// a queue returns a [`QueueErrorKind::StillActive`] error.
     ///
     /// The default queue, [`TaskQueueHandle::default()`], cannot be removed
     /// at all: [`spawn`] and [`run`] place work in it. Removing it returns a
@@ -1444,6 +1447,18 @@ impl LocalExecutor {
         &self,
     ) -> &Rc<RefCell<glommio_core::__private::executor::ExecutorQueues<LinuxBackend>>> {
         glommio_core::__private::executor::context_queues(self.core.context())
+    }
+
+    /// Removes a task queue from the available map without checking for live
+    /// tasks, for white-box tests of defensive missing-queue cleanup paths.
+    #[cfg(test)]
+    pub(crate) fn detach_task_queue(&self, handle: TaskQueueHandle) {
+        let removed = self
+            .queues()
+            .borrow_mut()
+            .available_executors
+            .remove(&handle.index());
+        drop(removed);
     }
 
     #[cfg(test)]
@@ -7003,11 +7018,10 @@ mod test {
                 );
                 let queue = context_get_queue(context, &handle).unwrap();
                 let scheduler = queue.borrow().scheduler();
-                let (runnable, join) =
-                    scheduler.spawn_unscheduled(context_tasks(context), queue.clone(), async {});
-                drop(queue);
-                let awaiter = crate::spawn_local(join);
                 crate::executor().remove_task_queue(handle).unwrap();
+                let (runnable, join) =
+                    scheduler.spawn_unscheduled(context_tasks(context), queue, async {});
+                let awaiter = crate::spawn_local(join);
                 context_requeue(context, runnable);
                 assert!(awaiter.await.is_none(), "the task was not cancelled");
             });
@@ -7638,7 +7652,22 @@ mod test {
                     if !crossed.get() {
                         return None;
                     }
-                    crate::executor().remove_task_queue(removed).unwrap();
+                    assert!(matches!(
+                        crate::executor().remove_task_queue(removed),
+                        Err(GlommioError::ExecutorError(
+                            ExecutorErrorKind::QueueError {
+                                kind: QueueErrorKind::StillActive,
+                                ..
+                            }
+                        ))
+                    ));
+                    let detached = CoreContext::<LinuxBackend>::with_current(|ex| {
+                        context_queues(ex)
+                            .borrow_mut()
+                            .available_executors
+                            .remove(&removed.index())
+                    });
+                    drop(detached);
                     waker.borrow_mut().take().unwrap().wake();
                     let remembered = with_running_queues(|queues| {
                         queues
@@ -9002,5 +9031,119 @@ mod test {
         assert!(res.is_err());
         assert_eq!(observed_queue.get(), Some(TaskQueueHandle::default()));
         assert_eq!(ex.run(async { 13 }), 13);
+    }
+
+    /// Regression test for #123: `remove_task_queue` must refuse a queue whose
+    /// tasks are parked waiting on a timer or on `io_uring` socket I/O instead
+    /// of removing the queue and cancelling those tasks when they wake.
+    #[test]
+    fn remove_task_queue_refuses_queue_with_timer_or_io_waiting_tasks() {
+        use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ex = LocalExecutorBuilder::default().make().unwrap();
+        let exr = &ex;
+        ex.run(async move {
+            let pure_timer_tq = crate::executor().create_task_queue(
+                Shares::default(),
+                Latency::NotImportant,
+                "pure-timer-victim",
+            );
+            let pure_timer_started = Rc::new(Cell::new(false));
+            let pure_timer_handle = crate::spawn_local_into(
+                enclose! { (pure_timer_started) async move {
+                    pure_timer_started.set(true);
+                    crate::timer::sleep(Duration::from_secs(60)).await;
+                }},
+                pure_timer_tq,
+            )
+            .unwrap()
+            .detach();
+            while !pure_timer_started.get() {
+                crate::executor().yield_task_queue_now().await;
+            }
+            assert!(matches!(
+                exr.remove_task_queue(pure_timer_tq),
+                Err(GlommioError::ExecutorError(ExecutorErrorKind::QueueError {
+                    kind: QueueErrorKind::StillActive,
+                    ..
+                }))
+            ));
+            pure_timer_handle.cancel();
+            assert_eq!(pure_timer_handle.await, None);
+            exr.remove_task_queue(pure_timer_tq).unwrap();
+
+            let tq = crate::executor().create_task_queue(
+                Shares::default(),
+                Latency::NotImportant,
+                "victim",
+            );
+            let timer_started = Rc::new(Cell::new(false));
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            let h = crate::spawn_local_into(
+                enclose! { (timer_started) async move {
+                    timer_started.set(true);
+                    futures_lite::future::or(
+                        async {
+                            crate::timer::sleep(Duration::from_secs(60)).await;
+                            0
+                        },
+                        async {
+                            let _ = release_rx.await;
+                            42
+                        },
+                    )
+                    .await
+                }},
+                tq,
+            )
+            .unwrap()
+            .detach();
+            while !timer_started.get() {
+                crate::executor().yield_task_queue_now().await;
+            }
+            assert!(matches!(
+                exr.remove_task_queue(tq),
+                Err(GlommioError::ExecutorError(ExecutorErrorKind::QueueError {
+                    kind: QueueErrorKind::StillActive,
+                    ..
+                }))
+            ));
+            release_tx.send(()).unwrap();
+            assert_eq!(h.await, Some(42));
+            exr.remove_task_queue(tq).unwrap();
+
+            let io_tq = crate::executor().create_task_queue(
+                Shares::default(),
+                Latency::NotImportant,
+                "io-victim",
+            );
+            let (mut tx, mut rx) = crate::net::UnixStream::pair().unwrap();
+            let started = Rc::new(Cell::new(false));
+            let io_handle = crate::spawn_local_into(
+                enclose! { (started) async move {
+                    started.set(true);
+                    let mut byte = [0u8; 1];
+                    rx.read_exact(&mut byte).await.unwrap();
+                    byte[0]
+                }},
+                io_tq,
+            )
+            .unwrap()
+            .detach();
+            while !started.get() {
+                crate::executor().yield_task_queue_now().await;
+            }
+            crate::executor().yield_task_queue_now().await;
+            assert!(matches!(
+                exr.remove_task_queue(io_tq),
+                Err(GlommioError::ExecutorError(ExecutorErrorKind::QueueError {
+                    kind: QueueErrorKind::StillActive,
+                    ..
+                }))
+            ));
+            tx.write_all(&[0x7Au8]).await.unwrap();
+            assert_eq!(io_handle.await, Some(0x7Au8));
+            exr.remove_task_queue(io_tq).unwrap();
+        });
     }
 }

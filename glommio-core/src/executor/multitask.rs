@@ -10,7 +10,7 @@
 
 use alloc::rc::{Rc, Weak};
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::Future,
     panic::{RefUnwindSafe, UnwindSafe},
@@ -96,12 +96,40 @@ impl<T> Future for Task<T> {
 pub struct Scheduler<B: ExecutorBackend> {
     owner: Weak<CoreTaskRegistry<B>>,
     owner_id: usize,
+    /// Number of tasks belonging to this queue whose `schedule` closure has
+    /// not yet been dropped by owner cleanup.
+    live_tasks: Cell<usize>,
+}
+
+/// Accounts for one live task owned by a [`Scheduler`] until owner cleanup
+/// drops the task's `schedule` closure on the owning executor thread.
+struct LiveTaskGuard<B: ExecutorBackend>(Rc<Scheduler<B>>);
+
+impl<B: ExecutorBackend> LiveTaskGuard<B> {
+    fn new(scheduler: Rc<Scheduler<B>>) -> Self {
+        let count = scheduler
+            .live_tasks
+            .get()
+            .checked_add(1)
+            .expect("live task count overflow");
+        scheduler.live_tasks.set(count);
+        Self(scheduler)
+    }
+}
+
+impl<B: ExecutorBackend> Drop for LiveTaskGuard<B> {
+    fn drop(&mut self) {
+        let count = self.0.live_tasks.get();
+        debug_assert!(count > 0);
+        self.0.live_tasks.set(count - 1);
+    }
 }
 
 impl<B: ExecutorBackend> fmt::Debug for Scheduler<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scheduler")
             .field("owner_id", &self.owner_id)
+            .field("live_tasks", &self.live_tasks.get())
             .finish_non_exhaustive()
     }
 }
@@ -146,7 +174,15 @@ impl<B: ExecutorBackend> Scheduler<B> {
         Self {
             owner: Rc::downgrade(registry),
             owner_id,
+            live_tasks: Cell::new(0),
         }
+    }
+
+    /// Returns the number of live tasks currently associated with this
+    /// queue's scheduler.
+    #[inline]
+    pub(crate) fn live_tasks(&self) -> usize {
+        self.live_tasks.get()
     }
 
     /// Transfers the caller's scheduler reference into a new `'static` task.
@@ -195,7 +231,8 @@ impl<B: ExecutorBackend> Scheduler<B> {
             (latency_matters, tq.index())
         };
         let owner_id = self.owner_id;
-        let schedule = move |runnable: Runnable| self.schedule(runnable);
+        let guard = LiveTaskGuard::new(self);
+        let schedule = move |runnable: Runnable| guard.0.schedule(runnable);
 
         spawn_local_with_hooks_unchecked::<_, T, _, B::TaskHooks, _>(
             owner_id,

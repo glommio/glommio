@@ -591,3 +591,211 @@ fn clock_panic_in_run_one_task_queue_leaves_queue_schedulable() {
     }
     assert_eq!(ex.run(pending_task), 42);
 }
+
+/// Regression test for #123: `remove_task_queue` must refuse with
+/// `QueueErrorKind::StillActive` while any task owned by the queue is still
+/// live (runnable, parked, detached, or pending cancellation cleanup), and
+/// succeed once every live task completes, panics, or finishes cleanup,
+/// without being blocked by an unread `JoinHandle` or a cloned `Scheduler`.
+#[test]
+fn remove_task_queue_refuses_live_parked_and_detached_tasks_until_done() {
+    use core::{
+        future::poll_fn,
+        task::{Poll, Waker},
+    };
+
+    let backend = MockBackend::new();
+    let clock = Rc::clone(&backend.state);
+    let ex = CoreExecutor::new(
+        ExecutorId::allocate(),
+        Duration::from_millis(100),
+        None,
+        backend,
+    );
+
+    ex.run(async {
+        let tq = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.create_task_queue(Shares::Static(1000), Latency::NotImportant, "victim")
+        });
+
+        let waker: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let ready = Rc::new(Cell::new(false));
+        let waker_clone = Rc::clone(&waker);
+        let ready_clone = Rc::clone(&ready);
+
+        let handle = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.spawn_into(
+                async move {
+                    poll_fn(|cx| {
+                        if ready_clone.get() {
+                            Poll::Ready(())
+                        } else {
+                            *waker_clone.borrow_mut() = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    42usize
+                },
+                tq,
+            )
+            .unwrap()
+            .detach()
+        });
+
+        while waker.borrow().is_none() {
+            yield_once(&clock).await;
+        }
+
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(ctx.remove_task_queue(tq), Err(QueueErrorKind::StillActive));
+        });
+
+        ready.set(true);
+        waker.borrow_mut().take().unwrap().wake();
+        while !handle.is_finished() {
+            yield_once(&clock).await;
+        }
+
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(ctx.remove_task_queue(tq), Ok(()));
+        });
+        assert_eq!(handle.await, Some(42));
+
+        let tq_detached = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.create_task_queue(Shares::Static(1000), Latency::NotImportant, "detached")
+        });
+        let waker2: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let waker2_clone = Rc::clone(&waker2);
+        let finished2 = Rc::new(Cell::new(false));
+        let finished2_clone = Rc::clone(&finished2);
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            let task = ctx
+                .spawn_into(
+                    async move {
+                        poll_fn(|cx| {
+                            if waker2_clone.borrow().is_some() {
+                                Poll::Ready(())
+                            } else {
+                                *waker2_clone.borrow_mut() = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        finished2_clone.set(true);
+                    },
+                    tq_detached,
+                )
+                .unwrap();
+            drop(task.detach());
+        });
+        while waker2.borrow().is_none() {
+            yield_once(&clock).await;
+        }
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(
+                ctx.remove_task_queue(tq_detached),
+                Err(QueueErrorKind::StillActive)
+            );
+        });
+        waker2.borrow().as_ref().unwrap().wake_by_ref();
+        while !finished2.get() {
+            yield_once(&clock).await;
+        }
+        drop(waker2.borrow_mut().take());
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(ctx.remove_task_queue(tq_detached), Ok(()));
+        });
+
+        let tq_abandoned = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.create_task_queue(Shares::Static(1000), Latency::NotImportant, "abandoned")
+        });
+        let waker3: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let waker3_clone = Rc::clone(&waker3);
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            let task = ctx
+                .spawn_into(
+                    async move {
+                        poll_fn(|cx| {
+                            *waker3_clone.borrow_mut() = Some(cx.waker().clone());
+                            Poll::<()>::Pending
+                        })
+                        .await;
+                    },
+                    tq_abandoned,
+                )
+                .unwrap();
+            drop(task.detach());
+        });
+        while waker3.borrow().is_none() {
+            yield_once(&clock).await;
+        }
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(
+                ctx.remove_task_queue(tq_abandoned),
+                Err(QueueErrorKind::StillActive)
+            );
+        });
+        drop(waker3.borrow_mut().take());
+        yield_once(&clock).await;
+        yield_once(&clock).await;
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(ctx.remove_task_queue(tq_abandoned), Ok(()));
+        });
+
+        let tq_cancel = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.create_task_queue(Shares::Static(1000), Latency::NotImportant, "cancel")
+        });
+        let parked = Rc::new(Cell::new(false));
+        let parked_clone = Rc::clone(&parked);
+        let cancel_task = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.spawn_into(
+                async move {
+                    parked_clone.set(true);
+                    core::future::pending::<()>().await;
+                },
+                tq_cancel,
+            )
+            .unwrap()
+        });
+        while !parked.get() {
+            yield_once(&clock).await;
+        }
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(
+                ctx.remove_task_queue(tq_cancel),
+                Err(QueueErrorKind::StillActive)
+            );
+        });
+        assert_eq!(cancel_task.cancel().await, None);
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(ctx.remove_task_queue(tq_cancel), Ok(()));
+        });
+
+        let tq_sched = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.create_task_queue(Shares::Static(1000), Latency::NotImportant, "sched")
+        });
+        let _cloned_scheduler = CoreContext::<MockBackend>::with_current(|ctx| {
+            ctx.get_queue(&tq_sched).unwrap().borrow().scheduler()
+        });
+        CoreContext::<MockBackend>::with_current(|ctx| {
+            assert_eq!(ctx.remove_task_queue(tq_sched), Ok(()));
+        });
+    });
+}
+
+async fn yield_once(state: &MockState) {
+    let mut yielded = false;
+    core::future::poll_fn(|cx| {
+        if yielded {
+            core::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            state.clock.advance(Duration::from_micros(1));
+            CoreContext::<MockBackend>::with_current(CoreContext::mark_me_for_yield);
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+}

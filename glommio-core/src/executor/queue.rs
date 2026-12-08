@@ -138,6 +138,12 @@ impl<B: ExecutorBackend> TaskQueue<B> {
         self.active
     }
 
+    /// Returns whether any live task (runnable, running, held, or parked)
+    /// still belongs to this queue.
+    pub(crate) fn has_live_tasks(&self) -> bool {
+        self.scheduler.live_tasks() > 0
+    }
+
     /// Pops the next runnable task from the front of this queue.
     pub(crate) fn get_task(&mut self) -> Option<multitask::Runnable> {
         self.runnables.pop_front()

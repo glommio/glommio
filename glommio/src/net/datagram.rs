@@ -46,6 +46,8 @@ pub struct GlommioDatagram<S: AsRawFd + FromRawFd + From<socket2::Socket>> {
     /// humankind.
     pub(crate) tx_yolo: Cell<bool>,
     pub(crate) rx_yolo: Cell<bool>,
+    pub(crate) tx_consecutive: Cell<bool>,
+    pub(crate) rx_consecutive: Cell<bool>,
 
     pub(crate) rx_buf_size: usize,
 }
@@ -58,6 +60,8 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> From<socket2::Socket> for G
             socket,
             tx_yolo: Cell::new(true),
             rx_yolo: Cell::new(true),
+            tx_consecutive: Cell::new(false),
+            rx_consecutive: Cell::new(false),
             write_timeout: Cell::new(None),
             read_timeout: Cell::new(None),
             rx_buf_size: DEFAULT_BUFFER_SIZE,
@@ -94,10 +98,31 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         Ok(sz)
     }
 
+    async fn maybe_yield_rx(&self) {
+        if self.rx_yolo.get() && self.rx_consecutive.get() && crate::executor().need_preempt() {
+            self.rx_consecutive.set(false);
+            crate::executor().yield_if_needed().await;
+        }
+    }
+
+    async fn maybe_yield_tx(&self) {
+        if self.tx_yolo.get() && self.tx_consecutive.get() && crate::executor().need_preempt() {
+            self.tx_consecutive.set(false);
+            crate::executor().yield_if_needed().await;
+        }
+    }
+
     pub(crate) async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.maybe_yield_rx().await;
         match self.yolo_peek(buf) {
-            Some(x) => x,
-            None => self.recv_blocking(buf, MsgFlags::MSG_PEEK).await,
+            Some(x) => {
+                self.rx_consecutive.set(true);
+                x
+            }
+            None => {
+                self.rx_consecutive.set(false);
+                self.recv_blocking(buf, MsgFlags::MSG_PEEK).await
+            }
         }
     }
 
@@ -105,16 +130,30 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         &self,
         buf: &mut [u8],
     ) -> io::Result<(usize, T)> {
+        self.maybe_yield_rx().await;
         match self.yolo_recvmsg(buf, MsgFlags::MSG_PEEK) {
-            Some(res) => res,
-            None => self.recv_from_blocking(buf, MsgFlags::MSG_PEEK).await,
+            Some(res) => {
+                self.rx_consecutive.set(true);
+                res
+            }
+            None => {
+                self.rx_consecutive.set(false);
+                self.recv_from_blocking(buf, MsgFlags::MSG_PEEK).await
+            }
         }
     }
 
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.maybe_yield_rx().await;
         match self.yolo_rx(buf) {
-            Some(x) => x,
-            None => self.recv_blocking(buf, MsgFlags::empty()).await,
+            Some(x) => {
+                self.rx_consecutive.set(true);
+                x
+            }
+            None => {
+                self.rx_consecutive.set(false);
+                self.recv_blocking(buf, MsgFlags::empty()).await
+            }
         }
     }
 
@@ -123,9 +162,14 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
     /// panic on copy and `truncated` is `true` when the kernel reported a real
     /// datagram length strictly larger than the receive buffer.
     pub(crate) async fn recv_with_trunc(&self, buf: &mut [u8]) -> io::Result<(usize, bool)> {
+        self.maybe_yield_rx().await;
         match self.yolo_rx_with_trunc(buf) {
-            Some(res) => res,
+            Some(res) => {
+                self.rx_consecutive.set(true);
+                res
+            }
             None => {
+                self.rx_consecutive.set(false);
                 let source = self.reactor.upgrade().unwrap().rushed_recv(
                     self.socket.as_raw_fd(),
                     buf.len(),
@@ -226,9 +270,16 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         &self,
         buf: &mut [u8],
     ) -> io::Result<(usize, T)> {
+        self.maybe_yield_rx().await;
         match self.yolo_recvmsg(buf, MsgFlags::empty()) {
-            Some(res) => res,
-            None => self.recv_from_blocking(buf, MsgFlags::empty()).await,
+            Some(res) => {
+                self.rx_consecutive.set(true);
+                res
+            }
+            None => {
+                self.rx_consecutive.set(false);
+                self.recv_from_blocking(buf, MsgFlags::empty()).await
+            }
         }
     }
 
@@ -277,16 +328,28 @@ impl<S: AsRawFd + FromRawFd + From<socket2::Socket>> GlommioDatagram<S> {
         buf: &[u8],
         addr: impl nix::sys::socket::SockaddrLike,
     ) -> io::Result<usize> {
+        self.maybe_yield_tx().await;
         match self.yolo_sendmsg(buf, &addr) {
-            Some(res) => res,
-            None => self.send_to_blocking(buf, addr).await,
+            Some(res) => {
+                self.tx_consecutive.set(true);
+                res
+            }
+            None => {
+                self.tx_consecutive.set(false);
+                self.send_to_blocking(buf, addr).await
+            }
         }
     }
 
     pub(crate) async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        self.maybe_yield_tx().await;
         match self.yolo_tx(buf) {
-            Some(r) => r,
+            Some(r) => {
+                self.tx_consecutive.set(true);
+                r
+            }
             None => {
+                self.tx_consecutive.set(false);
                 let mut dma = self.allocate_buffer(buf.len());
                 assert_eq!(dma.write_at(0, buf), buf.len());
                 let source = self.reactor.upgrade().unwrap().rushed_send(

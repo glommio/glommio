@@ -551,6 +551,336 @@ mod test {
         });
     }
 
+    /// Spawns a 1 ms sleeper task that flips `stop` when it wakes and returns
+    /// how long it waited. Call right before entering a tight loop so socket
+    /// setup time is not counted against the sleeper.
+    fn spawn_1ms_sleeper() -> (Rc<Cell<bool>>, crate::Task<Duration>) {
+        let stop = Rc::new(Cell::new(false));
+        let stop_sleeper = stop.clone();
+        let start = Instant::now();
+        let sleeper = crate::spawn_local(async move {
+            Timer::new(Duration::from_millis(1)).await;
+            stop_sleeper.set(true);
+            start.elapsed()
+        });
+        (stop, sleeper)
+    }
+
+    /// Runs `body` on a 5 ms preempting executor and verifies the sleeper woke
+    /// promptly after at least one loop iteration.
+    fn assert_yolo_loop_does_not_starve_sleeper<F, Fut>(label: &str, body: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = (usize, Duration)>,
+    {
+        LocalExecutorBuilder::new(Placement::Unbound)
+            .preempt_timer(Duration::from_millis(5))
+            .make()
+            .unwrap()
+            .run(async move {
+                let (ops, waited) = body().await;
+                assert!(ops > 0, "{label}: loop never executed");
+                assert!(
+                    waited < Duration::from_secs(1),
+                    "{label}: 1 ms sleeper starved for {waited:?} ({ops} ops)"
+                );
+            });
+    }
+
+    /// Regression test for #237: a tight TCP `write` loop against a draining
+    /// peer and a tight `BrokenPipe` retry loop (both scalar and vectored)
+    /// yield once preemption is due instead of starving other tasks.
+    #[test]
+    fn tcp_yolo_write_and_broken_pipe_loops_yield_on_preemption() {
+        use super::TcpStream;
+        use std::{
+            io::Read as _,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            },
+        };
+
+        assert_yolo_loop_does_not_starve_sleeper("tcp write flood", || async move {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_bg = done.clone();
+            let drainer = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                let mut sink = [0u8; 4096];
+                while !done_bg.load(Ordering::Relaxed) {
+                    match peer.read(&mut sink) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let payload = [0x42u8; 64];
+            let mut ops = 0usize;
+            while !stop.get() {
+                let _ = stream.write(&payload).await;
+                ops += 1;
+            }
+            let waited = sleeper.await;
+            done.store(true, Ordering::Relaxed);
+            drop(stream);
+            drainer.join().unwrap();
+            (ops, waited)
+        });
+
+        assert_yolo_loop_does_not_starve_sleeper("tcp broken pipe write", || async move {
+            let mut stream = tcp_stream_with_a_closed_peer().await;
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut ops = 0usize;
+            while !stop.get() {
+                let _ = stream.write(b"x").await;
+                ops += 1;
+            }
+            (ops, sleeper.await)
+        });
+
+        assert_yolo_loop_does_not_starve_sleeper("tcp broken pipe vectored write", || async move {
+            let mut stream = tcp_stream_with_a_closed_peer().await;
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut ops = 0usize;
+            while !stop.get() {
+                let slices = [IoSlice::new(b"a"), IoSlice::new(b"b")];
+                let _ = stream.write_vectored(&slices).await;
+                ops += 1;
+            }
+            (ops, sleeper.await)
+        });
+    }
+
+    /// Regression test for #237: tight TCP `read` (both unbuffered and
+    /// buffered) and `peek` loops yield once preemption is due instead of
+    /// starving a sleeper task.
+    #[test]
+    fn tcp_yolo_read_and_peek_loops_yield_on_preemption() {
+        use super::TcpStream;
+        use futures_lite::io::AsyncReadExt;
+        use std::{
+            io::Write as _,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            },
+        };
+
+        for buffered in [false, true] {
+            let label = if buffered {
+                "tcp buffered read flood"
+            } else {
+                "tcp unbuffered read flood"
+            };
+            assert_yolo_loop_does_not_starve_sleeper(label, || async move {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let done = Arc::new(AtomicBool::new(false));
+                let done_bg = done.clone();
+                let flooder = std::thread::spawn(move || {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    peer.set_write_timeout(Some(Duration::from_millis(50)))
+                        .unwrap();
+                    let chunk = [0x55u8; 4096];
+                    while !done_bg.load(Ordering::Relaxed) {
+                        match peer.write(&chunk) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                let stream = TcpStream::connect(addr).await.unwrap();
+                let mut buf = [0u8; 16];
+                let mut ops = 0usize;
+                let waited = if buffered {
+                    let mut stream = stream.buffered();
+                    let (stop, sleeper) = spawn_1ms_sleeper();
+                    while !stop.get() {
+                        let _ = stream.read(&mut buf).await;
+                        ops += 1;
+                    }
+                    let waited = sleeper.await;
+                    done.store(true, Ordering::Relaxed);
+                    drop(stream);
+                    waited
+                } else {
+                    let mut stream = stream;
+                    let (stop, sleeper) = spawn_1ms_sleeper();
+                    while !stop.get() {
+                        let _ = stream.read(&mut buf).await;
+                        ops += 1;
+                    }
+                    let waited = sleeper.await;
+                    done.store(true, Ordering::Relaxed);
+                    drop(stream);
+                    waited
+                };
+                flooder.join().unwrap();
+                (ops, waited)
+            });
+        }
+
+        assert_yolo_loop_does_not_starve_sleeper("tcp peek loop", || async move {
+            let (mut tx, rx) = UnixStream::pair().unwrap();
+            tx.write_all(b"hello").await.unwrap();
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut buf = [0u8; 5];
+            let mut ops = 0usize;
+            while !stop.get() {
+                let n = rx.peek(&mut buf).await.unwrap();
+                assert_eq!(n, 5);
+                ops += 1;
+            }
+            (ops, sleeper.await)
+        });
+    }
+
+    /// Regression test for #237: tight UDP `send_to`, `peek`, and `peek_from`
+    /// loops yield on preemption without starving a sleeper and without
+    /// disabling `rx_yolo` / `tx_yolo`.
+    #[test]
+    fn udp_yolo_send_and_peek_loops_yield_without_disabling_yolo() {
+        use super::UdpSocket;
+
+        assert_yolo_loop_does_not_starve_sleeper("udp send_to loop", || async move {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx_addr = rx.local_addr().unwrap();
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut ops = 0usize;
+            while !stop.get() {
+                let _ = tx.send_to(b"ping", rx_addr).await;
+                ops += 1;
+            }
+            assert!(tx.tx_yolo(), "preemption yield must not disable tx_yolo");
+            (ops, sleeper.await)
+        });
+
+        assert_yolo_loop_does_not_starve_sleeper("udp peek_from loop", || async move {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx_addr = rx.local_addr().unwrap();
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            tx.send_to(b"hello", rx_addr).await.unwrap();
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut buf = [0u8; 8];
+            let mut ops = 0usize;
+            while !stop.get() {
+                let (n, _) = rx.peek_from(&mut buf).await.unwrap();
+                assert_eq!(n, 5);
+                ops += 1;
+            }
+            assert!(rx.rx_yolo(), "preemption yield must not disable rx_yolo");
+            (ops, sleeper.await)
+        });
+
+        assert_yolo_loop_does_not_starve_sleeper("udp connected peek loop", || async move {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.connect(tx.local_addr().unwrap()).await.unwrap();
+            tx.connect(rx.local_addr().unwrap()).await.unwrap();
+            tx.send(b"hello").await.unwrap();
+            let (stop, sleeper) = spawn_1ms_sleeper();
+            let mut buf = [0u8; 8];
+            let mut ops = 0usize;
+            while !stop.get() {
+                let n = rx.peek(&mut buf).await.unwrap();
+                assert_eq!(n, 5);
+                ops += 1;
+            }
+            assert!(rx.rx_yolo(), "preemption yield must not disable rx_yolo");
+            (ops, sleeper.await)
+        });
+    }
+
+    /// Guards against livelock when `preempt_timer` is `Duration::ZERO` (every
+    /// round starts with `need_preempt() == true`) and verifies cancel safety
+    /// when a datagram `recv` is dropped while yielding on preemption.
+    #[test]
+    fn yolo_paths_make_forward_progress_under_zero_preempt_timer_and_stay_cancel_safe() {
+        use super::{TcpListener, TcpStream, UdpSocket};
+        use futures_lite::io::AsyncReadExt;
+
+        LocalExecutorBuilder::new(Placement::Unbound)
+            .preempt_timer(Duration::ZERO)
+            .make()
+            .unwrap()
+            .run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let accept = crate::spawn_local(async move { listener.accept().await.unwrap() });
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                let mut server = accept.await;
+
+                for _ in 0..8 {
+                    client.write_all(b"abcd").await.unwrap();
+                    let mut peeked = [0u8; 4];
+                    assert_eq!(server.peek(&mut peeked).await.unwrap(), 4);
+                    assert_eq!(&peeked, b"abcd");
+                    let mut got = [0u8; 4];
+                    server.read_exact(&mut got).await.unwrap();
+                    assert_eq!(&got, b"abcd");
+                }
+
+                let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let rx_addr = rx.local_addr().unwrap();
+                for _ in 0..8 {
+                    assert_eq!(tx.send_to(b"xyz", rx_addr).await.unwrap(), 3);
+                    let mut buf = [0u8; 8];
+                    let (n, _) = rx.peek_from(&mut buf).await.unwrap();
+                    assert_eq!((n, &buf[..n]), (3, &b"xyz"[..]));
+                    let (n, _) = rx.recv_from(&mut buf).await.unwrap();
+                    assert_eq!((n, &buf[..n]), (3, &b"xyz"[..]));
+                }
+            });
+
+        LocalExecutorBuilder::new(Placement::Unbound)
+            .preempt_timer(Duration::from_millis(2))
+            .make()
+            .unwrap()
+            .run(async {
+                let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+                rx.connect(tx.local_addr().unwrap()).await.unwrap();
+                tx.connect(rx.local_addr().unwrap()).await.unwrap();
+                tx.send(b"warmup").await.unwrap();
+                let mut scratch = [0u8; 8];
+                assert_eq!(rx.recv(&mut scratch).await.unwrap(), 6);
+                tx.send(b"keepme").await.unwrap();
+
+                while !crate::executor().need_preempt() {}
+                assert!(
+                    futures_lite::future::poll_once(rx.recv(&mut scratch))
+                        .await
+                        .is_none(),
+                    "preempted recv must yield before consuming datagram"
+                );
+                let mut got = [0u8; 8];
+                let n = rx.recv(&mut got).await.unwrap();
+                assert_eq!(&got[..n], b"keepme");
+            });
+    }
+
     rusty_fork_test! {
         /// An accept loop that keeps failing with `EMFILE` still lets the
         /// task that would free a descriptor run, although each accept fails

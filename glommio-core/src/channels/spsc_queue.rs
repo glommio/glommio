@@ -264,16 +264,25 @@ impl<T> Buffer<T> {
     /// `head` and `tail` run free and wrap, so the distance is taken modulo
     /// the word. Both are stored with `Release` after the slot they cover, so
     /// a side that reads a moved index here also sees that slot's flag, and a
-    /// size that promises room or a value is one `try_push` or `try_pop` will
-    /// find.
+    /// size that promises room or a value is one `try_push` (while connected)
+    /// or `try_pop` will find.
+    ///
+    /// Because each slot flag is updated before its index, `head` can
+    /// transiently overtake `tail` (yielding a wrapped negative distance)
+    /// when the consumer pops a newly published slot before `tail` advances;
+    /// any wrapped negative distance reports `0`. Conversely, when the
+    /// consumer frees a slot before advancing `head` and the producer
+    /// immediately refills it, `tail.wrapping_sub(head)` can reach
+    /// `capacity + 1`, which reports `capacity`.
     pub(crate) fn size(&self) -> usize {
-        cmp::min(
-            self.capacity,
-            self.pcache
-                .tail
-                .load(Ordering::Acquire)
-                .wrapping_sub(self.ccache.head.load(Ordering::Acquire)),
-        )
+        let tail = self.pcache.tail.load(Ordering::Acquire);
+        let head = self.ccache.head.load(Ordering::Acquire);
+        let diff = tail.wrapping_sub(head);
+        if diff <= self.capacity + 1 {
+            cmp::min(self.capacity, diff)
+        } else {
+            0
+        }
     }
 
     /// Publishes the producer's executor identifier.
@@ -315,14 +324,34 @@ impl<T> Drop for Buffer<T> {
 }
 
 /// Creates a new `spsc_queue` returning its producer and consumer endpoints.
+///
+/// The actual capacity is rounded up to the next power of two (a requested
+/// capacity of `0` rounds up to `1`).
+///
+/// # Panics
+///
+/// Panics if rounding `capacity` up to the next power of two overflows `usize`,
+/// or if the resulting slot buffer size in bytes exceeds `isize::MAX`.
+#[track_caller]
 pub fn make<T: Send>(capacity: usize) -> (Producer<T>, Consumer<T>) {
     inner_make(capacity, 0)
 }
 
 const MAX_LOOKAHEAD: usize = 1 << 12;
 
+fn validated_capacity(requested: usize, slot_size: usize) -> Option<usize> {
+    if slot_size == 0 {
+        return None;
+    }
+    let cap = requested.checked_next_power_of_two()?;
+    let bytes = cap.checked_mul(slot_size)?;
+    (bytes <= isize::MAX as usize).then_some(cap)
+}
+
+#[track_caller]
 fn inner_make<T>(capacity: usize, initial_value: usize) -> (Producer<T>, Consumer<T>) {
-    let capacity = capacity.next_power_of_two();
+    let capacity = validated_capacity(capacity, core::mem::size_of::<Slot<T>>())
+        .expect("spsc_queue capacity overflow");
     let buffer_storage = allocate_buffer::<T>(capacity);
     let buf = Arc::new(Buffer {
         buffer_storage,
@@ -644,5 +673,300 @@ mod tests {
     fn values_need_only_be_send() {
         assert_send_sync::<Producer<core::cell::Cell<u32>>>();
         assert_send_sync::<Consumer<core::cell::Cell<u32>>>();
+    }
+
+    #[test]
+    fn size_handles_skewed_and_wrapped_indices() {
+        let cases = [
+            ("empty at zero", 4, 0, 0, 0),
+            ("partially full", 4, 3, 1, 2),
+            ("exact capacity", 4, 4, 0, 4),
+            ("full with consumer head lagging by one", 4, 5, 0, 4),
+            ("wrapped partial occupancy", 4, 1, usize::MAX, 2),
+            ("wrapped exact capacity", 4, 3, usize::MAX, 4),
+            (
+                "wrapped full with consumer head lagging by one",
+                4,
+                4,
+                usize::MAX,
+                4,
+            ),
+            ("empty with consumer ahead of tail by one", 4, 0, 1, 0),
+            (
+                "wrapped empty with consumer ahead of tail by one",
+                4,
+                usize::MAX,
+                0,
+                0,
+            ),
+            ("preempted observer behind consumer by four", 4, 0, 4, 0),
+            (
+                "impossible excess distance beyond capacity plus one",
+                4,
+                6,
+                0,
+                0,
+            ),
+            ("single-slot capacity full skew", 1, 2, 0, 1),
+            ("single-slot consumer ahead of tail", 1, 0, 1, 0),
+            ("wrapped single-slot exact full", 1, 0, usize::MAX, 1),
+            ("wrapped single-slot full skew", 1, 1, usize::MAX, 1),
+            (
+                "wrapped single-slot consumer ahead of tail",
+                1,
+                usize::MAX,
+                0,
+                0,
+            ),
+        ];
+
+        for (name, cap, tail, head, expected) in cases {
+            let (p, _c) = super::inner_make::<u32>(cap, 0);
+            p.buffer.pcache.tail.store(tail, Ordering::Release);
+            p.buffer.ccache.head.store(head, Ordering::Release);
+            assert_eq!(
+                p.buffer.size(),
+                expected,
+                "case '{name}': tail={tail}, head={head}, cap={cap}"
+            );
+            assert_eq!(
+                p.free_space(),
+                p.buffer.capacity() - expected,
+                "case '{name}': free_space mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn size_and_free_space_match_slot_visibility_under_contention() {
+        #[cfg(miri)]
+        const ITERS: u64 = 250;
+        #[cfg(not(miri))]
+        const ITERS: u64 = 100_000;
+
+        fn backoff(spins: &mut u32) {
+            *spins = spins.wrapping_add(1);
+            if *spins & 63 == 0 {
+                thread::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+
+        let wrap_start = usize::MAX - (ITERS as usize / 2);
+        for cap in [1usize, 64] {
+            for initial in [0usize, wrap_start] {
+                let (mut p, mut c) = if initial == 0 {
+                    super::make::<u64>(cap)
+                } else {
+                    super::inner_make::<u64>(cap, initial)
+                };
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_p = stop.clone();
+
+                let producer = thread::spawn(move || {
+                    let stop_on_unwind = scopeguard::guard(stop_p.clone(), |s| {
+                        s.store(true, Ordering::Release);
+                    });
+                    let mut spins = 0u32;
+                    let mut pushed = 0u64;
+                    while pushed < ITERS && !stop_p.load(Ordering::Acquire) {
+                        if p.free_space() > 0 {
+                            let rejected = p.try_push(pushed);
+                            assert!(
+                                rejected.is_none(),
+                                "cap={cap}, init={initial}: free_space() promised room at item {pushed}, but try_push() rejected"
+                            );
+                            pushed += 1;
+                            spins = 0;
+                        } else if p.try_push(pushed).is_none() {
+                            pushed += 1;
+                            spins = 0;
+                        } else {
+                            backoff(&mut spins);
+                        }
+                    }
+                    scopeguard::ScopeGuard::into_inner(stop_on_unwind);
+                    pushed
+                });
+
+                let consumer_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        let stop_on_unwind = scopeguard::guard(stop.clone(), |s| {
+                            s.store(true, Ordering::Release);
+                        });
+                        let mut spins = 0u32;
+                        let mut popped = 0u64;
+                        while popped < ITERS && !stop.load(Ordering::Acquire) {
+                            if let Some(v) = c.try_pop() {
+                                assert_eq!(v, popped, "cap={cap}, init={initial}: FIFO mismatch");
+                                popped += 1;
+                                spins = 0;
+                                let sz = c.buffer.size();
+                                assert!(
+                                    sz <= cap,
+                                    "cap={cap}, init={initial}: size() returned {sz} > {cap}"
+                                );
+                                if sz > 0 {
+                                    let Some(next) = c.try_pop() else {
+                                        panic!(
+                                            "cap={cap}, init={initial}: size() reported {sz} items after pop {popped}, but try_pop() returned None"
+                                        );
+                                    };
+                                    assert_eq!(
+                                        next, popped,
+                                        "cap={cap}, init={initial}: FIFO mismatch after size()"
+                                    );
+                                    popped += 1;
+                                }
+                            } else {
+                                backoff(&mut spins);
+                            }
+                        }
+                        scopeguard::ScopeGuard::into_inner(stop_on_unwind);
+                        popped
+                    },
+                ));
+
+                stop.store(true, Ordering::Release);
+                let producer_result = producer.join();
+                let popped = match consumer_result {
+                    Ok(popped) => popped,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
+                let pushed =
+                    producer_result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+                assert_eq!(
+                    pushed, ITERS,
+                    "cap={cap}, init={initial}: producer exited early"
+                );
+                assert_eq!(
+                    popped, ITERS,
+                    "cap={cap}, init={initial}: consumer exited early"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn make_panics_on_capacity_overflow() {
+        #[repr(align(4096))]
+        #[allow(dead_code)]
+        struct PageAligned([u8; 4096]);
+
+        fn assert_overflow_panic<T: Send>(label: &str, requested: usize) {
+            let res = std::panic::catch_unwind(|| {
+                let q = super::make::<T>(requested);
+                core::mem::forget(q);
+            });
+            let Err(err) = res else {
+                panic!("case '{label}': make({requested}) returned a queue instead of panicking");
+            };
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| {
+                    err.downcast_ref::<alloc::string::String>()
+                        .map(alloc::string::String::as_str)
+                })
+                .unwrap_or("");
+            assert!(
+                msg.contains("spsc_queue capacity overflow"),
+                "case '{label}': expected 'spsc_queue capacity overflow', got {msg:?}"
+            );
+        }
+
+        assert_eq!(core::mem::size_of::<super::Slot<()>>(), 1);
+        assert_eq!(core::mem::size_of::<super::Slot<u8>>(), 2);
+        assert_eq!(core::mem::size_of::<super::Slot<PageAligned>>(), 8192);
+
+        assert_overflow_panic::<u8>("usize::MAX", usize::MAX);
+        assert_overflow_panic::<u8>("next_power_of_two overflow boundary", (usize::MAX >> 1) + 2);
+        assert_overflow_panic::<u8>("half address space u8 slots", 1usize << (usize::BITS - 1));
+        assert_overflow_panic::<()>(
+            "half address space 1-byte slots for ()",
+            1usize << (usize::BITS - 1),
+        );
+        assert_overflow_panic::<u8>(
+            "quarter address space 2-byte slots",
+            1usize << (usize::BITS - 2),
+        );
+        assert_overflow_panic::<PageAligned>(
+            "page-aligned slots exceeding isize::MAX",
+            1usize << (usize::BITS - 14),
+        );
+        assert_overflow_panic::<PageAligned>(
+            "page-aligned slots overflowing usize",
+            1usize << (usize::BITS - 13),
+        );
+    }
+
+    #[test]
+    fn make_zero_capacity_rounds_up_to_single_slot() {
+        let (mut p, mut c) = super::make::<u32>(0);
+        assert_eq!(p.buffer.capacity(), 1);
+        assert_eq!(p.buffer.size(), 0);
+        assert_eq!(p.free_space(), 1);
+        assert!(p.try_push(7).is_none());
+        assert_eq!(p.buffer.size(), 1);
+        assert_eq!(p.free_space(), 0);
+        assert_eq!(p.try_push(8), Some(8));
+        assert_eq!(c.try_pop(), Some(7));
+        assert_eq!(c.try_pop(), None);
+    }
+
+    #[test]
+    fn validated_capacity_rejects_overflow_and_oversized_buffers() {
+        let quarter = 1usize << (usize::BITS - 2);
+        let half = 1usize << (usize::BITS - 1);
+        let cases = [
+            ("zero slot size rejected", 1, 0, None),
+            ("zero rounds to one", 0, 8, Some(1)),
+            ("one stays one", 1, 8, Some(1)),
+            ("rounds up to power of two", 10, 8, Some(16)),
+            ("already power of two", 16, 8, Some(16)),
+            (
+                "exact isize::MAX bytes accepted",
+                1,
+                isize::MAX as usize,
+                Some(1),
+            ),
+            (
+                "one byte over isize::MAX rejected",
+                1,
+                (isize::MAX as usize) + 1,
+                None,
+            ),
+            (
+                "max power-of-two capacity for 1-byte slot",
+                quarter,
+                1,
+                Some(quarter),
+            ),
+            ("rounds up past isize::MAX", quarter + 1, 1, None),
+            (
+                "quarter capacity with 2-byte slot exceeds isize::MAX",
+                quarter,
+                2,
+                None,
+            ),
+            ("half address space exceeds isize::MAX", half, 1, None),
+            ("multiplication overflows usize", half, 2, None),
+            ("next_power_of_two overflow boundary", half + 1, 1, None),
+            (
+                "usize::MAX overflows next_power_of_two",
+                usize::MAX,
+                1,
+                None,
+            ),
+        ];
+
+        for (name, requested, slot_size, expected) in cases {
+            assert_eq!(
+                super::validated_capacity(requested, slot_size),
+                expected,
+                "case '{name}': requested={requested}, slot_size={slot_size}"
+            );
+        }
     }
 }

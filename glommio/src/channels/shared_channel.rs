@@ -190,7 +190,15 @@ fn unregister_on_drop(
 /// Creates a new `shared_channel` returning its sender and receiver
 /// endpoints.
 ///
-/// All shared channels must be bounded.
+/// All shared channels must be bounded. The underlying queue capacity is
+/// rounded up to the next power of two (a requested `size` of `0` rounds up
+/// to `1`).
+///
+/// # Panics
+///
+/// Panics if rounding `size` up to the next power of two overflows `usize`,
+/// or if the resulting slot buffer size in bytes exceeds `isize::MAX`.
+#[track_caller]
 pub fn new_bounded<T: Send + Sized>(size: usize) -> (SharedSender<T>, SharedReceiver<T>) {
     let (producer, consumer) = make(size);
     (
@@ -1644,5 +1652,11 @@ mod test {
             || consumer.borrow().producer_disconnected(),
         );
         assert_eq!(received, Ok(7));
+    }
+
+    #[test]
+    #[should_panic(expected = "spsc_queue capacity overflow")]
+    fn new_bounded_panics_on_capacity_overflow() {
+        let _ = new_bounded::<u8>(usize::MAX);
     }
 }

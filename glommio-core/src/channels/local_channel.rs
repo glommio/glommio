@@ -167,10 +167,8 @@ impl<T, F> PinnedDrop for Waiter<'_, T, F> {
         let this = self.project();
         if this.node.is_woken() {
             let kind = *this.node.tag();
-            let waker = this.channel.state.borrow_mut().pass_on_wakeup(kind);
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+            let mut waker = this.channel.state.borrow_mut().pass_on_wakeup(kind);
+            wake_each(|| waker.take());
         } else {
             remove_from_the_waiting_queue(this.node.as_ref(), &this.channel.state);
         }
@@ -502,14 +500,12 @@ impl<T> Stream for ChannelStream<'_, T> {
 impl<T> Drop for ChannelStream<'_, T> {
     fn drop(&mut self) {
         if self.node.is_woken() {
-            let waker = self
+            let mut waker = self
                 .channel
                 .state
                 .borrow_mut()
                 .pass_on_wakeup(WaiterKind::Receiver);
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+            wake_each(|| waker.take());
         } else {
             remove_from_the_waiting_queue(self.node.as_ref(), &self.channel.state);
         }
@@ -791,5 +787,346 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(99));
         assert_eq!(receiver.try_recv(), Ok(3));
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    struct WakeCounter(core::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCounter {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    struct PanicWake {
+        msg: &'static str,
+        calls: core::sync::atomic::AtomicUsize,
+    }
+
+    impl std::task::Wake for PanicWake {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.calls
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            panic!("{}", self.msg);
+        }
+    }
+
+    fn count_waker() -> (alloc::sync::Arc<WakeCounter>, Waker) {
+        let counter = alloc::sync::Arc::new(WakeCounter(core::sync::atomic::AtomicUsize::new(0)));
+        (counter.clone(), Waker::from(counter))
+    }
+
+    fn panic_waker(msg: &'static str) -> (alloc::sync::Arc<PanicWake>, Waker) {
+        let state = alloc::sync::Arc::new(PanicWake {
+            msg,
+            calls: core::sync::atomic::AtomicUsize::new(0),
+        });
+        (state.clone(), Waker::from(state))
+    }
+
+    fn panic_message<'a>(payload: &'a (dyn core::any::Any + Send + 'static)) -> &'a str {
+        payload
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<alloc::string::String>()
+                    .map(alloc::string::String::as_str)
+            })
+            .unwrap_or("")
+    }
+
+    /// Walkthrough test: cancelling a woken `recv`, `send`, or `stream` waiter
+    /// hands off its wakeup to the next parked waiter in FIFO order.
+    #[test]
+    fn woken_drop_hands_off_wakeup_across_recv_send_and_stream() {
+        use core::{pin::pin, sync::atomic::Ordering};
+
+        let mut cx_noop = Context::from_waker(Waker::noop());
+
+        let (tx, rx) = new_unbounded::<u8>();
+        let mut r1 = Box::pin(rx.recv());
+        let (r2_wakes, r2_waker) = count_waker();
+        let mut cx_r2 = Context::from_waker(&r2_waker);
+        let mut r2 = pin!(rx.recv());
+        assert!(r1.as_mut().poll(&mut cx_noop).is_pending());
+        assert!(r2.as_mut().poll(&mut cx_r2).is_pending());
+        tx.try_send(1).unwrap();
+        assert_eq!(r2_wakes.0.load(Ordering::Relaxed), 0);
+        drop(r1);
+        assert_eq!(r2_wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(r2.as_mut().poll(&mut cx_r2), Poll::Ready(Some(1)));
+
+        let (tx, rx) = new_bounded::<u8>(1);
+        tx.try_send(0).unwrap();
+        let mut s1 = Box::pin(tx.send(10));
+        let (s2_wakes, s2_waker) = count_waker();
+        let mut cx_s2 = Context::from_waker(&s2_waker);
+        let mut s2 = pin!(tx.send(20));
+        assert!(s1.as_mut().poll(&mut cx_noop).is_pending());
+        assert!(s2.as_mut().poll(&mut cx_s2).is_pending());
+        assert_eq!(rx.try_recv(), Ok(0));
+        assert_eq!(s2_wakes.0.load(Ordering::Relaxed), 0);
+        drop(s1);
+        assert_eq!(s2_wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(s2.as_mut().poll(&mut cx_s2), Poll::Ready(Ok(()))));
+        assert_eq!(rx.try_recv(), Ok(20));
+
+        let (tx, rx) = new_unbounded::<u8>();
+        let mut stream1 = rx.stream();
+        let (stream2_wakes, stream2_waker) = count_waker();
+        let mut cx_stream2 = Context::from_waker(&stream2_waker);
+        let mut stream2 = rx.stream();
+        assert!(Pin::new(&mut stream1).poll_next(&mut cx_noop).is_pending());
+        assert!(Pin::new(&mut stream2)
+            .poll_next(&mut cx_stream2)
+            .is_pending());
+        tx.try_send(7).unwrap();
+        assert_eq!(stream2_wakes.0.load(Ordering::Relaxed), 0);
+        drop(stream1);
+        assert_eq!(stream2_wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            Pin::new(&mut stream2).poll_next(&mut cx_stream2),
+            Poll::Ready(Some(7))
+        );
+    }
+
+    /// Regression test: outside stack unwinding, dropping a woken `recv`,
+    /// `send`, or `stream` waiter propagates a panicking handoff waker while
+    /// leaving the channel unborrowed and the next waiter runnable.
+    #[test]
+    fn woken_waiter_and_stream_normal_drop_propagates_waker_panic() {
+        use core::{pin::pin, sync::atomic::Ordering};
+        use std::panic::{self, AssertUnwindSafe};
+
+        let mut cx_noop = Context::from_waker(Waker::noop());
+
+        let (tx, rx) = new_unbounded::<u8>();
+        let mut r1 = Box::pin(rx.recv());
+        let (r2_state, r2_waker) = panic_waker("recv normal drop wake panic");
+        let mut cx_r2 = Context::from_waker(&r2_waker);
+        let mut r2 = pin!(rx.recv());
+        assert!(r1.as_mut().poll(&mut cx_noop).is_pending());
+        assert!(r2.as_mut().poll(&mut cx_r2).is_pending());
+        tx.try_send(11).unwrap();
+        let err = panic::catch_unwind(AssertUnwindSafe(move || drop(r1)))
+            .expect_err("normal recv drop must propagate waker panic");
+        assert_eq!(panic_message(err.as_ref()), "recv normal drop wake panic");
+        assert_eq!(r2_state.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(r2.as_mut().poll(&mut cx_noop), Poll::Ready(Some(11)));
+
+        let (tx, rx) = new_bounded::<u8>(1);
+        tx.try_send(0).unwrap();
+        let mut s1 = Box::pin(tx.send(1));
+        let (s2_state, s2_waker) = panic_waker("send normal drop wake panic");
+        let mut cx_s2 = Context::from_waker(&s2_waker);
+        let mut s2 = pin!(tx.send(2));
+        assert!(s1.as_mut().poll(&mut cx_noop).is_pending());
+        assert!(s2.as_mut().poll(&mut cx_s2).is_pending());
+        assert_eq!(rx.try_recv(), Ok(0));
+        let err = panic::catch_unwind(AssertUnwindSafe(move || drop(s1)))
+            .expect_err("normal send drop must propagate waker panic");
+        assert_eq!(panic_message(err.as_ref()), "send normal drop wake panic");
+        assert_eq!(s2_state.calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            s2.as_mut().poll(&mut cx_noop),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rx.try_recv(), Ok(2));
+
+        let (tx, rx) = new_unbounded::<u8>();
+        let mut stream1 = rx.stream();
+        let (stream2_state, stream2_waker) = panic_waker("stream normal drop wake panic");
+        let mut cx_stream2 = Context::from_waker(&stream2_waker);
+        let mut stream2 = rx.stream();
+        assert!(Pin::new(&mut stream1).poll_next(&mut cx_noop).is_pending());
+        assert!(Pin::new(&mut stream2)
+            .poll_next(&mut cx_stream2)
+            .is_pending());
+        tx.try_send(33).unwrap();
+        let err = panic::catch_unwind(AssertUnwindSafe(move || drop(stream1)))
+            .expect_err("normal stream drop must propagate waker panic");
+        assert_eq!(panic_message(err.as_ref()), "stream normal drop wake panic");
+        assert_eq!(stream2_state.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            Pin::new(&mut stream2).poll_next(&mut cx_noop),
+            Poll::Ready(Some(33))
+        );
+    }
+
+    #[cfg(feature = "std")]
+    mod std_unwind_tests {
+        use super::*;
+        use alloc::sync::Arc;
+        use core::{
+            pin::pin,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use std::{
+            panic::{self, AssertUnwindSafe},
+            task::Wake,
+        };
+
+        struct PanickingPayload;
+
+        impl Drop for PanickingPayload {
+            fn drop(&mut self) {
+                panic!("secondary payload drop panic");
+            }
+        }
+
+        struct PanicsWithBomb(AtomicUsize);
+
+        impl Wake for PanicsWithBomb {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic::panic_any(PanickingPayload);
+            }
+        }
+
+        fn bomb_waker() -> (Arc<PanicsWithBomb>, Waker) {
+            let state = Arc::new(PanicsWithBomb(AtomicUsize::new(0)));
+            (state.clone(), Waker::from(state))
+        }
+
+        fn assert_outer_unwind(expected: &'static str, body: impl FnOnce()) {
+            let err = panic::catch_unwind(AssertUnwindSafe(body))
+                .expect_err("outer unwind must propagate");
+            assert_eq!(panic_message(err.as_ref()), expected);
+        }
+
+        fn park_fut<F: Future>(fut: Pin<&mut F>, waker: &Waker) {
+            assert!(fut.poll(&mut Context::from_waker(waker)).is_pending());
+        }
+
+        fn park_stream<S: Stream>(stream: Pin<&mut S>, waker: &Waker) {
+            assert!(stream
+                .poll_next(&mut Context::from_waker(waker))
+                .is_pending());
+        }
+
+        /// Guards against a panicking receiver waker aborting the process when
+        /// a woken `recv()` `Waiter` drops during stack unwinding, and verifies
+        /// chained unwind handoff to a surviving waiter including payload-drop
+        /// bombs.
+        #[test]
+        fn woken_receiver_drop_during_unwind_suppresses_panicking_waker_and_hands_off() {
+            let noop = Waker::noop();
+            let mut cx = Context::from_waker(noop);
+
+            let (tx, rx) = new_unbounded::<u8>();
+            let (r2_state, r2_waker) = panic_waker("recv unwind wake panic");
+            let (mut r1, mut r2) = (Box::pin(rx.recv()), pin!(rx.recv()));
+            park_fut(r1.as_mut(), noop);
+            park_fut(r2.as_mut(), &r2_waker);
+            tx.try_send(1).unwrap();
+            assert_outer_unwind("outer recv unwind", move || {
+                let _held = r1;
+                panic!("outer recv unwind");
+            });
+            assert_eq!(r2_state.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(r2.as_mut().poll(&mut cx), Poll::Ready(Some(1)));
+
+            let (tx, rx) = new_unbounded::<u8>();
+            let (bomb_state, bomb) = bomb_waker();
+            let (r3_wakes, r3_waker) = count_waker();
+            let (mut r1, mut r2, mut r3) =
+                (Box::pin(rx.recv()), Box::pin(rx.recv()), pin!(rx.recv()));
+            park_fut(r1.as_mut(), noop);
+            park_fut(r2.as_mut(), &bomb);
+            park_fut(r3.as_mut(), &r3_waker);
+            tx.try_send(2).unwrap();
+            assert_outer_unwind("outer recv bomb unwind", move || {
+                let _second = r2;
+                let _first = r1;
+                panic!("outer recv bomb unwind");
+            });
+            assert_eq!(bomb_state.0.load(Ordering::Relaxed), 1);
+            assert_eq!(r3_wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(r3.as_mut().poll(&mut cx), Poll::Ready(Some(2)));
+        }
+
+        /// Guards against a panicking sender waker aborting the process when a
+        /// woken `send()` `Waiter` drops during stack unwinding, and verifies
+        /// chained unwind handoff wakes a surviving sender.
+        #[test]
+        fn woken_sender_drop_during_unwind_suppresses_panicking_waker_and_hands_off() {
+            let noop = Waker::noop();
+            let mut cx = Context::from_waker(noop);
+
+            let (tx, rx) = new_bounded::<u8>(1);
+            tx.try_send(0).unwrap();
+            let (s2_state, s2_waker) = panic_waker("send unwind wake panic");
+            let (mut s1, mut s2) = (Box::pin(tx.send(10)), pin!(tx.send(20)));
+            park_fut(s1.as_mut(), noop);
+            park_fut(s2.as_mut(), &s2_waker);
+            assert_eq!(rx.try_recv(), Ok(0));
+            assert_outer_unwind("outer send unwind", move || {
+                let _held = s1;
+                panic!("outer send unwind");
+            });
+            assert_eq!(s2_state.calls.load(Ordering::Relaxed), 1);
+            assert!(matches!(s2.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            assert_eq!(rx.try_recv(), Ok(20));
+
+            let (tx, rx) = new_bounded::<u8>(1);
+            tx.try_send(0).unwrap();
+            let (bomb_state, bomb) = bomb_waker();
+            let (s3_wakes, s3_waker) = count_waker();
+            let mut s1 = Box::pin(tx.send(10));
+            let mut s2 = Box::pin(tx.send(20));
+            let mut s3 = pin!(tx.send(30));
+            park_fut(s1.as_mut(), noop);
+            park_fut(s2.as_mut(), &bomb);
+            park_fut(s3.as_mut(), &s3_waker);
+            assert_eq!(rx.try_recv(), Ok(0));
+            assert_outer_unwind("outer send bomb unwind", move || {
+                let _second = s2;
+                let _first = s1;
+                panic!("outer send bomb unwind");
+            });
+            assert_eq!(bomb_state.0.load(Ordering::Relaxed), 1);
+            assert_eq!(s3_wakes.0.load(Ordering::Relaxed), 1);
+            assert!(matches!(s3.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            assert_eq!(rx.try_recv(), Ok(30));
+        }
+
+        /// Guards against a panicking receiver waker aborting the process when
+        /// a woken `ChannelStream` drops during stack unwinding, and verifies
+        /// chained unwind handoff including payload-drop bombs.
+        #[test]
+        fn woken_stream_drop_during_unwind_suppresses_panicking_waker_and_hands_off() {
+            let noop = Waker::noop();
+            let mut cx = Context::from_waker(noop);
+
+            let (tx, rx) = new_unbounded::<u8>();
+            let (s2_state, s2_waker) = panic_waker("stream unwind wake panic");
+            let (mut s1, mut s2) = (rx.stream(), rx.stream());
+            park_stream(Pin::new(&mut s1), noop);
+            park_stream(Pin::new(&mut s2), &s2_waker);
+            tx.try_send(10).unwrap();
+            assert_outer_unwind("outer stream unwind", move || {
+                let _held = s1;
+                panic!("outer stream unwind");
+            });
+            assert_eq!(s2_state.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(Pin::new(&mut s2).poll_next(&mut cx), Poll::Ready(Some(10)));
+
+            let (tx, rx) = new_unbounded::<u8>();
+            let (bomb_state, bomb) = bomb_waker();
+            let (s3_wakes, s3_waker) = count_waker();
+            let (mut s1, mut s2, mut s3) = (rx.stream(), rx.stream(), rx.stream());
+            park_stream(Pin::new(&mut s1), noop);
+            park_stream(Pin::new(&mut s2), &bomb);
+            park_stream(Pin::new(&mut s3), &s3_waker);
+            tx.try_send(20).unwrap();
+            assert_outer_unwind("outer stream bomb unwind", move || {
+                let _second = s2;
+                let _first = s1;
+                panic!("outer stream bomb unwind");
+            });
+            assert_eq!(bomb_state.0.load(Ordering::Relaxed), 1);
+            assert_eq!(s3_wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(Pin::new(&mut s3).poll_next(&mut cx), Poll::Ready(Some(20)));
+        }
     }
 }

@@ -302,6 +302,7 @@ extern crate lazy_static;
 #[macro_use(defer)]
 extern crate scopeguard;
 
+#[cfg(test)]
 /// `#[glommio::test]` expands to `::glommio::…`, which does not resolve inside
 /// the crate that defines it. Aliasing the crate to its own name makes the one
 /// expansion work everywhere, rather than the macro having to guess where it is
@@ -321,6 +322,8 @@ macro_rules! wake {
 }
 
 mod free_list;
+
+mod idle;
 
 mod reactor;
 mod sys;
@@ -485,6 +488,7 @@ pub use crate::{
         PoolThreadHandles, RecvBuffers, RecvBuffersShape, ScopedTask, Task, TaskQueueHandle,
         TaskQueueStats, UnobservedPanic,
     },
+    idle::BeforeParkHandle,
     shares::{Shares, SharesManager},
     sys::hardware_topology::CpuLocation,
 };

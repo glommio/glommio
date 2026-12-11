@@ -992,6 +992,49 @@ pub unsafe fn glommio::io::BufferedFile::init(init: <T as crossbeam_epoch::atomi
 impl<T> tracing::instrument::Instrument for glommio::io::BufferedFile
 impl<T> tracing::instrument::WithSubscriber for glommio::io::BufferedFile
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::io::BufferedFile where T: ?core::marker::Sized
+pub struct glommio::io::Bytes
+impl core::fmt::Debug for glommio::io::Bytes
+pub fn glommio::io::Bytes::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Send for glommio::io::Bytes
+impl core::marker::Sync for glommio::io::Bytes
+impl core::ops::deref::Deref for glommio::io::Bytes
+pub type glommio::io::Bytes::Target = [u8]
+pub fn glommio::io::Bytes::deref(&self) -> &[u8]
+impl core::marker::Freeze for glommio::io::Bytes
+impl core::marker::Unpin for glommio::io::Bytes
+impl core::marker::UnsafeUnpin for glommio::io::Bytes
+impl core::panic::unwind_safe::RefUnwindSafe for glommio::io::Bytes
+impl core::panic::unwind_safe::UnwindSafe for glommio::io::Bytes
+impl<P, T> core::ops::deref::Receiver for glommio::io::Bytes where P: core::ops::deref::Deref<Target = T> + ?core::marker::Sized, T: ?core::marker::Sized
+pub type glommio::io::Bytes::Target = T
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for glommio::io::Bytes where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for glommio::io::Bytes where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for glommio::io::Bytes where U: core::convert::From<T>
+pub fn glommio::io::Bytes::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for glommio::io::Bytes where U: core::convert::Into<T>
+pub type glommio::io::Bytes::Error = core::convert::Infallible
+pub fn glommio::io::Bytes::try_from(value: U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for glommio::io::Bytes where U: core::convert::TryFrom<T>
+pub type glommio::io::Bytes::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn glommio::io::Bytes::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> core::any::Any for glommio::io::Bytes where T: 'static + ?core::marker::Sized
+pub fn glommio::io::Bytes::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for glommio::io::Bytes where T: ?core::marker::Sized
+pub fn glommio::io::Bytes::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for glommio::io::Bytes where T: ?core::marker::Sized
+pub fn glommio::io::Bytes::borrow_mut(&mut self) -> &mut T
+impl<T> core::convert::From<T> for glommio::io::Bytes
+pub fn glommio::io::Bytes::from(t: T) -> T
+impl<T> crossbeam_epoch::atomic::Pointable for glommio::io::Bytes
+pub type glommio::io::Bytes::Init = T
+pub const glommio::io::Bytes::ALIGN: usize
+pub unsafe fn glommio::io::Bytes::deref<'a>(ptr: usize) -> &'a T
+pub unsafe fn glommio::io::Bytes::deref_mut<'a>(ptr: usize) -> &'a mut T
+pub unsafe fn glommio::io::Bytes::drop(ptr: usize)
+pub unsafe fn glommio::io::Bytes::init(init: <T as crossbeam_epoch::atomic::Pointable>::Init) -> usize
+impl<T> tracing::instrument::Instrument for glommio::io::Bytes
+impl<T> tracing::instrument::WithSubscriber for glommio::io::Bytes
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for glommio::io::Bytes where T: ?core::marker::Sized
 pub struct glommio::io::Directory
 impl glommio::io::Directory
 pub async fn glommio::io::Directory::close(self) -> glommio::Result<()>
@@ -1048,7 +1091,9 @@ pub fn glommio::io::DmaBuffer::as_bytes(&self) -> &[u8]
 pub fn glommio::io::DmaBuffer::as_bytes_mut(&mut self) -> &mut [u8]
 pub fn glommio::io::DmaBuffer::as_mut_ptr(&mut self) -> *mut u8
 pub fn glommio::io::DmaBuffer::as_ptr(&self) -> *const u8
+pub fn glommio::io::DmaBuffer::into_bytes(self) -> core::result::Result<glommio::io::Bytes, glommio::io::DmaBuffer>
 pub fn glommio::io::DmaBuffer::is_empty(&self) -> bool
+pub fn glommio::io::DmaBuffer::is_system_memory(&self) -> bool
 pub fn glommio::io::DmaBuffer::len(&self) -> usize
 pub fn glommio::io::DmaBuffer::trim_to_size(&mut self, newsize: usize)
 impl core::convert::AsMut<[u8]> for glommio::io::DmaBuffer
@@ -1125,6 +1170,7 @@ pub fn glommio::io::DmaFile::path(&self) -> core::option::Option<core::cell::Ref
 pub async fn glommio::io::DmaFile::pre_allocate(&self, size: u64, keep_size: bool) -> glommio::Result<()>
 pub async fn glommio::io::DmaFile::read_at(&self, pos: u64, size: usize) -> glommio::Result<glommio::io::ReadResult>
 pub async fn glommio::io::DmaFile::read_at_aligned(&self, pos: u64, size: usize) -> glommio::Result<glommio::io::ReadResult>
+pub async fn glommio::io::DmaFile::read_at_aligned_into(&self, buf: glommio::io::DmaBuffer, pos: u64) -> glommio::Result<glommio::io::DmaBuffer>
 pub fn glommio::io::DmaFile::read_many<V, S>(self: &alloc::rc::Rc<glommio::io::DmaFile>, iovs: S, buffer_limit: glommio::io::MergedBufferLimit, read_amp_limit: glommio::io::ReadAmplificationLimit) -> glommio::io::ReadManyResult<V, impl futures_core::stream::Stream<Item = (glommio::io::sched::ScheduledSource, glommio::io::bulk_io::ReadManyArgs<V>)>> where V: glommio::io::IoVec + core::marker::Unpin, S: futures_core::stream::Stream<Item = V> + core::marker::Unpin
 pub async fn glommio::io::DmaFile::remove(&self) -> glommio::Result<()>
 pub async fn glommio::io::DmaFile::rename<P: core::convert::AsRef<std::path::Path>>(&self, new_path: P) -> glommio::Result<()>

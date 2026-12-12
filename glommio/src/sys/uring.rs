@@ -470,6 +470,23 @@ pub(crate) fn check_uring_support() -> io::Result<()> {
     }
 }
 
+/// The buffer a read lands in: the one the caller attached to the source
+/// (see `DmaFile::read_at_aligned_into`), or else one from the reactor's
+/// registered arena, which must be at least `len` bytes.
+fn take_read_buffer<F>(slot: &mut Option<IoBuffer>, len: usize, buffer_allocation: F) -> DmaBuffer
+where
+    F: FnOnce(usize) -> Option<DmaBuffer>,
+{
+    match slot.take() {
+        Some(IoBuffer::DmaSink(buf)) => {
+            assert!(buf.len() >= len, "the attached read buffer is too small");
+            buf
+        }
+        None => buffer_allocation(len).expect("Buffer allocation failed"),
+        Some(other) => unreachable!("unexpected buffer on a read source: {other:?}"),
+    }
+}
+
 /// Builds the submission queue entry for one descriptor.
 ///
 /// # Safety invariants for callers pushing the returned entry
@@ -629,10 +646,10 @@ where
         UringOpDescriptor::TimeoutRemove(timer) => opcode::TimeoutRemove::new(timer).build(),
         UringOpDescriptor::Close => opcode::Close::new(fd).build(),
         UringOpDescriptor::ReadFixed(pos, len) => {
-            let mut buf = buffer_allocation(len).expect("Buffer allocation failed");
             source_map.peek_source_mut(from_user_data(op.user_data), |mut src| {
                 match &mut src.source_type {
                     SourceType::Read(PollableStatus::NonPollable(DirectIo::Disabled), slot) => {
+                        let mut buf = take_read_buffer(slot, len, buffer_allocation);
                         let entry = opcode::Read::new(fd, buf.as_mut_ptr(), len as u32)
                             .offset(pos)
                             .build();
@@ -640,6 +657,7 @@ where
                         entry
                     }
                     SourceType::Read(_, slot) => {
+                        let mut buf = take_read_buffer(slot, len, buffer_allocation);
                         let entry = match buf.uring_buffer_id() {
                             None => opcode::Read::new(fd, buf.as_mut_ptr(), len as u32)
                                 .offset(pos)

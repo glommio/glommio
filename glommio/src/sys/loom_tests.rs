@@ -437,3 +437,210 @@ fn consecutive_sleeps_survive_producer_cas_aba_interleaving() {
         }
     });
 }
+
+/// P10: two concurrent foreign-wake producers racing an awake drain
+/// (`has_foreign_wakes.swap(false, SeqCst)`) followed by `sleep_unless_woken`
+/// never strand either waker behind a cleared fast-path flag.
+#[test]
+fn two_producers_foreign_wakes_fast_path_never_loses_a_wake() {
+    loom::model(|| {
+        let notifier = new_sleep_notifier().unwrap();
+        let (w1, c1) = waker();
+        let (w2, c2) = waker();
+
+        let mut p1 = Some({
+            let notifier = notifier.clone();
+            thread::spawn(move || notifier.queue_waker(w1, false))
+        });
+        let mut p2 = Some({
+            let notifier = notifier.clone();
+            thread::spawn(move || notifier.queue_waker(w2, false))
+        });
+
+        let _ = notifier.process_foreign_wakes();
+
+        let signals_before_sleep = notifier.signals();
+        notifier
+            .sleep_unless_woken(
+                || notifier.process_foreign_wakes(),
+                || {
+                    p1.take().unwrap().join().unwrap();
+                    p2.take().unwrap().join().unwrap();
+                    let both_woken = c1.woken.load(Ordering::SeqCst) == 1
+                        && c2.woken.load(Ordering::SeqCst) == 1;
+                    assert!(
+                        both_woken || notifier.signals() > signals_before_sleep,
+                        "owner slept with an undelivered foreign waker and no fresh signal"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        if let Some(p1) = p1 {
+            p1.join().unwrap();
+        }
+        if let Some(p2) = p2 {
+            p2.join().unwrap();
+        }
+    });
+}
+
+/// P11: models `BlockingThreadPool`'s lock-free `has_responses` fast path with
+/// two concurrent workers and a spuriously pre-set `has_responses == true`
+/// racing an awake `flush()` (`swap(false, SeqCst)`) followed by
+/// `sleep_unless_woken`.
+///
+/// Uses raw Loom atomics for both response slots (with no hidden mutex
+/// between workers) so Loom checks (with `preemption_bound = Some(3)`) the
+/// C++20/RC11 memory order between `resp.store(Release)`,
+/// `has_responses.swap(true, SeqCst)` (RMW preserving the release sequence
+/// across concurrent workers), `has_responses.swap(false, SeqCst)`, and
+/// `SleepNotifier`'s Dekker fences.
+#[test]
+fn blocking_pool_two_workers_has_responses_dekker_never_loses_a_wake() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let notifier = new_sleep_notifier().unwrap();
+        let has_responses = Arc::new(LoomBool::new(true));
+        let resp1 = Arc::new(LoomBool::new(false));
+        let resp2 = Arc::new(LoomBool::new(false));
+        let drained1 = std::cell::Cell::new(false);
+        let drained2 = std::cell::Cell::new(false);
+
+        let mut w1 = Some({
+            let (notifier, has_responses, resp1) =
+                (notifier.clone(), has_responses.clone(), resp1.clone());
+            thread::spawn(move || {
+                resp1.store(true, Ordering::Release);
+                has_responses.swap(true, Ordering::SeqCst);
+                notifier.notify(false);
+            })
+        });
+        let mut w2 = Some({
+            let (notifier, has_responses, resp2) =
+                (notifier.clone(), has_responses.clone(), resp2.clone());
+            thread::spawn(move || {
+                resp2.store(true, Ordering::Release);
+                has_responses.swap(true, Ordering::SeqCst);
+                notifier.notify(false);
+            })
+        });
+
+        let flush = || -> usize {
+            if !has_responses.load(Ordering::Acquire) {
+                return 0;
+            }
+            has_responses.swap(false, Ordering::SeqCst);
+            let mut woke = 0;
+            if !drained1.get() && resp1.load(Ordering::Acquire) {
+                drained1.set(true);
+                woke += 1;
+            }
+            if !drained2.get() && resp2.load(Ordering::Acquire) {
+                drained2.set(true);
+                woke += 1;
+            }
+            woke
+        };
+
+        let _ = flush();
+
+        let signals_before_sleep = notifier.signals();
+        notifier
+            .sleep_unless_woken(flush, || {
+                w1.take().unwrap().join().unwrap();
+                w2.take().unwrap().join().unwrap();
+                let both_drained = drained1.get() && drained2.get();
+                assert!(
+                    both_drained || notifier.signals() > signals_before_sleep,
+                    "owner slept with an undrained blocking response and no fresh signal"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        if let Some(w1) = w1 {
+            w1.join().unwrap();
+        }
+        if let Some(w2) = w2 {
+            w2.join().unwrap();
+        }
+    });
+}
+
+/// P12: two consecutive `sleep_unless_woken` rounds racing two lock-free
+/// `has_responses` producers verify there is no lost-wake ABA across rounds.
+#[test]
+fn blocking_pool_consecutive_sleeps_with_has_responses_flag() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let notifier = new_sleep_notifier().unwrap();
+        let has_responses = Arc::new(LoomBool::new(false));
+        let resp1 = Arc::new(LoomBool::new(false));
+        let resp2 = Arc::new(LoomBool::new(false));
+        let drained1 = std::cell::Cell::new(false);
+        let drained2 = std::cell::Cell::new(false);
+
+        let mut w1 = Some({
+            let (notifier, has_responses, resp1) =
+                (notifier.clone(), has_responses.clone(), resp1.clone());
+            thread::spawn(move || {
+                resp1.store(true, Ordering::Release);
+                has_responses.swap(true, Ordering::SeqCst);
+                notifier.notify(false);
+            })
+        });
+        let mut w2 = Some({
+            let (notifier, has_responses, resp2) =
+                (notifier.clone(), has_responses.clone(), resp2.clone());
+            thread::spawn(move || {
+                resp2.store(true, Ordering::Release);
+                has_responses.swap(true, Ordering::SeqCst);
+                notifier.notify(false);
+            })
+        });
+
+        let flush = || -> usize {
+            if !has_responses.load(Ordering::Acquire) {
+                return 0;
+            }
+            has_responses.swap(false, Ordering::SeqCst);
+            let mut woke = 0;
+            if !drained1.get() && resp1.load(Ordering::Acquire) {
+                drained1.set(true);
+                woke += 1;
+            }
+            if !drained2.get() && resp2.load(Ordering::Acquire) {
+                drained2.set(true);
+                woke += 1;
+            }
+            woke
+        };
+
+        let _ = notifier.sleep_unless_woken(&flush, || Ok(())).unwrap();
+
+        let signals_before_sleep2 = notifier.signals();
+        notifier
+            .sleep_unless_woken(&flush, || {
+                w1.take().unwrap().join().unwrap();
+                w2.take().unwrap().join().unwrap();
+                let both_drained = drained1.get() && drained2.get();
+                assert!(
+                    both_drained || notifier.signals() > signals_before_sleep2,
+                    "sleep 2 parked with an undrained blocking response and no fresh signal"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        if let Some(w1) = w1 {
+            w1.join().unwrap();
+        }
+        if let Some(w2) = w2 {
+            w2.join().unwrap();
+        }
+    });
+}

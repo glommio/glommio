@@ -251,6 +251,10 @@ pub(crate) struct SleepNotifier {
     /// checking `should_notify` from cross-thread notifiers stay in Shared
     /// MESI state without false sharing.
     should_notify: CachePadded<AtomicBool>,
+    /// Cache-line-padded fast-path flag set by foreign producers after
+    /// enqueueing a waker so idle/single-shard executors skip polling
+    /// `foreign_wakes` on every reactor pass.
+    has_foreign_wakes: CachePadded<AtomicBool>,
     foreign_wakes: crossbeam::channel::Receiver<Waker>,
     waker_sender: crossbeam::channel::Sender<Waker>,
     foreign_wakes_closed: AtomicBool,
@@ -295,6 +299,7 @@ impl SleepNotifier {
             eventfd,
             id,
             should_notify: CachePadded::new(AtomicBool::new(false)),
+            has_foreign_wakes: CachePadded::new(AtomicBool::new(false)),
             waker_sender,
             foreign_wakes,
             foreign_wakes_closed: AtomicBool::new(false),
@@ -377,6 +382,9 @@ impl SleepNotifier {
             return;
         }
         let result = self.waker_sender.send(make_waker());
+        if result.is_ok() {
+            self.has_foreign_wakes.swap(true, Ordering::SeqCst);
+        }
         drop(guard);
 
         if result.is_err() {
@@ -403,12 +411,38 @@ impl SleepNotifier {
         self.foreign_wakes_closed.store(true, Ordering::Release);
         drop(guard);
 
+        self.has_foreign_wakes.swap(false, Ordering::SeqCst);
+        let mut first_panic = None;
         while let Ok(waker) = self.foreign_wakes.try_recv() {
-            drop(waker);
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waker)))
+            {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 
+    #[inline]
     pub(crate) fn process_foreign_wakes(&self) -> usize {
+        if !self.has_foreign_wakes.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.process_foreign_wakes_slow()
+    }
+
+    #[cold]
+    fn process_foreign_wakes_slow(&self) -> usize {
+        self.has_foreign_wakes.swap(false, Ordering::SeqCst);
+        let _restore_on_unwind = scopeguard::guard_on_unwind((), |()| {
+            if !self.foreign_wakes.is_empty() {
+                self.has_foreign_wakes.swap(true, Ordering::SeqCst);
+            }
+        });
         let mut processed = 0;
         while let Ok(waker) = self.foreign_wakes.try_recv() {
             processed += 1;

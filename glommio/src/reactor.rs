@@ -5,10 +5,8 @@
 //!
 //!
 
-#[cfg(test)]
-use std::cell::Cell;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{btree_map::Entry, BTreeMap},
     fmt,
     future::Future,
@@ -106,6 +104,10 @@ pub(crate) struct LinuxUringDriver {
     /// `sys.notifier`'s `Arc`.
     executor_id: usize,
 
+    /// Fast-path guard avoiding `shared_channels` borrows and map scans on
+    /// passes where no shared channel has connecting or pending wakers.
+    has_shared_channel_waiters: Cell<bool>,
+
     shared_channels: RefCell<SharedChannels>,
 
     io_scheduler: Rc<IoScheduler>,
@@ -120,14 +122,36 @@ pub(crate) struct LinuxUringDriver {
 }
 
 impl LinuxUringDriver {
+    #[inline]
+    fn refresh_shared_channel_waiters(&self, channels: &SharedChannels) {
+        self.has_shared_channel_waiters
+            .set(!channels.connecting.is_empty() || !channels.pending.is_empty());
+    }
+
     /// Releases the channel registry before local or foreign wake callbacks.
+    #[inline]
     fn process_shared_channels(&self) -> usize {
-        let ready = self.shared_channels.borrow_mut().take_ready_wakers();
+        let processed = if self.has_shared_channel_waiters.get() {
+            self.process_shared_channels_slow()
+        } else {
+            0
+        };
+        processed + self.sys.process_foreign_wakes()
+    }
+
+    #[cold]
+    fn process_shared_channels_slow(&self) -> usize {
+        let ready = {
+            let mut channels = self.shared_channels.borrow_mut();
+            let ready = channels.take_ready_wakers();
+            self.refresh_shared_channel_waiters(&channels);
+            ready
+        };
         let processed = ready.len();
         for waker in ready {
             wake!(waker);
         }
-        processed + self.sys.process_foreign_wakes()
+        processed
     }
 }
 
@@ -280,6 +304,7 @@ impl Reactor {
         let driver = LinuxUringDriver {
             preempt_status,
             executor_id,
+            has_shared_channel_waiters: Cell::new(false),
             shared_channels: RefCell::new(SharedChannels::new()),
             io_scheduler: Rc::new(IoScheduler::new()),
             sys,
@@ -401,6 +426,7 @@ impl Reactor {
             channels.pending.remove(&id),
             channels.connecting.remove(&id),
         );
+        self.refresh_shared_channel_waiters(&channels);
         drop(channels);
         drop(removed);
     }
@@ -431,6 +457,7 @@ impl Reactor {
                 (!current.will_wake(waker)).then(|| mem::replace(current, waker.clone()))
             }
         };
+        self.has_shared_channel_waiters.set(true);
         drop(channels);
         drop(replaced);
     }
@@ -439,17 +466,32 @@ impl Reactor {
     ///
     /// [`wait_for_shared_channel_peer`]: Self::wait_for_shared_channel_peer
     pub(crate) fn stop_waiting_for_shared_channel_peer(&self, id: u64) {
-        let removed = self.shared_channels.borrow_mut().connecting.remove(&id);
+        let removed = {
+            let mut channels = self.shared_channels.borrow_mut();
+            let removed = channels.connecting.remove(&id);
+            self.refresh_shared_channel_waiters(&channels);
+            removed
+        };
         drop(removed);
     }
 
     /// Queues `waker` for the half `id`, unless it is queued there already.
     pub(crate) fn add_shared_channel_waker(&self, id: u64, waker: &Waker) {
         let mut channels = self.shared_channels.borrow_mut();
-        let wakers = channels.pending.entry(id).or_default();
-        if !wakers.iter().any(|queued| queued.will_wake(waker)) {
-            wakers.push(waker.clone());
+        match channels.pending.entry(id) {
+            Entry::Occupied(mut slot) => {
+                let wakers = slot.get_mut();
+                if !wakers.iter().any(|queued| queued.will_wake(waker)) {
+                    wakers.push(waker.clone());
+                }
+            }
+            Entry::Vacant(slot) => {
+                let mut wakers = SmallVec::new();
+                wakers.push(waker.clone());
+                slot.insert(wakers);
+            }
         }
+        self.has_shared_channel_waiters.set(true);
     }
 
     pub(crate) fn alloc_dma_buffer(&self, size: usize) -> DmaBuffer {
@@ -1039,12 +1081,12 @@ impl Reactor {
     }
 
     pub(crate) fn process_shared_channels_by_id(&self, id: u64) -> usize {
-        let ready = self
-            .shared_channels
-            .borrow_mut()
-            .pending
-            .remove(&id)
-            .unwrap_or_default();
+        let ready = {
+            let mut channels = self.shared_channels.borrow_mut();
+            let ready = channels.pending.remove(&id).unwrap_or_default();
+            self.refresh_shared_channel_waiters(&channels);
+            ready
+        };
         let processed = ready.len();
         for waker in ready {
             wake!(waker);

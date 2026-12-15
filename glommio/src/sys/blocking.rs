@@ -1,12 +1,13 @@
 use crate::sys::source::NativePath;
 use crate::{
     executor::bind_to_cpu_set,
-    sys::{wake_all, InnerSource, SleepNotifier},
+    sys::{sync::AtomicBool, wake_all, InnerSource, SleepNotifier},
     PoolPlacement,
 };
 use ahash::AHashMap;
 use alloc::rc::Rc;
 use core::fmt::{Debug, Formatter};
+use crossbeam::utils::CachePadded;
 use flume::{Receiver, Sender};
 use std::{
     cell::{Cell, RefCell},
@@ -15,7 +16,7 @@ use std::{
     io,
     os::unix::prelude::*,
     pin::Pin,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     thread::JoinHandle,
 };
 use tracing::warn;
@@ -168,6 +169,7 @@ impl BlockingThread {
         reactor_sleep_notifier: Arc<SleepNotifier>,
         rx: Arc<Receiver<BlockingThreadReq>>,
         tx: Arc<Sender<BlockingThreadResp>>,
+        has_responses: Arc<CachePadded<AtomicBool>>,
         bindings: Option<impl IntoIterator<Item = usize> + Send + 'static>,
     ) -> Self {
         Self(std::thread::spawn(move || {
@@ -183,6 +185,7 @@ impl BlockingThread {
                     warn!("blocking job {id} finished after its executor went away");
                     break;
                 }
+                has_responses.swap(true, Ordering::SeqCst);
                 reactor_sleep_notifier.notify(el.latency_sensitive);
             }
         }))
@@ -218,6 +221,7 @@ impl Drop for Unsent {
 pub(crate) struct BlockingThreadPool {
     tx: Rc<Sender<BlockingThreadReq>>,
     rx: Receiver<BlockingThreadResp>,
+    has_responses: Arc<CachePadded<AtomicBool>>,
     sources: Sources,
     requests: Cell<u64>,
     _threads: Vec<BlockingThread>,
@@ -234,6 +238,7 @@ impl BlockingThreadPool {
         let (out_tx, out_rx) = flume::bounded(4 << 10);
         let in_rx = Arc::new(in_rx);
         let out_tx = Arc::new(out_tx);
+        let has_responses = Arc::new(CachePadded::new(AtomicBool::new(false)));
 
         let thread_count = placement.executor_count();
         let mut placements = placement.generate_cpu_set()?;
@@ -244,6 +249,7 @@ impl BlockingThreadPool {
                 sleep_notifier.clone(),
                 in_rx.clone(),
                 out_tx.clone(),
+                has_responses.clone(),
                 bindings,
             ));
         }
@@ -252,6 +258,7 @@ impl BlockingThreadPool {
             _threads: threads,
             tx: Rc::new(in_tx),
             rx: out_rx,
+            has_responses,
             sources: Default::default(),
             requests: Cell::new(0),
         })
@@ -291,7 +298,22 @@ impl BlockingThreadPool {
     /// Neither the table nor the source is borrowed while its waiters are
     /// woken, so a waker that polls its future on the spot can read the
     /// result.
+    #[inline]
     pub(super) fn flush(&self) -> usize {
+        if !self.has_responses.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.flush_slow()
+    }
+
+    #[cold]
+    fn flush_slow(&self) -> usize {
+        self.has_responses.swap(false, Ordering::SeqCst);
+        let _restore_on_unwind = scopeguard::guard_on_unwind((), |()| {
+            if !self.rx.is_empty() {
+                self.has_responses.swap(true, Ordering::SeqCst);
+            }
+        });
         let mut woke = 0;
         for x in self.rx.try_iter() {
             let id = x.id;
@@ -343,7 +365,7 @@ mod tests {
 
     fn wait_for_response(pool: &BlockingThreadPool) {
         let start = Instant::now();
-        while pool.rx.is_empty() {
+        while !pool.has_responses.load(Ordering::Acquire) {
             assert!(start.elapsed() < Duration::from_secs(10), "no response");
             std::thread::sleep(Duration::from_millis(1));
         }

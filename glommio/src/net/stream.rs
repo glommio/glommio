@@ -497,11 +497,11 @@ impl RxSourceGuard {
 
     fn disarm(&mut self) {
         if let Some(source) = self.source.take() {
-            let needs_flush = source.is_dispatched_poll_multi();
+            let flush_queue = source.dispatched_poll_multi_queue();
             drop(source);
-            if needs_flush {
+            if let Some(queue) = flush_queue {
                 if let Some(reactor) = self.reactor.upgrade() {
-                    reactor.flush_poll_multi_cancellations();
+                    reactor.flush_poll_multi_cancellations_for(&queue);
                 }
             }
         }
@@ -529,7 +529,7 @@ pub(crate) struct NonBufferedStream<S> {
     /// True when a persistent `PollMulti` is armed and the last non-blocking
     /// `recv` returned `EAGAIN`, allowing subsequent polls to park without
     /// repeating a speculative `recvfrom` until `ready_gen` advances (or a
-    /// peer hangup, peek, or read shutdown clears it).
+    /// peek or read shutdown clears it).
     rx_known_empty: Cell<bool>,
 }
 
@@ -626,23 +626,22 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         super::yolo_recv_uninit(self.stream.as_raw_fd(), buf)
     }
 
-    /// Speculates with a plain `recv` into an uninitialized buffer, and
-    /// registers for readiness only when that comes back empty.
+    /// Speculates with a plain `recv` into an uninitialized buffer, arming a
+    /// persistent `IORING_POLL_ADD_MULTI` on the first `EAGAIN` (falling back
+    /// to oneshot `POLL_ADD` on kernels without multishot poll).
     ///
-    /// Never passes `buf`'s pointer to an asynchronous `io_uring` submission
-    /// (`poll_read_ready` registers `POLL_ADD` only), so cancelling or
-    /// dropping the caller's future or reusing a different buffer on a later
-    /// poll is trivially sound.
+    /// While `PollMulti` stays armed, `rx_known_empty` is set only after a real
+    /// `EAGAIN` (never on short reads) and cleared whenever `ready_gen`
+    /// advances, avoiding repeated `EAGAIN` syscalls while waiting without
+    /// missing already-queued bytes across control-message or OOB boundaries.
+    ///
+    /// Never passes `buf`'s pointer to an asynchronous `io_uring` submission,
+    /// so cancelling or dropping the caller's future or reusing a different
+    /// buffer on a later poll is trivially sound.
     ///
     /// Never writes uninitialized bytes into `buf`: on `Poll::Ready(Ok(n))`,
     /// `n <= buf.len()`, `buf[..n]` is initialized, and `buf[n..]` is left
     /// untouched.
-    ///
-    /// Nothing is registered after a read that succeeded. Doing so used to be
-    /// a bet that the next read would have to wait, so arming now would save
-    /// arming then. It does not pay: the saving is one `recv` returning
-    /// `EAGAIN`, and the price is an SQE, a kernel enter and a completion on
-    /// every short read. The syscall is the cheaper of the two.
     pub(crate) fn poll_read_uninit(
         &mut self,
         cx: &Context<'_>,
@@ -654,15 +653,13 @@ impl<S: AsRawFd> NonBufferedStream<S> {
 
         if let Some(source) = self.source_rx.as_ref() {
             let poll_multi = match &*source.source_type() {
-                SourceType::PollMulti(state) => {
-                    Some((state.armed, state.ready_gen, state.peer_hangup))
-                }
+                SourceType::PollMulti(state) => Some((state.armed, state.ready_gen)),
                 _ => None,
             };
 
-            if let Some((armed, ready_gen, peer_hangup)) = poll_multi {
+            if let Some((armed, ready_gen)) = poll_multi {
                 if armed {
-                    if ready_gen != self.rx_seen_gen.get() || peer_hangup {
+                    if ready_gen != self.rx_seen_gen.get() {
                         self.rx_known_empty.set(false);
                     }
                     if self.rx_known_empty.get() {
@@ -1082,8 +1079,8 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             return Ok(len);
         }
         self.stream.rx_consecutive.set(false);
-        let len = self.stream.peek_with_timeout(buf, &timeout).await?;
         self.stream.rx_known_empty.set(false);
+        let len = self.stream.peek_with_timeout(buf, &timeout).await?;
         if len == 0 {
             self.rx_done.set(true);
         }
@@ -1318,6 +1315,9 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             self.stream.rx_known_empty.set(false);
             self.stream.read_timeout.cancel_timer();
             self.stream.rx_consecutive.set(true);
+            if matches!(result, Ok(0)) {
+                self.stream.disarm_rx();
+            }
             return Poll::Ready(result);
         }
 

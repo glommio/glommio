@@ -462,16 +462,75 @@ impl Timeout {
     }
 }
 
+/// RAII owner for a stream's read-readiness [`Source`].
+///
+/// Declared before the owned socket descriptor in [`NonBufferedStream`] so a
+/// dispatched persistent `PollMulti` cancels and flushes its `AsyncCancel` SQE
+/// before `close(fd)` runs, releasing the kernel's `req->file` reference
+/// immediately so TCP FIN / Unix EOF is not delayed until a later reactor pass.
+#[derive(Debug)]
+struct RxSourceGuard {
+    source: Option<Source>,
+    reactor: Weak<Reactor>,
+}
+
+impl RxSourceGuard {
+    fn new(reactor: Weak<Reactor>) -> Self {
+        Self {
+            source: None,
+            reactor,
+        }
+    }
+
+    fn as_ref(&self) -> Option<&Source> {
+        self.source.as_ref()
+    }
+
+    fn is_none(&self) -> bool {
+        self.source.is_none()
+    }
+
+    fn set(&mut self, source: Source) {
+        self.disarm();
+        self.source = Some(source);
+    }
+
+    fn disarm(&mut self) {
+        if let Some(source) = self.source.take() {
+            let needs_flush = source.is_dispatched_poll_multi();
+            drop(source);
+            if needs_flush {
+                if let Some(reactor) = self.reactor.upgrade() {
+                    reactor.flush_poll_multi_cancellations();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RxSourceGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NonBufferedStream<S> {
     reactor: Weak<Reactor>,
-    stream: S,
     source_tx: Option<Source>,
-    source_rx: Option<Source>,
+    source_rx: RxSourceGuard,
     write_timeout: Timeout,
     read_timeout: Timeout,
+    stream: S,
     rx_consecutive: Cell<bool>,
     tx_consecutive: bool,
+    /// Last `PollMultiState::ready_gen` observed before an `EAGAIN` read.
+    rx_seen_gen: Cell<u64>,
+    /// True when a persistent `PollMulti` is armed and the last non-blocking
+    /// `recv` returned `EAGAIN`, allowing subsequent polls to park without
+    /// repeating a speculative `recvfrom` until `ready_gen` advances (or a
+    /// peer hangup, peek, or read shutdown clears it).
+    rx_known_empty: Cell<bool>,
 }
 
 impl<S: AsRawFd> NonBufferedStream<S> {
@@ -546,6 +605,13 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         Ok(sz)
     }
 
+    /// Cancels and flushes any armed read-readiness source (such as a
+    /// persistent `PollMulti`) and clears the cached empty-socket flag.
+    pub(crate) fn disarm_rx(&mut self) {
+        self.source_rx.disarm();
+        self.rx_known_empty.set(false);
+    }
+
     /// One non-blocking `recv`; `None` when the socket has nothing.
     pub(crate) fn poll_read_speculative(&mut self, buf: &mut [u8]) -> Option<io::Result<usize>> {
         super::yolo_recv(self.stream.as_raw_fd(), buf)
@@ -582,6 +648,88 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         cx: &Context<'_>,
         buf: &mut [MaybeUninit<u8>],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        if let Some(source) = self.source_rx.as_ref() {
+            let poll_multi = match &*source.source_type() {
+                SourceType::PollMulti(state) => {
+                    Some((state.armed, state.ready_gen, state.peer_hangup))
+                }
+                _ => None,
+            };
+
+            if let Some((armed, ready_gen, peer_hangup)) = poll_multi {
+                if armed {
+                    if ready_gen != self.rx_seen_gen.get() || peer_hangup {
+                        self.rx_known_empty.set(false);
+                    }
+                    if self.rx_known_empty.get() {
+                        self.rx_consecutive.set(false);
+                        let reactor = self.reactor.upgrade().unwrap();
+                        if let Err(err) = self.read_timeout.check(&reactor) {
+                            if let Some(result) =
+                                super::yolo_recv_uninit(self.stream.as_raw_fd(), buf)
+                            {
+                                self.read_timeout.cancel_timer();
+                                self.rx_known_empty.set(false);
+                                let n = poll_err!(result);
+                                self.rx_consecutive.set(true);
+                                if n == 0 {
+                                    self.disarm_rx();
+                                }
+                                return Poll::Ready(Ok(n));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+                        source.add_waiter_single(cx.waker());
+                        self.read_timeout.maybe_set_timer(&reactor, cx.waker());
+                        return Poll::Pending;
+                    }
+                    if self.maybe_yield_rx(cx) {
+                        return Poll::Pending;
+                    }
+                    let gen_before = ready_gen;
+                    if let Some(result) = super::yolo_recv_uninit(self.stream.as_raw_fd(), buf) {
+                        self.read_timeout.cancel_timer();
+                        let n = match result {
+                            Ok(n) => n,
+                            Err(err) => {
+                                self.rx_consecutive.set(false);
+                                self.rx_known_empty.set(false);
+                                return Poll::Ready(Err(err));
+                            }
+                        };
+                        self.rx_consecutive.set(true);
+                        if n == 0 {
+                            self.disarm_rx();
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
+                    self.rx_consecutive.set(false);
+                    self.rx_seen_gen.set(gen_before);
+                    self.rx_known_empty.set(true);
+                    let reactor = self.reactor.upgrade().unwrap();
+                    poll_err!(self.read_timeout.check(&reactor));
+                    source.add_waiter_single(cx.waker());
+                    self.read_timeout.maybe_set_timer(&reactor, cx.waker());
+                    return Poll::Pending;
+                }
+
+                let refused = matches!(
+                    source.result(),
+                    Some(Err(err)) if err.raw_os_error() == Some(libc::EINVAL)
+                );
+                if refused {
+                    if let Some(reactor) = self.reactor.upgrade() {
+                        reactor.note_poll_multi_refused();
+                    }
+                }
+                self.disarm_rx();
+            }
+        }
+
         let no_pending_poll = self
             .source_rx
             .as_ref()
@@ -593,7 +741,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
                 return Poll::Pending;
             }
             if let Some(result) = super::yolo_recv_uninit(self.stream.as_raw_fd(), buf) {
-                self.source_rx.take();
+                self.disarm_rx();
                 self.read_timeout.cancel_timer();
                 self.rx_consecutive.set(true);
                 let result = poll_err!(result);
@@ -607,7 +755,15 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         poll_err!(self.read_timeout.check(reactor));
 
         if no_pending_poll {
-            self.source_rx = Some(reactor.poll_read_ready(self.stream.as_raw_fd()));
+            if let Some(multi) = reactor.poll_read_multi(self.stream.as_raw_fd()) {
+                self.source_rx.set(multi);
+                self.rx_seen_gen.set(0);
+                self.rx_known_empty.set(true);
+            } else {
+                self.source_rx
+                    .set(reactor.poll_read_ready(self.stream.as_raw_fd()));
+                self.rx_known_empty.set(false);
+            }
         }
 
         let source = self.source_rx.as_ref().unwrap();
@@ -709,6 +865,9 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         _cx: &mut Context<'_>,
         how: Shutdown,
     ) -> Poll<io::Result<()>> {
+        if matches!(how, Shutdown::Read | Shutdown::Both) {
+            self.rx_known_empty.set(false);
+        }
         Poll::Ready(sys::shutdown(self.stream.as_raw_fd(), how))
     }
 }
@@ -741,12 +900,14 @@ where
         let stream = NonBufferedStream {
             write_timeout: Timeout::new(reactor.clone()),
             read_timeout: Timeout::new(reactor.clone()),
+            source_rx: RxSourceGuard::new(reactor.clone()),
             reactor,
             stream: socket.into(),
             source_tx: None,
-            source_rx: None,
             rx_consecutive: Cell::new(false),
             tx_consecutive: false,
+            rx_seen_gen: Cell::new(0),
+            rx_known_empty: Cell::new(false),
         };
         GlommioStream {
             stream,
@@ -776,7 +937,8 @@ where
 }
 
 impl<S: AsRawFd> GlommioStream<S, NonBuffered> {
-    pub(crate) fn buffered_with<B: Buffered>(self, rx_buf: B) -> GlommioStream<S, B> {
+    pub(crate) fn buffered_with<B: Buffered>(mut self, rx_buf: B) -> GlommioStream<S, B> {
+        self.stream.disarm_rx();
         let rx_multi = self.stream.reactor.upgrade().and_then(|reactor| {
             reactor.recv_multi(self.stream.stream.as_raw_fd(), rx_buf.buffer_size())
         });
@@ -911,6 +1073,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             return Ok(pos);
         }
         if let Some(result) = self.stream.try_peek(buf) {
+            self.stream.rx_known_empty.set(false);
             self.stream.rx_consecutive.set(true);
             let len = result?;
             if len == 0 {
@@ -920,6 +1083,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
         self.stream.rx_consecutive.set(false);
         let len = self.stream.peek_with_timeout(buf, &timeout).await?;
+        self.stream.rx_known_empty.set(false);
         if len == 0 {
             self.rx_done.set(true);
         }
@@ -1151,6 +1315,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
         }
 
         if let Some(result) = self.stream.poll_read_speculative(self.rx_buf.unfilled()) {
+            self.stream.rx_known_empty.set(false);
             self.stream.read_timeout.cancel_timer();
             self.stream.rx_consecutive.set(true);
             return Poll::Ready(result);
@@ -1160,6 +1325,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
 
         match self.rx_buf.take_kernel_buffer() {
             Some(buffer) => {
+                self.stream.disarm_rx();
                 let reactor = self.stream.reactor.upgrade().unwrap();
                 self.rx_source = Some(reactor.recv_into(self.stream.stream.as_raw_fd(), buffer));
                 self.poll_fill(cx)
@@ -1361,6 +1527,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     ) -> Poll<io::Result<usize>> {
         let result = poll_err!(ready!(self.stream.poll_read_uninit(cx, buf)));
         self.rx_multi_parked = false;
+        self.stream.disarm_rx();
         if result > 0 {
             if let Some(reactor) = self.stream.reactor.upgrade() {
                 self.rx_multi =
@@ -1379,6 +1546,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     fn poll_fill_parked(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
         let result = poll_err!(ready!(self.poll_fill(cx)));
         self.rx_multi_parked = false;
+        self.stream.disarm_rx();
         if result > 0 {
             let reactor = self.stream.reactor.upgrade().unwrap();
             self.rx_multi =
@@ -1977,16 +2145,20 @@ impl<S: AsRawFd> NonBufferedStream<S> {
             read_timeout: self.read_timeout,
             rx_consecutive: Cell::new(self.rx_consecutive.get()),
             tx_consecutive: false,
+            rx_seen_gen: Cell::new(self.rx_seen_gen.get()),
+            rx_known_empty: Cell::new(self.rx_known_empty.get()),
         };
         let tx = NonBufferedStream {
             reactor: self.reactor.clone(),
             stream,
             source_tx: self.source_tx,
-            source_rx: None,
+            source_rx: RxSourceGuard::new(self.reactor.clone()),
             write_timeout: self.write_timeout,
             read_timeout: Timeout::new(self.reactor),
             rx_consecutive: Cell::new(false),
             tx_consecutive: self.tx_consecutive,
+            rx_seen_gen: Cell::new(0),
+            rx_known_empty: Cell::new(false),
         };
         (rx, tx)
     }
@@ -2016,6 +2188,8 @@ impl<S: AsRawFd> NonBufferedStream<Rc<S>> {
             read_timeout: rx.read_timeout,
             rx_consecutive: rx.rx_consecutive,
             tx_consecutive: tx.tx_consecutive,
+            rx_seen_gen: rx.rx_seen_gen,
+            rx_known_empty: rx.rx_known_empty,
         }
     }
 }
@@ -2080,7 +2254,7 @@ impl<S: AsRawFd + IntoRawFd> NonBufferedStream<S> {
     /// but keeping the fd open.
     fn into_raw_fd(mut self) -> RawFd {
         self.source_tx.take();
-        self.source_rx.take();
+        self.disarm_rx();
         self.write_timeout.cancel_timer();
         self.read_timeout.cancel_timer();
         self.stream.into_raw_fd()
@@ -2402,11 +2576,13 @@ mod miri_probes {
                 reactor: Weak::new(),
                 stream: FakeFd,
                 source_tx: None,
-                source_rx: None,
+                source_rx: RxSourceGuard::new(Weak::new()),
                 write_timeout: Timeout::new(Weak::new()),
                 read_timeout: Timeout::new(Weak::new()),
                 rx_consecutive: Cell::new(false),
                 tx_consecutive: false,
+                rx_seen_gen: Cell::new(0),
+                rx_known_empty: Cell::new(false),
             },
             rx_buf: Preallocated::new(rx),
             rx_done: Cell::new(false),

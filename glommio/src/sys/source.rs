@@ -680,6 +680,10 @@ pub(crate) enum SourceType {
     Write(PollableStatus, IoBuffer),
     Read(PollableStatus, Option<IoBuffer>),
     PollAdd,
+    /// Persistent multishot `IORING_OP_POLL_ADD` (`IORING_POLL_ADD_MULTI`) for
+    /// readiness-driven sockets, avoiding per-reply `Source` allocations and
+    /// SQE submissions.
+    PollMulti(PollMultiState),
     SockSend(DmaBuffer),
     SockRecv(Option<DmaBuffer>),
     /// A read into a stream's own receive buffer, held here until the
@@ -725,6 +729,31 @@ impl SourceType {
 /// never ran.
 pub(crate) fn close_orphaned_fd(fd: usize) {
     drop(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+}
+
+/// Mutable state of a persistent multishot poll (`IORING_POLL_ADD_MULTI`)
+/// attached to a readiness-driven socket stream.
+#[derive(Debug)]
+pub(crate) struct PollMultiState {
+    /// Incremented on every completion (`IORING_CQE_F_MORE` or final) so the
+    /// owning stream can distinguish fresh readiness from an already-drained
+    /// socket without a speculative `recvfrom`.
+    pub(crate) ready_gen: u64,
+    /// True while the multishot poll remains armed in the kernel.
+    pub(crate) armed: bool,
+    /// Latched once any completion reports `POLLRDHUP`, `POLLHUP`, `POLLERR`,
+    /// or `POLLNVAL` so short reads never hide a pending EOF or socket error.
+    pub(crate) peer_hangup: bool,
+}
+
+impl PollMultiState {
+    pub(crate) fn new() -> Self {
+        Self {
+            ready_gen: 0,
+            armed: true,
+            peer_hangup: false,
+        }
+    }
 }
 
 /// One delivery of a multishot receive: `len` bytes spread over `bids` in
@@ -1257,6 +1286,21 @@ impl Source {
     /// [`result`](Self::result), it records no latency.
     pub(crate) fn has_failed(&self) -> bool {
         matches!(self.inner.borrow().wakers.result, Some(Err(_)))
+    }
+
+    /// Whether this source currently holds a dispatched `PollMulti` request in
+    /// the kernel (which retains a kernel `struct file` reference until its
+    /// cancellation is submitted).
+    pub(crate) fn is_dispatched_poll_multi(&self) -> bool {
+        let inner = self.inner.borrow();
+        matches!(inner.source_type, SourceType::PollMulti(_))
+            && matches!(
+                inner.enqueued,
+                Some(EnqueuedSource {
+                    status: EnqueuedStatus::Dispatched,
+                    ..
+                })
+            )
     }
 
     /// Returns the result of this I/O source, if it has completed.

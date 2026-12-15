@@ -602,8 +602,8 @@ impl Reactor {
         self.sys.note_poll_multi_refused();
     }
 
-    pub(crate) fn flush_poll_multi_cancellations(&self) {
-        self.sys.flush_poll_multi_cancellations();
+    pub(crate) fn flush_poll_multi_cancellations_for(&self, queue: &sys::ReactorQueue) {
+        self.sys.flush_poll_multi_cancellations_for(queue);
     }
 
     pub(crate) fn poll_write_ready(&self, fd: RawFd) -> Source {

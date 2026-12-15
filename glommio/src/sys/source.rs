@@ -741,9 +741,6 @@ pub(crate) struct PollMultiState {
     pub(crate) ready_gen: u64,
     /// True while the multishot poll remains armed in the kernel.
     pub(crate) armed: bool,
-    /// Latched once any completion reports `POLLRDHUP`, `POLLHUP`, `POLLERR`,
-    /// or `POLLNVAL` so short reads never hide a pending EOF or socket error.
-    pub(crate) peer_hangup: bool,
 }
 
 impl PollMultiState {
@@ -751,7 +748,6 @@ impl PollMultiState {
         Self {
             ready_gen: 0,
             armed: true,
-            peer_hangup: false,
         }
     }
 }
@@ -1288,19 +1284,30 @@ impl Source {
         matches!(self.inner.borrow().wakers.result, Some(Err(_)))
     }
 
+    /// Returns the owning ring's submission queue if this source currently
+    /// holds a dispatched `PollMulti` request in the kernel (which retains a
+    /// kernel `struct file` reference until its cancellation is submitted).
+    pub(crate) fn dispatched_poll_multi_queue(&self) -> Option<ReactorQueue> {
+        let inner = self.inner.borrow();
+        if !matches!(inner.source_type, SourceType::PollMulti(_)) {
+            return None;
+        }
+        match inner.enqueued.as_ref() {
+            Some(EnqueuedSource {
+                queue,
+                status: EnqueuedStatus::Dispatched,
+                ..
+            }) => Some(Rc::clone(queue)),
+            _ => None,
+        }
+    }
+
     /// Whether this source currently holds a dispatched `PollMulti` request in
     /// the kernel (which retains a kernel `struct file` reference until its
     /// cancellation is submitted).
+    #[cfg(test)]
     pub(crate) fn is_dispatched_poll_multi(&self) -> bool {
-        let inner = self.inner.borrow();
-        matches!(inner.source_type, SourceType::PollMulti(_))
-            && matches!(
-                inner.enqueued,
-                Some(EnqueuedSource {
-                    status: EnqueuedStatus::Dispatched,
-                    ..
-                })
-            )
+        self.dispatched_poll_multi_queue().is_some()
     }
 
     /// Returns the result of this I/O source, if it has completed.

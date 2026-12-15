@@ -20,6 +20,45 @@ use std::{
     net::Shutdown,
 };
 
+/// Probes whether `IORING_POLL_ADD_MULTI` is enabled and accepted by this kernel,
+/// matching the runtime's own probe (including `GLOMMIO_DISABLE_URING_OPS=POLL_ADD_MULTI`).
+fn poll_multi_enabled() -> bool {
+    if std::env::var("GLOMMIO_DISABLE_URING_OPS").is_ok_and(|raw| {
+        raw.split(',')
+            .any(|op| op.trim().eq_ignore_ascii_case("POLL_ADD_MULTI"))
+    }) {
+        return false;
+    }
+    let Ok(efd) = nix::sys::eventfd::EventFd::from_value_and_flags(
+        1,
+        nix::sys::eventfd::EfdFlags::EFD_CLOEXEC,
+    ) else {
+        return false;
+    };
+    let Ok(mut ring) = io_uring::IoUring::new(2) else {
+        return false;
+    };
+    use std::os::unix::io::AsRawFd;
+    let entry =
+        io_uring::opcode::PollAdd::new(io_uring::types::Fd(efd.as_raw_fd()), libc::POLLIN as u32)
+            .multi(true)
+            .build()
+            .user_data(1);
+    unsafe {
+        if ring.submission().push(&entry).is_err() {
+            return false;
+        }
+    }
+    if ring.submit_and_wait(1).is_err() {
+        return false;
+    }
+    let supported = matches!(
+        ring.completion().next(),
+        Some(cqe) if cqe.result() >= 0 && io_uring::cqueue::more(cqe.flags())
+    );
+    supported
+}
+
 /// Creates a connected loopback TCP stream pair `(server, client)`.
 async fn tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -560,8 +599,9 @@ fn empty_buffer_read_returns_ok_zero_immediately_across_modes() {
 /// Guard for `IORING_POLL_ADD_MULTI` with short reads and immediate peer EOF:
 /// when a peer writes fewer bytes than the read buffer and immediately shuts
 /// down its write half (both synchronously and while the reader is parked on
-/// `rx_known_empty`), `POLLRDHUP` / `POLLHUP` latching ensures the reader
-/// drains the final bytes and then observes `Ok(0)` EOF without hanging.
+/// `rx_known_empty`), short reads never set `rx_known_empty` and `ready_gen`
+/// clears it on `POLLIN | POLLRDHUP`, so the reader drains the final bytes and
+/// then observes `Ok(0)` EOF without hanging.
 #[test]
 fn poll_multi_short_read_followed_by_immediate_eof_never_hangs() {
     use std::net::Shutdown;
@@ -741,21 +781,22 @@ fn poll_multi_abandoned_read_peek_split_unsplit_and_buffered_handoff() {
 }
 
 /// Opening more than `ring_depth` (default 128) sockets with dispatched
-/// persistent `PollMulti`, dropping half mid-wait, and using the rest must
-/// cleanly cancel dropped sources (delivering immediate EOF to every peer of
-/// the dropped half) and never stall or leak `persistent_in_kernel`.
+/// persistent `PollMulti`, dropping 200 mid-wait (400 CQEs > 256-entry CQ ring,
+/// exercising CQ overflow), and using the rest must cleanly cancel dropped
+/// sources (delivering immediate EOF to every peer of the dropped batch) and
+/// never stall or leak `persistent_in_kernel`.
 #[test]
 fn poll_multi_exceeding_ring_depth_cancels_cleanly_on_drop() {
     use std::io::Read;
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
-    let mut dropped_peers = Vec::with_capacity(80);
+    let mut dropped_peers = Vec::with_capacity(200);
     let ex = LocalExecutor::default();
     ex.run(async {
-        let mut pairs = Vec::with_capacity(160);
+        let mut pairs = Vec::with_capacity(260);
         let mut buf = [0u8; 64];
-        for _ in 0..160 {
+        for _ in 0..260 {
             let (std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
             std_rx.set_nonblocking(true).unwrap();
             let mut rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
@@ -764,7 +805,7 @@ fn poll_multi_exceeding_ring_depth_cancels_cleanly_on_drop() {
         }
         glommio::timer::sleep(Duration::from_millis(1)).await;
 
-        for (peer, rx) in pairs.drain(0..80) {
+        for (peer, rx) in pairs.drain(0..200) {
             drop(rx);
             dropped_peers.push(peer);
         }
@@ -793,7 +834,8 @@ fn poll_multi_exceeding_ring_depth_cancels_cleanly_on_drop() {
 /// (`AF_UNIX` `SCM_RIGHTS` control-message boundaries and `TCP` `MSG_OOB`
 /// urgent boundaries). Under `PollMulti`, a short read (`0 < n < buf.len()`)
 /// must NOT mark the socket empty before `EAGAIN` is actually observed, or the
-/// subsequent read would hang forever waiting for a packet that already arrived.
+/// subsequent `poll_once(read)` would park forever waiting for bytes that
+/// already arrived.
 #[test]
 fn poll_multi_short_reads_with_queued_bytes_never_hang() {
     use nix::sys::socket::{send, sendmsg, ControlMessage, MsgFlags};
@@ -815,10 +857,15 @@ fn poll_multi_short_reads_with_queued_bytes_never_hang() {
         u_tx.write_all(b"bbb").await.unwrap();
         glommio::timer::sleep(Duration::from_millis(1)).await;
 
-        u_rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let n1 = u_rx.read(&mut buf).await.unwrap();
+        let n1 = poll_once(u_rx.read(&mut buf))
+            .await
+            .expect("first Unix read must resolve immediately")
+            .unwrap();
         assert_eq!(&buf[..n1], b"aaa");
-        let n2 = u_rx.read(&mut buf).await.unwrap();
+        let n2 = poll_once(u_rx.read(&mut buf))
+            .await
+            .expect("second Unix read after SCM_RIGHTS short read must not park on rx_known_empty")
+            .unwrap();
         assert_eq!(&buf[..n2], b"bbb");
 
         let (mut server, mut client) = tcp_pair().await;
@@ -831,12 +878,12 @@ fn poll_multi_short_reads_with_queued_bytes_never_hang() {
         client.write_all(b"bbb").await.unwrap();
         glommio::timer::sleep(Duration::from_millis(5)).await;
 
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut got = Vec::new();
         while got.len() < 6 {
-            let n = server.read(&mut buf).await.unwrap();
+            let n = poll_once(server.read(&mut buf))
+                .await
+                .expect("TCP read with queued bytes after MSG_OOB must resolve immediately")
+                .unwrap();
             assert!(n > 0);
             got.extend_from_slice(&buf[..n]);
         }
@@ -852,6 +899,9 @@ fn poll_multi_short_reads_with_queued_bytes_never_hang() {
 /// reactor pass.
 #[test]
 fn poll_multi_drop_and_into_accepted_deliver_eof_immediately() {
+    if !poll_multi_enabled() {
+        return;
+    }
     use std::io::{Read, Write};
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
@@ -1004,6 +1054,9 @@ fn poll_multi_to_preallocated_recv_into_handoff() {
 /// `read_timeout` all clear or bypass stale `rx_known_empty` state.
 #[test]
 fn poll_multi_peek_shutdown_and_expired_timeout_with_ready_data() {
+    if !poll_multi_enabled() {
+        return;
+    }
     use std::io::Write;
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;

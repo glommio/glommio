@@ -441,6 +441,14 @@ fn consecutive_sleeps_survive_producer_cas_aba_interleaving() {
 /// P10: two concurrent foreign-wake producers racing an awake drain
 /// (`has_foreign_wakes.swap(false, SeqCst)`) followed by `sleep_unless_woken`
 /// never strand either waker behind a cleared fast-path flag.
+///
+/// Coverage note: shipping `SleepNotifier` uses `crossbeam::channel`, whose
+/// internal atomics are uninstrumented by Loom. `queue_waker_with` inserts a
+/// `#[cfg(loom)] loom::thread::yield_now()` after `waker_sender.send(...)` so
+/// Loom explores preemption between the channel send and
+/// `has_foreign_wakes.swap(true, SeqCst)`. Full C++20/RC11 release-sequence
+/// weak-memory ordering for this exact flag protocol is verified with Loom
+/// atomics in P11 and P12 below.
 #[test]
 fn two_producers_foreign_wakes_fast_path_never_loses_a_wake() {
     loom::model(|| {
@@ -483,6 +491,9 @@ fn two_producers_foreign_wakes_fast_path_never_loses_a_wake() {
         if let Some(p2) = p2 {
             p2.join().unwrap();
         }
+        let _ = notifier.process_foreign_wakes();
+        assert_eq!(c1.woken.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.woken.load(Ordering::SeqCst), 1);
     });
 }
 
@@ -567,6 +578,8 @@ fn blocking_pool_two_workers_has_responses_dekker_never_loses_a_wake() {
         if let Some(w2) = w2 {
             w2.join().unwrap();
         }
+        let _ = flush();
+        assert!(drained1.get() && drained2.get());
     });
 }
 
@@ -642,5 +655,7 @@ fn blocking_pool_consecutive_sleeps_with_has_responses_flag() {
         if let Some(w2) = w2 {
             w2.join().unwrap();
         }
+        let _ = flush();
+        assert!(drained1.get() && drained2.get());
     });
 }

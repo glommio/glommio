@@ -139,7 +139,7 @@ impl LinuxUringDriver {
         processed + self.sys.process_foreign_wakes()
     }
 
-    #[cold]
+    #[inline(never)]
     fn process_shared_channels_slow(&self) -> usize {
         let ready = {
             let mut channels = self.shared_channels.borrow_mut();
@@ -1472,5 +1472,102 @@ mod tests {
         if let Some(id) = t3_id.take() {
             reactor.remove_timer(id);
         }
+    }
+
+    #[test]
+    fn add_shared_channel_waker_panic_on_clone_leaves_no_empty_slot_or_stale_flag() {
+        use std::task::{RawWaker, RawWakerVTable};
+
+        /// Builds a waker whose `clone` always panics.
+        ///
+        /// Soundness: the `RawWaker` carries a null data pointer that none of
+        /// the vtable callbacks ever dereference, and `VTABLE` is `'static`.
+        fn panicking_clone_waker() -> Waker {
+            unsafe fn panic_clone(_: *const ()) -> RawWaker {
+                panic!("waker clone panic");
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(panic_clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let bad_waker = panicking_clone_waker();
+
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let ch_id = 9_999_101;
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reactor.add_shared_channel_waker(ch_id, &bad_waker);
+        }));
+        assert!(res.is_err());
+        assert!(
+            !reactor
+                .shared_channels
+                .borrow()
+                .pending
+                .contains_key(&ch_id),
+            "panicking Waker::clone must not leave an empty SmallVec slot in pending"
+        );
+        assert!(
+            !reactor.has_shared_channel_waiters.get(),
+            "has_shared_channel_waiters must remain false after a panicking clone"
+        );
+    }
+
+    /// Verifies `has_shared_channel_waiters` tracks connecting registrations,
+    /// pending waker inserts and removals, and partial vs full drain passes.
+    #[test]
+    fn shared_channel_waiters_flag_tracks_insert_remove_and_drain_transitions() {
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let ch_connect = 9_999_102;
+        let ch_tmp = 9_999_103;
+
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        let connected = Rc::new(Cell::new(false));
+        let peer_connected: Rc<dyn Fn() -> bool> = {
+            let connected = Rc::clone(&connected);
+            Rc::new(move || connected.get())
+        };
+        reactor.wait_for_shared_channel_peer(ch_connect, &peer_connected, Waker::noop());
+        assert!(reactor.has_shared_channel_waiters.get());
+        reactor.stop_waiting_for_shared_channel_peer(ch_connect);
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        reactor.add_shared_channel_waker(ch_tmp, Waker::noop());
+        assert!(reactor.has_shared_channel_waiters.get());
+        reactor.unregister_shared_channel(ch_tmp);
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        let ready_flag = Rc::new(Cell::new(true));
+        let not_ready_flag = Rc::new(Cell::new(false));
+        let ch_pending = reactor.register_shared_channel({
+            let ready_flag = Rc::clone(&ready_flag);
+            Box::new(move || usize::from(ready_flag.get()))
+        });
+        let ch_pending_not_ready = reactor.register_shared_channel({
+            let not_ready_flag = Rc::clone(&not_ready_flag);
+            Box::new(move || usize::from(not_ready_flag.get()))
+        });
+        reactor.add_shared_channel_waker(ch_pending, Waker::noop());
+        reactor.add_shared_channel_waker(ch_pending_not_ready, Waker::noop());
+        assert!(reactor.has_shared_channel_waiters.get());
+
+        assert_eq!(reactor.process_shared_channels(), 1);
+        assert!(
+            reactor.has_shared_channel_waiters.get(),
+            "flag must stay true while ch_pending_not_ready still waits"
+        );
+
+        not_ready_flag.set(true);
+        assert_eq!(reactor.process_shared_channels(), 1);
+        assert!(
+            !reactor.has_shared_channel_waiters.get(),
+            "flag must clear once all pending channels have been drained"
+        );
+
+        reactor.unregister_shared_channel(ch_pending);
+        reactor.unregister_shared_channel(ch_pending_not_ready);
     }
 }

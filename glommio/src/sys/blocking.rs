@@ -298,6 +298,11 @@ impl BlockingThreadPool {
     /// Neither the table nor the source is borrowed while its waiters are
     /// woken, so a waker that polls its future on the spot can read the
     /// result.
+    ///
+    /// Note on Dekker ordering: this fast-path `load(Ordering::Acquire)` is
+    /// Dekker-sound only because [`SleepNotifier::sleep_unless_woken`] stores
+    /// `should_notify = true` followed by `fence(Ordering::SeqCst)` before
+    /// invoking `flush()`.
     #[inline]
     pub(super) fn flush(&self) -> usize {
         if !self.has_responses.load(Ordering::Acquire) {
@@ -306,7 +311,7 @@ impl BlockingThreadPool {
         self.flush_slow()
     }
 
-    #[cold]
+    #[inline(never)]
     fn flush_slow(&self) -> usize {
         self.has_responses.swap(false, Ordering::SeqCst);
         let _restore_on_unwind = scopeguard::guard_on_unwind((), |()| {
@@ -447,5 +452,81 @@ mod tests {
             assert!(pool.flush() >= 1);
             assert!(done.get(), "the woken waiter did not get to push again");
         }
+    }
+
+    /// If unwinding escapes `flush_slow` while responses remain in `self.rx`,
+    /// the unwind guard must restore `has_responses` so the next `flush()`
+    /// drains them instead of stranding them behind a cleared flag.
+    #[test]
+    fn flush_slow_restores_flag_on_unwind_with_remaining_responses() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{RawWaker, RawWakerVTable, Wake, Waker};
+
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("unwind past wake! in flush_slow");
+            }
+        }
+
+        /// Builds a waker whose `wake` panics with `PanicOnDrop` so `wake!`
+        /// catches the panic and drops the payload outside `catch_unwind`,
+        /// unwinding through `flush_slow`.
+        ///
+        /// Soundness: the `RawWaker` carries a null data pointer that none of
+        /// the vtable callbacks ever dereference, and `VTABLE` is `'static`.
+        fn unwinding_waker() -> Waker {
+            unsafe fn clone(p: *const ()) -> RawWaker {
+                RawWaker::new(p, &VTABLE)
+            }
+            unsafe fn wake(_: *const ()) {
+                std::panic::panic_any(PanicOnDrop);
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pool = pool();
+        let src1 = source();
+        let src2 = source();
+        src1.add_waiter_single(&unwinding_waker());
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        src2.add_waiter_single(&Waker::from(counter.clone()));
+
+        futures_lite::future::block_on(
+            pool.push(BlockingThreadOp::Fn(Box::new(|| {})), src1.inner.clone()),
+        );
+        futures_lite::future::block_on(
+            pool.push(BlockingThreadOp::Fn(Box::new(|| {})), src2.inner.clone()),
+        );
+
+        let start = Instant::now();
+        while pool.rx.len() < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "responses missing"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.flush()));
+        assert!(
+            res.is_err(),
+            "expected unwind past wake! from first response"
+        );
+        assert!(
+            pool.has_responses.load(Ordering::Acquire),
+            "unwind guard must restore has_responses when rx is still non-empty"
+        );
+        assert_eq!(pool.flush(), 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
     }
 }

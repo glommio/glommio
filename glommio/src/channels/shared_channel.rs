@@ -391,11 +391,6 @@ impl<T: Send + Sized> ConnectedSender<T> {
     }
 
     /// Close the sender.
-    ///
-    /// Wakes other tasks `awaiting` the same sender, letting them know the
-    /// sender is closed; we don't `unregister_shared_channel` here because
-    /// another task could still be `await`ing this sender, in which case we
-    /// need to be able to `wake` it.
     #[allow(no_comments_allowed)]
     pub fn close(&self) {
         if !self.state.buffer.disconnect() {

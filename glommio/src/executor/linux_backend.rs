@@ -191,7 +191,7 @@ impl ExecutorBackend for LinuxBackend {
 
     #[inline(always)]
     fn prepare_round_iteration(&self) {
-        self.reactor.install_eventfd();
+        self.reactor.install_eventfd_if_latency();
     }
 
     fn react(

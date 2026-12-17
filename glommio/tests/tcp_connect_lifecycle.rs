@@ -1535,6 +1535,15 @@ rusty_fork_test! {
                 });
 
                 let baseline_threads = count_os_threads();
+                // Warm up the one-time lazy socket ring before taking the FD
+                // baseline so the check below stays strict and cannot mask a
+                // 1-FD DNS leak.
+                {
+                    let (_warm_tx, mut warm_rx) = UnixStream::pair().unwrap();
+                    let mut byte = [0u8; 1];
+                    assert!(poll_once(warm_rx.read(&mut byte)).await.is_none());
+                    Timer::new(Duration::from_millis(1)).await;
+                }
                 let baseline_fds = count_open_fds();
 
                 let warmed_udp: Vec<SocketAddr> =
@@ -1543,6 +1552,16 @@ rusty_fork_test! {
                 let warmed_tcp: Vec<SocketAddr> =
                     lookup_host("tcp-warm.test:80").await.unwrap().collect();
                 assert_eq!(warmed_tcp, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+                Timer::new(Duration::from_millis(10)).await;
+                let warm_deadline = Instant::now() + Duration::from_secs(1);
+                while count_open_fds() > baseline_fds && Instant::now() < warm_deadline {
+                    Timer::new(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    count_open_fds(),
+                    baseline_fds,
+                    "warm-up leaked FDs (baseline {baseline_fds})"
+                );
 
                 hold_queries.set(true);
 

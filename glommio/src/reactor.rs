@@ -588,6 +588,20 @@ impl Reactor {
         source
     }
 
+    pub(crate) fn poll_read_multi(&self, fd: RawFd) -> Option<Source> {
+        if !self.sys.supports_poll_multi() {
+            return None;
+        }
+        let source = self.new_source(fd, SourceType::PollMulti(sys::PollMultiState::new()), None);
+        let mask = ((common_flags() | read_flags()).bits() as u32) | (libc::POLLRDHUP as u32);
+        self.sys.poll_ready_multi(&source, mask);
+        Some(source)
+    }
+
+    pub(crate) fn flush_cancellations_for(&self, queue: &sys::ReactorQueue) -> bool {
+        self.sys.flush_cancellations_for(queue)
+    }
+
     pub(crate) fn poll_write_ready(&self, fd: RawFd) -> Source {
         let source = self.new_source(fd, SourceType::PollAdd, None);
         self.sys

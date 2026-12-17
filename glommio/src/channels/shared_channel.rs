@@ -390,15 +390,14 @@ impl<T: Send + Sized> ConnectedSender<T> {
 
     /// Close the sender
     pub fn close(&self) {
-        if !self.state.buffer.disconnect() {
-            if let Some(r) = self.reactor.upgrade() {
-                self.notifier.notify(false);
-                // wake other tasks `awaiting` the same sender letting them know sender is
-                // closed; we don't `unregister_shared_channel` here because
-                // another task could still be `await`ing this sender, in which
-                // case we need to be able to `wake` it
-                r.process_shared_channels_by_id(self.id);
-            }
+        if self.state.buffer.disconnect() {
+            return;
+        }
+
+        self.notifier.notify(false);
+
+        if let Some(r) = self.reactor.upgrade() {
+            r.process_shared_channels_by_id(self.id);
         }
     }
 }
@@ -634,11 +633,10 @@ impl<T: Send + Sized> Drop for SharedReceiver<T> {
 
 impl<T: Send + Sized> Drop for ConnectedReceiver<T> {
     fn drop(&mut self) {
-        let already_disconnected = self.state.buffer.disconnect();
+        if !self.state.buffer.disconnect() {
+            self.notifier.notify(false);
+        }
         if let Some(r) = self.reactor.upgrade() {
-            if !already_disconnected {
-                self.notifier.notify(false);
-            }
             r.unregister_shared_channel(self.id);
         }
     }
@@ -648,11 +646,10 @@ impl<T: Send + Sized> Drop for ConnectedSender<T> {
     /// Unregisters even after [`close`](Self::close), which keeps the
     /// registration for tasks still waiting on this sender.
     fn drop(&mut self) {
-        let already_disconnected = self.state.buffer.disconnect();
+        if !self.state.buffer.disconnect() {
+            self.notifier.notify(false);
+        }
         if let Some(r) = self.reactor.upgrade() {
-            if !already_disconnected {
-                self.notifier.notify(false);
-            }
             r.unregister_shared_channel(self.id);
         }
     }
@@ -1658,5 +1655,302 @@ mod test {
     #[should_panic(expected = "spsc_queue capacity overflow")]
     fn new_bounded_panics_on_capacity_overflow() {
         let _ = new_bounded::<u8>(usize::MAX);
+    }
+
+    const POST_DROP_DEADLINE: Duration = Duration::from_secs(2);
+    const POST_DROP_SETTLE: Duration = Duration::from_millis(80);
+
+    fn zero_spin_executor() -> LocalExecutor {
+        LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .make()
+            .unwrap()
+    }
+
+    /// Guards against dropping a `ConnectedSender` after its owning executor
+    /// has already exited leaving a parked remote receiver asleep forever.
+    #[test]
+    fn dropping_a_connected_sender_after_its_executor_wakes_a_parked_receiver() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (peer_connected_tx, peer_connected_rx) = mpsc::channel::<()>();
+        let (ex1_dropped_tx, ex1_dropped_rx) = mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+
+        let peer = LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .spawn(move || async move {
+                let rx = rx.connect().await;
+                peer_connected_tx.send(()).unwrap();
+                ex1_dropped_rx.recv().unwrap();
+                let mut recv = Box::pin(rx.recv());
+                assert!(futures_lite::future::poll_once(recv.as_mut())
+                    .await
+                    .is_none());
+                parked_tx.send(()).unwrap();
+                let started = std::time::Instant::now();
+                let received =
+                    crate::timer::timeout(POST_DROP_DEADLINE, async { Ok(recv.await) }).await;
+                (received, started.elapsed())
+            })
+            .unwrap();
+
+        let ex1 = zero_spin_executor();
+        let tx = ex1.run(async move { tx.connect().await });
+        peer_connected_rx.recv().unwrap();
+        drop(ex1);
+        ex1_dropped_tx.send(()).unwrap();
+
+        parked_rx.recv().unwrap();
+        std::thread::sleep(POST_DROP_SETTLE);
+        drop(tx);
+
+        let (received, took) = peer.join().unwrap();
+        assert!(
+            matches!(received, Ok(None)),
+            "the parked receiver did not observe EOF: {received:?}"
+        );
+        assert!(
+            took < POST_DROP_DEADLINE / 2,
+            "the parked receiver waited {took:?} after sender drop"
+        );
+    }
+
+    /// Guards against `ConnectedSender::close` skipping the remote peer wakeup
+    /// when the sender's local executor has already dropped, while verifying
+    /// wakeup happens before `tx` itself drops and repeated `close()` is safe.
+    #[test]
+    fn closing_a_connected_sender_after_its_executor_wakes_a_parked_receiver() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (peer_connected_tx, peer_connected_rx) = mpsc::channel::<()>();
+        let (ex1_dropped_tx, ex1_dropped_rx) = mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let peer = LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .spawn(move || async move {
+                let rx = rx.connect().await;
+                peer_connected_tx.send(()).unwrap();
+                ex1_dropped_rx.recv().unwrap();
+                let (received, took) = {
+                    let mut recv = Box::pin(rx.recv());
+                    assert!(futures_lite::future::poll_once(recv.as_mut())
+                        .await
+                        .is_none());
+                    parked_tx.send(()).unwrap();
+                    let started = std::time::Instant::now();
+                    let received =
+                        crate::timer::timeout(POST_DROP_DEADLINE, async { Ok(recv.await) }).await;
+                    (received, started.elapsed())
+                };
+                done_tx.send((received, took)).unwrap();
+                let _ = release_rx.recv();
+                drop(rx);
+            })
+            .unwrap();
+
+        let ex1 = zero_spin_executor();
+        let tx = ex1.run(async move { tx.connect().await });
+        peer_connected_rx.recv().unwrap();
+        drop(ex1);
+        ex1_dropped_tx.send(()).unwrap();
+
+        parked_rx.recv().unwrap();
+        std::thread::sleep(POST_DROP_SETTLE);
+        tx.close();
+
+        let (received, took) = done_rx.recv().unwrap();
+        tx.close();
+        let after_close = tx.try_send(42);
+        let _ = release_tx.send(());
+        drop(tx);
+        peer.join().unwrap();
+
+        assert!(
+            matches!(received, Ok(None)),
+            "the parked receiver did not observe EOF on close: {received:?}"
+        );
+        assert!(
+            took < POST_DROP_DEADLINE / 2,
+            "the parked receiver waited {took:?} after sender close"
+        );
+        assert!(
+            matches!(
+                after_close,
+                Err(GlommioError::Closed(ResourceType::Channel(42)))
+            ),
+            "expected Closed(Channel(42)) after close, got {after_close:?}"
+        );
+    }
+
+    /// Guards against dropping a `ConnectedReceiver` after its owning executor
+    /// has already exited leaving a remote sender parked on a full channel.
+    #[test]
+    fn dropping_a_connected_receiver_after_its_executor_wakes_a_parked_sender() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (peer_connected_tx, peer_connected_rx) = mpsc::channel::<()>();
+        let (ex1_dropped_tx, ex1_dropped_rx) = mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+
+        let peer = LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .spawn(move || async move {
+                let tx = tx.connect().await;
+                peer_connected_tx.send(()).unwrap();
+                ex1_dropped_rx.recv().unwrap();
+                tx.try_send(1).unwrap();
+                let mut send = Box::pin(tx.send(2));
+                assert!(futures_lite::future::poll_once(send.as_mut())
+                    .await
+                    .is_none());
+                parked_tx.send(()).unwrap();
+                let started = std::time::Instant::now();
+                let sent =
+                    crate::timer::timeout(POST_DROP_DEADLINE, async { Ok(send.await) }).await;
+                (sent, started.elapsed())
+            })
+            .unwrap();
+
+        let ex1 = zero_spin_executor();
+        let rx = ex1.run(async move { rx.connect().await });
+        peer_connected_rx.recv().unwrap();
+        drop(ex1);
+        ex1_dropped_tx.send(()).unwrap();
+
+        parked_rx.recv().unwrap();
+        std::thread::sleep(POST_DROP_SETTLE);
+        drop(rx);
+
+        let (sent, took) = peer.join().unwrap();
+        assert!(
+            matches!(
+                sent,
+                Ok(Err(GlommioError::Closed(ResourceType::Channel(2))))
+            ),
+            "expected Closed(Channel(2)) after receiver drop, got {sent:?}"
+        );
+        assert!(
+            took < POST_DROP_DEADLINE / 2,
+            "the parked sender waited {took:?} after receiver drop"
+        );
+    }
+
+    /// Guards against `close()` or `drop()` panicking or hanging when both the
+    /// local executor and the remote peer (either connected or never connected)
+    /// are already gone.
+    #[test]
+    fn closing_or_dropping_a_connected_half_after_peer_executor_exits_does_not_panic() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (connected_tx, connected_rx) = mpsc::channel::<()>();
+        let peer = LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .spawn(move || async move {
+                let rx = rx.connect().await;
+                connected_rx.recv().unwrap();
+                drop(rx);
+            })
+            .unwrap();
+        let ex1 = zero_spin_executor();
+        let tx = ex1.run(async move { tx.connect().await });
+        connected_tx.send(()).unwrap();
+        peer.join().unwrap();
+        drop(ex1);
+        tx.close();
+        tx.close();
+        assert!(matches!(
+            tx.try_send(7),
+            Err(GlommioError::Closed(ResourceType::Channel(7)))
+        ));
+        drop(tx);
+
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (connected_tx, connected_rx) = mpsc::channel::<()>();
+        let peer = LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .spawn(move || async move {
+                let tx = tx.connect().await;
+                connected_rx.recv().unwrap();
+                drop(tx);
+            })
+            .unwrap();
+        let ex2 = zero_spin_executor();
+        let rx = ex2.run(async move { rx.connect().await });
+        connected_tx.send(()).unwrap();
+        peer.join().unwrap();
+        drop(ex2);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+        drop(rx);
+
+        let (tx, rx) = new_bounded::<u32>(1);
+        drop(rx);
+        let ex1 = zero_spin_executor();
+        let tx = ex1.run(async move { tx.connect().await });
+        drop(ex1);
+        tx.close();
+        assert!(matches!(
+            tx.try_send(8),
+            Err(GlommioError::Closed(ResourceType::Channel(8)))
+        ));
+        drop(tx);
+
+        let (tx, rx) = new_bounded::<u32>(1);
+        drop(tx);
+        let ex2 = zero_spin_executor();
+        let rx = ex2.run(async move { rx.connect().await });
+        drop(ex2);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+        drop(rx);
+    }
+
+    /// Guards against a post-executor-drop `try_send` item being lost or
+    /// stranding the remote receiver when immediately followed by `close()`
+    /// and `drop()`.
+    #[test]
+    fn post_executor_drop_try_send_then_close_delivers_item_before_eof() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (peer_connected_tx, peer_connected_rx) = mpsc::channel::<()>();
+        let (ex1_dropped_tx, ex1_dropped_rx) = mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+        let peer = LocalExecutorBuilder::default()
+            .spin_before_park(Duration::ZERO)
+            .spawn(move || async move {
+                let rx = rx.connect().await;
+                peer_connected_tx.send(()).unwrap();
+                ex1_dropped_rx.recv().unwrap();
+                let mut first_recv = Box::pin(rx.recv());
+                assert!(futures_lite::future::poll_once(first_recv.as_mut())
+                    .await
+                    .is_none());
+                parked_tx.send(()).unwrap();
+                let started = std::time::Instant::now();
+                let out = crate::timer::timeout(POST_DROP_DEADLINE, async {
+                    let first = first_recv.await;
+                    let second = rx.recv().await;
+                    Ok((first, second))
+                })
+                .await;
+                (out, started.elapsed())
+            })
+            .unwrap();
+        let ex1 = zero_spin_executor();
+        let tx = ex1.run(async move { tx.connect().await });
+        peer_connected_rx.recv().unwrap();
+        drop(ex1);
+        ex1_dropped_tx.send(()).unwrap();
+        parked_rx.recv().unwrap();
+        std::thread::sleep(POST_DROP_SETTLE);
+        tx.try_send(99).unwrap();
+        tx.close();
+        drop(tx);
+        let (out, took) = peer.join().unwrap();
+        assert!(
+            matches!(out, Ok((Some(99), None))),
+            "expected (Some(99), None) after post-drop try_send + close, got {out:?}"
+        );
+        assert!(
+            took < POST_DROP_DEADLINE / 2,
+            "the parked receiver waited {took:?} after post-drop try_send + close"
+        );
     }
 }

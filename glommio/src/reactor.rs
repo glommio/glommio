@@ -5,10 +5,8 @@
 //!
 //!
 
-#[cfg(test)]
-use std::cell::Cell;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{btree_map::Entry, BTreeMap},
     fmt,
     future::Future,
@@ -148,7 +146,7 @@ impl ReactorDriver for LinuxUringDriver {
 
     #[inline(always)]
     fn need_preempt(&self) -> bool {
-        !self.preempt_status.is_empty()
+        !self.preempt_status.is_empty() || self.sys.check_lazy_preempt()
     }
 
     #[inline]
@@ -234,11 +232,13 @@ impl ReactorDriver for LinuxUringDriver {
 /// events.
 ///
 /// Embeds [`CoreReactor<LinuxUringDriver>`] inline so timers hold a single
-/// `Weak<Reactor>` and [`Self::need_preempt`] stays a single atomic load
-/// without extra indirection.
+/// `Weak<Reactor>` and [`Self::need_preempt`] stays an inline CQ-ring check
+/// without extra indirection once any lazy preemption deadline is promoted or
+/// cleared.
 pub(crate) struct Reactor {
     core: CoreReactor<LinuxUringDriver>,
     record_io_latencies: bool,
+    has_latency_queues: Cell<bool>,
 }
 
 impl Deref for Reactor {
@@ -289,11 +289,16 @@ impl Reactor {
         Ok(Reactor {
             core: CoreReactor::new(driver),
             record_io_latencies,
+            has_latency_queues: Cell::new(false),
         })
     }
 
     /// Says whether any `Latency::Matters` queue exists.
     pub(crate) fn inform_latency_queues(&self, exist: bool) {
+        self.has_latency_queues.set(exist);
+        if exist {
+            self.sys.install_eventfd();
+        }
         self.core.inform_latency_queues(exist);
     }
 
@@ -319,8 +324,11 @@ impl Reactor {
         self.core.need_preempt()
     }
 
-    pub(crate) fn install_eventfd(&self) {
-        self.sys.install_eventfd();
+    #[inline(always)]
+    pub(crate) fn install_eventfd_if_latency(&self) {
+        if self.has_latency_queues.get() {
+            self.sys.install_eventfd();
+        }
     }
 
     pub(crate) fn id(&self) -> usize {

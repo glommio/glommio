@@ -16,7 +16,7 @@ use std::{
     io,
     ops::Range,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd, OwnedFd},
         unix::io::RawFd,
     },
     panic,
@@ -388,18 +388,21 @@ const POLL_MULTI_SUPPORTED: u8 = 2;
 
 static POLL_MULTI_SUPPORT: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(POLL_MULTI_UNKNOWN);
-static POLL_MULTI_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static POLL_MULTI_PROBE_LOCK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// Probes once per process whether this kernel accepts `IORING_POLL_ADD_MULTI`
 /// (Linux 5.13+), avoiding lazy creation of an unused fourth `socket_ring` on
 /// older kernels (5.8–5.12).
 ///
-/// Transient setup failures (`EMFILE`, `ENFILE`, `ENOMEM`) return `false`
+/// Transient setup failures (`EMFILE`, `ENFILE`, `ENOMEM`) back off briefly
 /// without caching a permanent verdict so a later call can retry once pressure
-/// clears. Concurrent first callers serialize on `POLL_MULTI_PROBE_LOCK` so
-/// N executors do not create N simultaneous probe rings.
+/// clears without hammering the kernel on every read. Concurrent first callers
+/// serialize on `POLL_MULTI_PROBE_LOCK` so N executors do not create N
+/// simultaneous probe rings.
 fn supports_poll_multi() -> bool {
     use std::sync::atomic::Ordering;
+
+    const TRANSIENT_BACKOFF: Duration = Duration::from_secs(1);
 
     match POLL_MULTI_SUPPORT.load(Ordering::Acquire) {
         POLL_MULTI_SUPPORTED => return true,
@@ -407,13 +410,16 @@ fn supports_poll_multi() -> bool {
         _ => {}
     }
 
-    let _guard = POLL_MULTI_PROBE_LOCK
+    let mut retry_after = POLL_MULTI_PROBE_LOCK
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     match POLL_MULTI_SUPPORT.load(Ordering::Acquire) {
         POLL_MULTI_SUPPORTED => return true,
         POLL_MULTI_UNSUPPORTED => return false,
         _ => {}
+    }
+    if retry_after.is_some_and(|until| Instant::now() < until) {
+        return false;
     }
 
     if disabled_by_environment()
@@ -424,11 +430,13 @@ fn supports_poll_multi() -> bool {
         return false;
     }
 
-    let Ok(efd) = sys::create_eventfd() else {
+    let Ok(efd) = nix::sys::eventfd::EventFd::from_value_and_flags(
+        1,
+        nix::sys::eventfd::EfdFlags::EFD_CLOEXEC,
+    ) else {
+        *retry_after = Some(Instant::now() + TRANSIENT_BACKOFF);
         return false;
     };
-    let efd = unsafe { OwnedFd::from_raw_fd(efd) };
-    sys::write_eventfd(efd.as_raw_fd());
 
     let mut ring = match IoUring::new(2) {
         Ok(ring) => ring,
@@ -438,6 +446,7 @@ fn supports_poll_multi() -> bool {
                 Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
             ) =>
         {
+            *retry_after = Some(Instant::now() + TRANSIENT_BACKOFF);
             return false;
         }
         Err(_) => {
@@ -450,23 +459,39 @@ fn supports_poll_multi() -> bool {
         .multi(true)
         .build()
         .user_data(1);
+    // SAFETY: `PollAdd` references no user-space buffers, `ring` is local and
+    // exclusively owned, and `ring` is dropped before `efd` closes.
     unsafe {
         if ring.submission().push(&entry).is_err() {
+            drop(ring);
+            *retry_after = Some(Instant::now() + TRANSIENT_BACKOFF);
             return false;
         }
     }
     loop {
-        match ring.submit_and_wait(1) {
+        match ring.submit() {
             Ok(_) => break,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
+            Err(_) => {
+                drop(ring);
+                *retry_after = Some(Instant::now() + TRANSIENT_BACKOFF);
+                return false;
+            }
         }
     }
-    let supported = match ring.completion().next() {
+    let cqe = ring.completion().next();
+    let supported = match cqe {
         Some(cqe) if cqe.result() >= 0 && cqueue::more(cqe.flags()) => true,
         Some(cqe) if cqe.result() >= 0 || cqe.result() == -libc::EINVAL => false,
-        _ => return false,
+        _ => {
+            drop(ring);
+            *retry_after = Some(Instant::now() + TRANSIENT_BACKOFF);
+            return false;
+        }
     };
+    drop(ring);
+    drop(efd);
+    *retry_after = None;
     POLL_MULTI_SUPPORT.store(
         if supported {
             POLL_MULTI_SUPPORTED
@@ -1080,13 +1105,13 @@ fn submit_event_chain(
     Some(false)
 }
 
-/// What one completion did: whether it woke anyone, whether it was the
-/// source's last (which retires the source and frees its ring slot), whether
-/// the retired source was a persistent multishot poll, and whether a multishot
-/// receive whose waiting reader was woken needs a deferred throttle recheck at
-/// the start of the next socket-ring pass.
+/// What one completion did: the waiters to wake (deferred when reaping inside
+/// `Drop`), whether it was the source's last (which retires the source and
+/// frees its ring slot), whether the retired source was a persistent multishot
+/// poll, and whether a multishot receive whose waiting reader was woken needs a
+/// deferred throttle recheck at the start of the next socket-ring pass.
 struct Processed {
-    woke: bool,
+    waiters: super::TakenWaiters,
     retired: bool,
     was_poll_multi: bool,
     deferred_throttle: Option<SourceId>,
@@ -1198,7 +1223,7 @@ where
     if let Some(value) = cqe {
         if value.user_data() == 0 {
             return Some(Processed {
-                woke: false,
+                waiters: super::TakenWaiters::None,
                 retired: true,
                 was_poll_multi: false,
                 deferred_throttle: None,
@@ -1209,7 +1234,7 @@ where
                 .borrow_mut()
                 .remove_link_timeout(value.user_data());
             return Some(Processed {
-                woke: false,
+                waiters: super::TakenWaiters::None,
                 retired: true,
                 was_poll_multi: false,
                 deferred_throttle: None,
@@ -1229,7 +1254,7 @@ where
                 (deferred, inner.wakers.take_waiters())
             });
             return Some(Processed {
-                woke: super::wake_all(waiters),
+                waiters,
                 retired: false,
                 was_poll_multi: false,
                 deferred_throttle: deferred.then_some(id),
@@ -1251,7 +1276,7 @@ where
             super::source::close_orphaned_fd(result as usize);
         }
 
-        let mut woke = false;
+        let mut waiters = super::TakenWaiters::None;
         if try_process(src.borrow()).is_none() {
             let timed = {
                 let mut inner = src.borrow_mut();
@@ -1274,15 +1299,14 @@ where
                 completion_result(result)
             };
             let res = Some(post_process(src.borrow_mut(), result));
-            let waiters = {
+            waiters = {
                 let mut inner_source = src.borrow_mut();
                 inner_source.wakers.result = res;
                 inner_source.wakers.take_waiters()
             };
-            woke = super::wake_all(waiters);
         }
         return Some(Processed {
-            woke,
+            waiters,
             retired: true,
             was_poll_multi,
             deferred_throttle: None,
@@ -1450,6 +1474,10 @@ impl UringQueueState {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.submissions.is_empty() && self.cancellations.is_empty()
+    }
+
+    pub(crate) fn has_cancellations(&self) -> bool {
+        !self.cancellations.is_empty()
     }
 
     pub(crate) fn cancel_request(&mut self, id: SourceId) {
@@ -1711,7 +1739,7 @@ impl UringCommon for PollRing {
             if processed.retired {
                 self.in_kernel -= 1;
             }
-            processed.woke
+            super::wake_all(processed.waiters)
         })
     }
 
@@ -2174,6 +2202,12 @@ enum SleepableRingKind {
     /// `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG`, then
     /// `COOP_TASKRUN | TASKRUN_FLAG`, then plain.
     Socket,
+    /// Lazy readiness-only socket ring (`PollMulti` without provided buffers):
+    /// `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG` so idle keep-alive sockets
+    /// pay zero `io_uring_enter` syscalls per pass while active arrivals keep
+    /// full `DEFER_TASKRUN` batching. Safe to inspect `IORING_SQ_TASKRUN`
+    /// because provided-buffer `RecvMulti` never runs on a lazy ring.
+    PollSocket,
 }
 
 struct BuiltSleepableRing {
@@ -2238,6 +2272,11 @@ struct SleepableRing {
     /// current turn and whose ceiling must be rechecked once woken tasks have
     /// had a turn to drain.
     deferred_throttle_checks: Vec<SourceId>,
+    /// Waiters harvested when reaping CQEs inside `Drop` to prevent CQ
+    /// overflow during mass stream drops without invoking arbitrary user
+    /// wakers reentrantly. Drained on the next normal completion reap and
+    /// prevents the reactor from sleeping while non-empty.
+    deferred_wakes: Vec<super::TakenWaiters>,
     /// Counts `io_uring_enter` calls made on this ring in test builds so
     /// probes can assert zero-syscall fast paths deterministically.
     #[cfg(test)]
@@ -2273,6 +2312,54 @@ impl SleepableRing {
         }
         let attempts: &[fn(u32) -> io::Result<BuiltSleepableRing>] = match kind {
             SleepableRingKind::Latency | SleepableRingKind::Main => &[
+                |entries| {
+                    Ok(BuiltSleepableRing {
+                        ring: IoUring::builder().setup_single_issuer().build(entries)?,
+                        cooperative: false,
+                        taskrun_flag: false,
+                    })
+                },
+                |entries| {
+                    Ok(BuiltSleepableRing {
+                        ring: IoUring::new(entries)?,
+                        cooperative: false,
+                        taskrun_flag: false,
+                    })
+                },
+            ],
+            SleepableRingKind::PollSocket => &[
+                |entries| {
+                    Ok(BuiltSleepableRing {
+                        ring: IoUring::builder()
+                            .setup_single_issuer()
+                            .setup_defer_taskrun()
+                            .setup_taskrun_flag()
+                            .build(entries)?,
+                        cooperative: true,
+                        taskrun_flag: true,
+                    })
+                },
+                |entries| {
+                    Ok(BuiltSleepableRing {
+                        ring: IoUring::builder()
+                            .setup_single_issuer()
+                            .setup_coop_taskrun()
+                            .setup_taskrun_flag()
+                            .build(entries)?,
+                        cooperative: false,
+                        taskrun_flag: true,
+                    })
+                },
+                |entries| {
+                    Ok(BuiltSleepableRing {
+                        ring: IoUring::builder()
+                            .setup_coop_taskrun()
+                            .setup_taskrun_flag()
+                            .build(entries)?,
+                        cooperative: false,
+                        taskrun_flag: true,
+                    })
+                },
                 |entries| {
                     Ok(BuiltSleepableRing {
                         ring: IoUring::builder().setup_single_issuer().build(entries)?,
@@ -2335,8 +2422,8 @@ impl SleepableRing {
             "COOP_TASKRUN and DEFER_TASKRUN are mutually exclusive with IORING_SETUP_SQPOLL"
         );
         debug_assert!(
-            !(built.cooperative && built.taskrun_flag),
-            "DEFER_TASKRUN rings must never inspect IORING_SQ_TASKRUN"
+            !(kind == SleepableRingKind::Socket && built.cooperative && built.taskrun_flag),
+            "RecvMulti DEFER_TASKRUN rings must never inspect IORING_SQ_TASKRUN"
         );
         Ok(SleepableRing {
             ring: built.ring,
@@ -2355,6 +2442,7 @@ impl SleepableRing {
             persistent_in_kernel: 0,
             throttle_epoch: 1,
             deferred_throttle_checks: Vec::new(),
+            deferred_wakes: Vec::new(),
             #[cfg(test)]
             enter_count: 0,
         })
@@ -2422,6 +2510,7 @@ impl SleepableRing {
             persistent_in_kernel: 0,
             throttle_epoch: 1,
             deferred_throttle_checks: Vec::new(),
+            deferred_wakes: Vec::new(),
             enter_count: 0,
         }))
     }
@@ -2439,7 +2528,7 @@ impl SleepableRing {
     /// Never checks `IORING_SQ_TASKRUN` when [`Self::cooperative`] is true.
     #[inline]
     fn has_pending_taskrun(&mut self) -> bool {
-        if !self.taskrun_flag || self.cooperative {
+        if !self.taskrun_flag {
             return false;
         }
         self.ring.submission().taskrun()
@@ -2475,6 +2564,9 @@ impl SleepableRing {
         if !self.cooperative || self.in_kernel == 0 {
             return Ok(());
         }
+        if self.taskrun_flag && !self.needs_getevents() {
+            return Ok(());
+        }
         self.enter_for_events()
     }
 
@@ -2496,6 +2588,9 @@ impl SleepableRing {
     /// hundred times the readiness path's sleeps and 5% of the kernel's
     /// time.
     fn run_deferred_work_for_pass(&mut self, slice_expired: bool) -> io::Result<()> {
+        if self.taskrun_flag {
+            return self.run_deferred_work();
+        }
         let spent = std::mem::replace(&mut self.inline_enter_spent, false);
         if spent && !slice_expired {
             return Ok(());
@@ -2513,6 +2608,8 @@ impl SleepableRing {
             {
                 self.enter_count += 1;
             }
+            // SAFETY: `to_submit == 0`, `min_complete == 0`, `flags == GETEVENTS`,
+            // and `sig == None`, so the kernel reads no user-space pointers.
             match unsafe {
                 self.ring
                     .submitter()
@@ -2534,11 +2631,111 @@ impl SleepableRing {
     /// deferred, so a reply already in the socket is seen on the first
     /// poll. A second empty poll before the next pass enters nothing.
     fn run_deferred_work_once(&mut self) -> io::Result<()> {
+        if self.taskrun_flag {
+            return self.run_deferred_work();
+        }
         if self.inline_enter_spent || !self.ring.completion().is_empty() {
             return Ok(());
         }
         self.inline_enter_spent = true;
         self.run_deferred_work()
+    }
+
+    /// Drains residual `DEFER_TASKRUN` local task work after submitting
+    /// `submitted` cancellation SQEs so every cancelled multishot request
+    /// releases its kernel `struct file` reference immediately even when
+    /// `io_run_local_work` hits its 20/40 completion cap.
+    fn drain_cooperative_cancel_work(&mut self, submitted: usize, cq_before: usize) {
+        if !self.cooperative || submitted == 0 {
+            return;
+        }
+        if self.taskrun_flag {
+            for _ in 0..64 {
+                if !self.has_pending_taskrun() || self.has_cq_overflow() {
+                    break;
+                }
+                if self.enter_for_events().is_err() {
+                    break;
+                }
+            }
+            return;
+        }
+        let delta = self.waiting_kernel_collection().saturating_sub(cq_before);
+        if (delta < submitted.saturating_mul(2) || delta >= 20) && !self.has_cq_overflow() {
+            for _ in 0..64 {
+                let before = self.waiting_kernel_collection();
+                if self.enter_for_events().is_err() {
+                    break;
+                }
+                let step = self.waiting_kernel_collection().saturating_sub(before);
+                if step == 0 || self.has_cq_overflow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reaps one CQE, either waking its waiters immediately or deferring them
+    /// into [`Self::deferred_wakes`] (safe inside `Drop`).
+    fn consume_one_event_inner(&mut self, defer_wakes: bool) -> Option<bool> {
+        let source_map = self.source_map.clone();
+        let throttle_epoch = self.throttle_epoch;
+        let cqe = self.ring.completion().next();
+        process_one_event(
+            cqe,
+            |source| match source.source_type {
+                SourceType::LinkRings => Some(()),
+                _ => None,
+            },
+            |mut src, res| {
+                record_stats(self, &mut src, &res);
+                if let SourceType::ForeignNotifier(_, installed) = &mut src.source_type {
+                    *installed = false;
+                }
+                res
+            },
+            source_map,
+            throttle_epoch,
+        )
+        .map(|processed| {
+            if processed.retired {
+                self.in_kernel -= 1;
+                if processed.was_poll_multi {
+                    self.persistent_in_kernel = self.persistent_in_kernel.saturating_sub(1);
+                }
+            }
+            if let Some(id) = processed.deferred_throttle {
+                self.deferred_throttle_checks.push(id);
+            }
+            if defer_wakes {
+                if !matches!(processed.waiters, super::TakenWaiters::None) {
+                    self.deferred_wakes.push(processed.waiters);
+                }
+                false
+            } else {
+                super::wake_all(processed.waiters)
+            }
+        })
+    }
+
+    /// Reaps available CQEs and overflow entries without invoking any wakers,
+    /// storing any live waiters in [`Self::deferred_wakes`] for the next
+    /// reactor pass so drop bursts never overflow the CQ and terminate live
+    /// multishot requests.
+    fn consume_completion_queue_defer_wakes(&mut self) -> usize {
+        let mut completed = 0;
+        loop {
+            while self.consume_one_event_inner(true).is_some() {
+                completed += 1;
+            }
+            if !self.has_cq_overflow() {
+                break;
+            }
+            if self.enter_for_events().is_err() || self.waiting_kernel_collection() == 0 {
+                break;
+            }
+        }
+        completed
     }
 
     /// This function prepares a timer that fires unconditionally after a
@@ -2824,6 +3021,7 @@ impl UringCommon for SleepableRing {
             && self.waiting_kernel_collection() == 0
             && !self.needs_getevents()
             && self.deferred_throttle_checks.is_empty()
+            && self.deferred_wakes.is_empty()
     }
 
     fn waiting_kernel_submission(&mut self) -> usize {
@@ -2858,6 +3056,9 @@ impl UringCommon for SleepableRing {
         }
         let x = if self.cooperative || self.needs_getevents() {
             let to_submit = self.ring.submission().len() as u32;
+            // SAFETY: `to_submit` matches the entries already pushed into this
+            // ring's SQ, `min_complete == 0`, `flags == GETEVENTS`, and `sig ==
+            // None`, so no user-space pointer is passed to `io_uring_enter`.
             unsafe {
                 self.ring
                     .submitter()
@@ -2870,9 +3071,18 @@ impl UringCommon for SleepableRing {
         Ok(x)
     }
 
-    /// Reaps all available CQEs and, if `IORING_SQ_CQ_OVERFLOW` is set, keeps
-    /// entering with `GETEVENTS` until `cq_overflow_list` has been drained.
+    /// Reaps all available CQEs (first draining any waiters deferred during
+    /// `Drop`-time overflow prevention) and, if `IORING_SQ_CQ_OVERFLOW` is set,
+    /// keeps entering with `GETEVENTS` until `cq_overflow_list` has been
+    /// drained.
     fn consume_completion_queue(&mut self, woke: &mut usize) -> usize {
+        if !self.deferred_wakes.is_empty() {
+            for waiters in std::mem::take(&mut self.deferred_wakes) {
+                if super::wake_all(waiters) {
+                    *woke += 1;
+                }
+            }
+        }
         let mut completed = 0;
         loop {
             loop {
@@ -2897,37 +3107,51 @@ impl UringCommon for SleepableRing {
 
     /// As above: reap first, then borrow `self` in the post-process closure.
     fn consume_one_event(&mut self) -> Option<bool> {
-        let source_map = self.source_map.clone();
-        let throttle_epoch = self.throttle_epoch;
-        let cqe = self.ring.completion().next();
-        process_one_event(
-            cqe,
-            |source| match source.source_type {
-                SourceType::LinkRings => Some(()),
-                _ => None,
-            },
-            |mut src, res| {
-                record_stats(self, &mut src, &res);
-                if let SourceType::ForeignNotifier(_, installed) = &mut src.source_type {
-                    *installed = false;
-                }
-                res
-            },
-            source_map,
-            throttle_epoch,
-        )
-        .map(|processed| {
-            if processed.retired {
-                self.in_kernel -= 1;
-                if processed.was_poll_multi {
-                    self.persistent_in_kernel = self.persistent_in_kernel.saturating_sub(1);
-                }
+        self.consume_one_event_inner(false)
+    }
+
+    fn flush_cancellations(&mut self, woke: &mut usize) {
+        if self.cooperative {
+            let _ = Reactor::flush_post_consume_cancellations(self, woke);
+            return;
+        }
+        let mut cnt = 0;
+        loop {
+            if self.consume_cancellation_queue().is_ok()
+                && self.submission_queue().borrow().cancellations.is_empty()
+            {
+                break;
             }
-            if let Some(id) = processed.deferred_throttle {
-                self.deferred_throttle_checks.push(id);
+            self.consume_completion_queue(woke);
+            cnt += 1;
+            if cnt > 1_000_000 {
+                panic!(
+                    "failed to flush cancellations for {} ring (cnt={cnt}, waiting={})",
+                    self.name(),
+                    self.waiting_kernel_submission()
+                );
             }
-            processed.woke
-        })
+        }
+        self.consume_completion_queue(woke);
+    }
+
+    fn poll(&mut self, woke: &mut usize) -> io::Result<()> {
+        if self.cooperative {
+            if !self.submission_queue.borrow().cancellations.is_empty() {
+                self.flush_cancellations(woke);
+            }
+        } else {
+            self.consume_cancellation_queue()
+                .or_else(Reactor::busy_ok)
+                .or_else(Reactor::again_ok)
+                .or_else(Reactor::intr_ok)?;
+        }
+        self.consume_submission_queue()
+            .or_else(Reactor::busy_ok)
+            .or_else(Reactor::again_ok)
+            .or_else(Reactor::intr_ok)?;
+        self.consume_completion_queue(woke);
+        Ok(())
     }
 
     fn submit_one_event(&mut self, queue: &mut VecDeque<UringDescriptor>) -> Option<bool> {
@@ -2964,11 +3188,14 @@ pub(crate) struct Reactor {
     /// defers its task work (`SINGLE_ISSUER | DEFER_TASKRUN`), avoiding
     /// per-packet `TIF_NOTIFY_SIGNAL` interrupts while letting arrivals
     /// coalesce in the kernel. Built eagerly when the executor asked for
-    /// receive buffers, or lazily on the first `PollMulti` socket so executors
-    /// that never touch sockets pay zero extra-ring overhead. `Some(None)`
-    /// latches a setup failure so later sockets fall back directly to
-    /// `main_ring` without retrying `io_uring_setup`.
-    socket_ring: OnceCell<Option<SocketRingSlot>>,
+    /// receive buffers, or lazily on the first `PollMulti` socket (with
+    /// `TASKRUN_FLAG` so idle keep-alive sockets pay zero enters per pass).
+    socket_ring: OnceCell<SocketRingSlot>,
+    /// Latched on permanent (non-transient) lazy `socket_ring` setup failure so
+    /// later sockets fall back directly to `main_ring` without retrying
+    /// `io_uring_setup`. Transient `EMFILE`/`ENFILE`/`ENOMEM` errors leave this
+    /// false so later sockets can retry once pressure clears.
+    socket_ring_disabled: Cell<bool>,
     /// Shared DMA buffer allocator retained so [`Self::ensure_socket_ring`] can
     /// lazily initialize [`Self::socket_ring`].
     allocator: Rc<UringBufferAllocator>,
@@ -3025,9 +3252,6 @@ pub(crate) struct Reactor {
 
     rings_depth: usize,
 
-    /// Set once the kernel has rejected `IORING_POLL_ADD_MULTI` (before 5.13),
-    /// falling back to oneshot `POLL_ADD`.
-    poll_multi_refused: Cell<bool>,
     /// Set once the kernel has rejected the multishot receive flag.
     recv_multi_refused: Cell<bool>,
     /// Set once the kernel has rejected the bundle flag (before 6.10), after
@@ -3312,11 +3536,11 @@ impl Reactor {
         if let Some(mut ring) = socket_ring {
             let queue = ring.submission_queue();
             let provided_buffers = ring.provided_buffers.clone();
-            let _ = socket_ring_cell.set(Some(SocketRingSlot {
+            let _ = socket_ring_cell.set(SocketRingSlot {
                 ring: RefCell::new(ring),
                 queue,
                 provided_buffers,
-            }));
+            });
         }
 
         Ok(Reactor {
@@ -3325,6 +3549,7 @@ impl Reactor {
             latency_ring: RefCell::new(latency_ring),
             poll_ring: RefCell::new(poll_ring),
             socket_ring: socket_ring_cell,
+            socket_ring_disabled: Cell::new(false),
             allocator,
             latency_preemption_timeout_src: Cell::new(None),
             latency_preemption_armed_for: Cell::new(None),
@@ -3342,7 +3567,6 @@ impl Reactor {
             eventfd_src,
             source_map,
             rings_depth: ring_depth,
-            poll_multi_refused: Cell::new(false),
             recv_multi_refused: Cell::new(false),
             bundle_refused: Cell::new(false),
             recv_buffers_exhausted: Cell::new(0),
@@ -3372,9 +3596,7 @@ impl Reactor {
     /// Returns the initialized socket ring, if one exists.
     #[inline]
     fn socket_ring(&self) -> Option<&RefCell<SleepableRing>> {
-        self.socket_ring
-            .get()
-            .and_then(|slot| slot.as_ref().map(|slot| &slot.ring))
+        self.socket_ring.get().map(|slot| &slot.ring)
     }
 
     /// The ring of receive buffers multishot sources draw from, when the
@@ -3389,36 +3611,53 @@ impl Reactor {
         }
         self.socket_ring
             .get()
-            .and_then(|slot| slot.as_ref())
             .and_then(|slot| slot.provided_buffers.clone())
     }
 
-    /// Returns the `DEFER_TASKRUN` socket ring's submission queue, initializing
-    /// the ring lazily on first `PollMulti` socket use and latching setup
-    /// failures (`None`) so later sockets fall back directly to `main_ring`
-    /// without retrying `io_uring_setup`. Does not borrow `RefCell<SleepableRing>`,
-    /// so inline completion wakers can re-arm `PollMulti` without reentrancy
-    /// panics.
+    /// Returns the socket ring's submission queue, initializing a
+    /// `DEFER_TASKRUN | TASKRUN_FLAG` readiness ring lazily on first
+    /// `PollMulti` socket use. Permanent setup failures latch
+    /// [`Self::socket_ring_disabled`] so later sockets fall back directly to
+    /// `main_ring`, while transient `EMFILE`/`ENFILE`/`ENOMEM` errors fall back
+    /// for this socket only so later sockets can retry once pressure clears.
+    /// Does not borrow `RefCell<SleepableRing>`, so inline completion wakers
+    /// can re-arm `PollMulti` without reentrancy panics.
     fn ensure_socket_ring_queue(&self) -> Option<ReactorQueue> {
-        let slot = self.socket_ring.get_or_init(|| {
-            SleepableRing::new(
-                self.rings_depth,
-                "socket",
-                self.allocator.clone(),
-                self.source_map.clone(),
-                SleepableRingKind::Socket,
-            )
-            .ok()
-            .map(|mut ring| {
+        if let Some(slot) = self.socket_ring.get() {
+            return Some(Rc::clone(&slot.queue));
+        }
+        if self.socket_ring_disabled.get() {
+            return None;
+        }
+        match SleepableRing::new(
+            self.rings_depth,
+            "socket",
+            self.allocator.clone(),
+            self.source_map.clone(),
+            SleepableRingKind::PollSocket,
+        ) {
+            Ok(mut ring) => {
                 let queue = ring.submission_queue();
-                SocketRingSlot {
+                let _ = self.socket_ring.set(SocketRingSlot {
                     ring: RefCell::new(ring),
-                    queue,
+                    queue: Rc::clone(&queue),
                     provided_buffers: None,
-                }
-            })
-        });
-        slot.as_ref().map(|slot| Rc::clone(&slot.queue))
+                });
+                Some(queue)
+            }
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+                ) =>
+            {
+                None
+            }
+            Err(_) => {
+                self.socket_ring_disabled.set(true);
+                None
+            }
+        }
     }
 
     /// Remembers that this kernel answered a multishot receive with EINVAL,
@@ -3463,27 +3702,35 @@ impl Reactor {
         let Ok(mut ring) = ring.try_borrow_mut() else {
             return Ok(0);
         };
-        ring.consume_cancellation_queue()
-            .or_else(Reactor::busy_ok)
-            .or_else(Reactor::again_ok)
-            .or_else(Reactor::intr_ok)?;
+        let mut consumed = 0;
+        if !ring.submission_queue().borrow().cancellations.is_empty() {
+            if ring.cooperative {
+                consumed += Self::flush_post_consume_cancellations(&mut ring, &mut woke);
+            } else {
+                ring.consume_cancellation_queue()
+                    .or_else(Reactor::busy_ok)
+                    .or_else(Reactor::again_ok)
+                    .or_else(Reactor::intr_ok)?;
+            }
+        }
         let submitted = ring
             .consume_submission_queue()
             .or_else(Reactor::busy_ok)
             .or_else(Reactor::again_ok)
             .or_else(Reactor::intr_ok)?;
-        if submitted > 0 && ring.cooperative {
+        if submitted > 0 && ring.cooperative && !ring.taskrun_flag {
             ring.inline_enter_spent = true;
         }
         ring.run_deferred_work_once()?;
         ring.flush_pending_taskrun()?;
-        let consumed = ring.consume_completion_queue(&mut woke);
+        consumed += ring.consume_completion_queue(&mut woke);
         if consumed > 0 {
             ring.inline_enter_spent = false;
         }
         if !ring.submission_queue().borrow().cancellations.is_empty() {
             let reaped = Self::flush_post_consume_cancellations(&mut ring, &mut woke);
             if reaped > 0 {
+                consumed += reaped;
                 ring.inline_enter_spent = false;
             }
         }
@@ -3495,12 +3742,19 @@ impl Reactor {
     /// `io_run_local_work` completion cap (20/40 when `min_complete == 0`).
     const DEFER_CANCEL_CHUNK: usize = 16;
 
-    /// Submits queued `AsyncCancel` SQEs on `ring` without reaping CQEs (safe
-    /// inside `Drop`), chunking `DEFER_TASKRUN` batches below Linux's
-    /// `io_run_local_work` cap, retrying `EINTR`, and draining residual local
-    /// work so every cancelled `PollMulti` releases `req->file` immediately.
+    /// Submits queued `AsyncCancel` SQEs on `ring` safely inside `Drop` (never
+    /// invoking wakers), chunking `DEFER_TASKRUN` batches below Linux's
+    /// `io_run_local_work` cap, retrying `EINTR`, draining residual local work,
+    /// and reaping CQEs with deferred wakers once the CQ reaches half capacity
+    /// so mass drops never overflow the CQ and terminate live multishot
+    /// requests.
     fn flush_pending_cancellations_on_ring(ring: &mut SleepableRing) {
+        let cq_cap = ring.ring.completion().capacity();
+        let cq_watermark = (cq_cap / 2).max(2);
         loop {
+            if ring.waiting_kernel_collection() >= cq_watermark || ring.has_cq_overflow() {
+                ring.consume_completion_queue_defer_wakes();
+            }
             let pushed = {
                 let q = ring.submission_queue();
                 let mut queue = q.borrow_mut();
@@ -3526,6 +3780,10 @@ impl Reactor {
                 continue;
             }
 
+            if ring.waiting_kernel_collection() + pushed.saturating_mul(2) >= cq_watermark {
+                ring.consume_completion_queue_defer_wakes();
+            }
+
             let cq_before = ring.waiting_kernel_collection();
             let submitted = loop {
                 match ring.submit_sqes() {
@@ -3545,18 +3803,9 @@ impl Reactor {
                 break;
             }
 
-            if ring.cooperative {
-                let mut delta = ring.waiting_kernel_collection().saturating_sub(cq_before);
-                while delta >= Self::DEFER_CANCEL_CHUNK && !ring.has_cq_overflow() {
-                    let before = ring.waiting_kernel_collection();
-                    if ring.enter_for_events().is_err() {
-                        break;
-                    }
-                    delta = ring.waiting_kernel_collection().saturating_sub(before);
-                    if delta == 0 {
-                        break;
-                    }
-                }
+            ring.drain_cooperative_cancel_work(submitted, cq_before);
+            if ring.waiting_kernel_collection() >= cq_watermark || ring.has_cq_overflow() {
+                ring.consume_completion_queue_defer_wakes();
             }
         }
 
@@ -3565,8 +3814,7 @@ impl Reactor {
         }
     }
 
-    /// Flushes cancellations queued by inline completion wakers during an
-    /// active reactor pass or `reap_socket_completions`, submitting in
+    /// Flushes cancellations queued on `ring`, submitting in
     /// `DEFER_TASKRUN`-safe chunks and reaping CQEs between chunks so mass
     /// drops neither hit the `io_run_local_work` cap nor overflow the CQ.
     fn flush_post_consume_cancellations(ring: &mut SleepableRing, woke: &mut usize) -> usize {
@@ -3609,17 +3857,7 @@ impl Reactor {
                     .or_else(Reactor::again_ok)
                     .unwrap_or(0);
                 if ring.cooperative && submitted > 0 {
-                    let mut delta = ring.waiting_kernel_collection().saturating_sub(cq_before);
-                    while delta >= Self::DEFER_CANCEL_CHUNK && !ring.has_cq_overflow() {
-                        let before = ring.waiting_kernel_collection();
-                        if ring.enter_for_events().is_err() {
-                            break;
-                        }
-                        delta = ring.waiting_kernel_collection().saturating_sub(before);
-                        if delta == 0 {
-                            break;
-                        }
-                    }
+                    ring.drain_cooperative_cancel_work(submitted, cq_before);
                 } else if !ring.cooperative {
                     let _ = ring.flush_pending_taskrun();
                 }
@@ -3640,19 +3878,19 @@ impl Reactor {
         total_reaped
     }
 
-    /// Submits queued cancellations for a dropped or transferred `PollMulti`
-    /// source on the exact ring that owns `queue` so the kernel drops its
-    /// `struct file` reference before the caller closes or migrates the
-    /// descriptor, without side effects on unrelated rings.
+    /// Submits queued cancellations for a dropped or transferred stream source
+    /// on the exact ring that owns `queue` so the kernel drops its `struct
+    /// file` reference before the caller closes or migrates the descriptor,
+    /// without side effects on unrelated rings.
     ///
-    /// Does not reap CQEs (avoiding reentrant waker invocations inside `Drop`).
+    /// Never invokes wakers (avoiding reentrant waker execution inside `Drop`).
     /// If the target ring is currently borrowed by an active reactor pass or
     /// `reap_socket_completions`, that caller flushes the queued cancellation
     /// before returning.
-    pub(crate) fn flush_poll_multi_cancellations_for(&self, queue: &ReactorQueue) {
+    pub(crate) fn flush_cancellations_for(&self, queue: &ReactorQueue) {
         let target = if Rc::ptr_eq(queue, &self.main_queue) {
             &self.main_ring
-        } else if let Some(slot) = self.socket_ring.get().and_then(|s| s.as_ref()) {
+        } else if let Some(slot) = self.socket_ring.get() {
             if Rc::ptr_eq(queue, &slot.queue) {
                 &slot.ring
             } else {
@@ -3789,12 +4027,8 @@ impl Reactor {
         );
     }
 
-    pub(crate) fn poll_multi_refused(&self) -> bool {
-        self.poll_multi_refused.get() || !supports_poll_multi()
-    }
-
-    pub(crate) fn note_poll_multi_refused(&self) {
-        self.poll_multi_refused.set(true);
+    pub(crate) fn supports_poll_multi(&self) -> bool {
+        supports_poll_multi()
     }
 
     pub(crate) fn poll_ready_multi(&self, source: &Source, flags: u32) {
@@ -3854,7 +4088,6 @@ impl Reactor {
         let queue = self
             .socket_ring
             .get()
-            .and_then(|slot| slot.as_ref())
             .map(|slot| Rc::clone(&slot.queue))
             .expect("a multishot receive is armed only through the socket ring's buffers");
         queue_request_into_queue(
@@ -4620,11 +4853,13 @@ impl Reactor {
                                 || !main_ring.submission_queue().borrow().is_empty()
                                 || main_ring.waiting_kernel_submission() > 0
                                 || main_ring.needs_getevents()
+                                || !main_ring.deferred_wakes.is_empty()
                                 || !lat_ring.submission_queue().borrow().submissions.is_empty()
                                 || sock_ring.as_deref_mut().is_some_and(|ring| {
                                     !ring.submission_queue().borrow().is_empty()
                                         || ring.waiting_kernel_submission() > 0
                                         || ring.needs_getevents()
+                                        || !ring.deferred_wakes.is_empty()
                                 });
                         if self.eventfd_src.is_installed().unwrap() {
                             if !has_unsubmitted_work {
@@ -5034,7 +5269,19 @@ impl Reactor {
                 .socket_ring()
                 .expect("a multishot receive is armed only through the socket ring's buffers")
                 .borrow_mut(),
-            SourceType::PollMulti(_) => self.socket_ring().unwrap_or(&self.main_ring).borrow_mut(),
+            SourceType::PollMulti(_) => {
+                let on_main = source
+                    .inner
+                    .borrow()
+                    .enqueued
+                    .as_ref()
+                    .is_some_and(|e| Rc::ptr_eq(&e.queue, &self.main_queue));
+                if on_main {
+                    self.main_ring.borrow_mut()
+                } else {
+                    self.socket_ring().unwrap_or(&self.main_ring).borrow_mut()
+                }
+            }
             SourceType::SockRecv(_)
             | SourceType::SockRecvMsg(_, _)
             | SourceType::Accept
@@ -5232,7 +5479,7 @@ impl Drop for Reactor {
         let socket_queue = self
             .socket_ring
             .get_mut()
-            .and_then(|slot| slot.as_mut().map(|slot| Rc::clone(&slot.queue)));
+            .map(|slot| Rc::clone(&slot.queue));
         for queue in queues.into_iter().chain(socket_queue) {
             for op in queue.borrow().submissions.iter() {
                 if let UringOpDescriptor::Close = &op.args {
@@ -8259,7 +8506,10 @@ mod tests {
                 0,
             )
             .expect("link-timeout CQE must be processed");
-            assert!(!lt_processed.woke);
+            assert!(matches!(
+                lt_processed.waiters,
+                crate::sys::TakenWaiters::None
+            ));
             assert!(lt_processed.retired);
             assert!(lt_processed.deferred_throttle.is_none());
             assert_eq!(map.borrow().occupied(), 0);
@@ -8326,7 +8576,10 @@ mod tests {
                 0,
             )
             .expect("stranded link-timeout CQE must be processed");
-            assert!(!lt_processed.woke);
+            assert!(matches!(
+                lt_processed.waiters,
+                crate::sys::TakenWaiters::None
+            ));
             assert!(lt_processed.retired);
             assert!(lt_processed.deferred_throttle.is_none());
             assert_eq!(map.borrow().occupied(), 0);
@@ -8435,7 +8688,7 @@ mod tests {
                 0,
             )
             .expect("link-timeout CQE must be processed");
-            assert!(!lt1.woke);
+            assert!(matches!(lt1.waiters, crate::sys::TakenWaiters::None));
             assert!(lt1.retired);
             assert_eq!(map.borrow().occupied(), 0);
             assert_eq!(map.borrow().link_timeout_occupied(), 0);
@@ -8467,7 +8720,7 @@ mod tests {
                 0,
             )
             .expect("link-timeout CQE must be processed");
-            assert!(!lt2.woke);
+            assert!(matches!(lt2.waiters, crate::sys::TakenWaiters::None));
             assert!(lt2.retired);
             assert_eq!(map.borrow().occupied(), 1);
             assert_eq!(map.borrow().link_timeout_occupied(), 0);
@@ -9724,6 +9977,14 @@ mod tests {
         }
     }
 
+    /// Creates a connected Unix socket pair whose peer is a standard blocking
+    /// `std::os::unix::net::UnixStream` and whose local end is a glommio
+    /// [`crate::net::UnixStream`], without any raw-fd `unsafe`.
+    fn unix_pair_std_peer() -> (std::os::unix::net::UnixStream, crate::net::UnixStream) {
+        let (peer, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        (peer, crate::net::UnixStream::from_std(rx))
+    }
+
     /// Verifies that an inline-polling completion waker (`poll_on_wake`)
     /// invoked while `socket_ring` is mutably borrowed during
     /// `reap_socket_completions()` can arm a fresh `PollMulti` via
@@ -9898,10 +10159,10 @@ mod tests {
                 .borrow()
                 .as_ref()
                 .unwrap()
-                .dispatched_poll_multi_queue()
+                .dispatched_queue()
                 .unwrap();
             let _ = poll_src.borrow_mut().take();
-            reactor.sys.flush_poll_multi_cancellations_for(&flush_queue);
+            reactor.sys.flush_cancellations_for(&flush_queue);
             reactor
                 .sys
                 .wait(|| None, None, None, false, 0, || 0)
@@ -9929,7 +10190,6 @@ mod tests {
         use std::{
             cell::Cell,
             io::{Read, Write},
-            os::unix::io::{FromRawFd, IntoRawFd},
         };
 
         if !supports_poll_multi() {
@@ -9942,9 +10202,7 @@ mod tests {
             .unwrap();
         let peers = ex.run(async {
             let reactor = crate::executor().reactor();
-            let (mut std_tx0, std_rx0) = std::os::unix::net::UnixStream::pair().unwrap();
-            std_rx0.set_nonblocking(true).unwrap();
-            let mut rx0 = unsafe { crate::net::UnixStream::from_raw_fd(std_rx0.into_raw_fd()) };
+            let (mut std_tx0, mut rx0) = unix_pair_std_peer();
             let mut buf = [0u8; 16];
             assert!(futures_lite::future::poll_once(rx0.read(&mut buf))
                 .await
@@ -9953,9 +10211,7 @@ mod tests {
             let mut peers = Vec::with_capacity(80);
             let mut rxs = Vec::with_capacity(80);
             for _ in 0..80 {
-                let (ptx, prx) = std::os::unix::net::UnixStream::pair().unwrap();
-                prx.set_nonblocking(true).unwrap();
-                let mut rx = unsafe { crate::net::UnixStream::from_raw_fd(prx.into_raw_fd()) };
+                let (ptx, mut rx) = unix_pair_std_peer();
                 assert!(futures_lite::future::poll_once(rx.read(&mut buf))
                     .await
                     .is_none());
@@ -10002,16 +10258,13 @@ mod tests {
         drop(ex);
     }
 
-    /// Regression test (High #3a): mass-dropping `PollMulti` streams on the
-    /// `main_ring` fallback (overflowing the 256-entry CQ) must drain
-    /// `cq_overflow_list` on non-sleeping passes without starving live sockets
-    /// or leaking `in_kernel` / `persistent_in_kernel`.
+    /// Regression test (High #3a): overflowing `main_ring`'s 64-entry CQ
+    /// (`ring_depth(32)`) while `PollMulti` runs on the `main_ring` fallback
+    /// must drain `cq_overflow_list` on non-sleeping passes without starving
+    /// live sockets or leaking `in_kernel` / `persistent_in_kernel`.
     #[test]
     fn poll_multi_main_ring_fallback_cq_overflow_drains_without_starvation() {
-        use std::{
-            io::Write,
-            os::unix::io::{FromRawFd, IntoRawFd},
-        };
+        use std::io::Write;
 
         if !supports_poll_multi() {
             return;
@@ -10024,51 +10277,32 @@ mod tests {
             .unwrap();
         ex.run(async {
             let reactor = crate::executor().reactor();
-            assert!(reactor.sys.socket_ring.set(None).is_ok());
+            reactor.sys.socket_ring_disabled.set(true);
 
             let mut buf = [0u8; 16];
-            // ring_depth(32) has a 64-entry CQ; 48 dispatched drops produce 96 CQEs (> 64 CQ cap).
-            let mut drop_pairs = Vec::with_capacity(48);
-            for _ in 0..48 {
-                let (ptx, prx) = std::os::unix::net::UnixStream::pair().unwrap();
-                prx.set_nonblocking(true).unwrap();
-                let mut rx = unsafe { crate::net::UnixStream::from_raw_fd(prx.into_raw_fd()) };
-                assert!(futures_lite::future::poll_once(rx.read(&mut buf))
-                    .await
-                    .is_none());
-                drop_pairs.push((ptx, rx));
-            }
-            let (mut live_tx, live_rx_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            live_rx_std.set_nonblocking(true).unwrap();
-            let mut live_rx =
-                unsafe { crate::net::UnixStream::from_raw_fd(live_rx_std.into_raw_fd()) };
+            let (mut live_tx, mut live_rx) = unix_pair_std_peer();
             assert!(futures_lite::future::poll_once(live_rx.read(&mut buf))
                 .await
                 .is_none());
-
-            while !reactor
+            reactor
                 .sys
-                .main_ring
-                .borrow()
-                .submission_queue
-                .borrow()
-                .submissions
-                .is_empty()
-            {
-                reactor
-                    .sys
-                    .wait(|| None, None, None, false, 0, || 0)
-                    .unwrap();
-            }
-            assert_eq!(reactor.sys.main_ring.borrow().persistent_in_kernel, 49);
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(reactor.sys.main_ring.borrow().persistent_in_kernel, 1);
 
-            for (_peer, rx) in drop_pairs {
-                drop(rx);
+            // Submit 80 nops directly on main_ring without reaping CQEs to
+            // force a genuine CQ overflow on the 64-entry CQ ring.
+            let _nops: Vec<_> = (0..80).map(|_| reactor.nop()).collect();
+            {
+                let mut main_ring = reactor.sys.main_ring.borrow_mut();
+                while !main_ring.submission_queue.borrow().submissions.is_empty() {
+                    let _ = main_ring.consume_submission_queue().unwrap();
+                }
+                assert!(
+                    main_ring.has_cq_overflow(),
+                    "80 unreaped nops on ring_depth(32) must overflow main_ring CQ"
+                );
             }
-            assert!(
-                reactor.sys.main_ring.borrow_mut().has_cq_overflow(),
-                "48 dispatched drops on ring_depth(32) must overflow main_ring CQ"
-            );
             live_tx.write_all(b"alive").unwrap();
 
             // Non-sleeping pass must drain the full CQ overflow and surface live_rx.
@@ -10114,16 +10348,13 @@ mod tests {
         });
     }
 
-    /// Regression test (High #3b): mass-dropping `PollMulti` streams on
-    /// `DEFER_TASKRUN` `socket_ring` overflows the CQ; `can_sleep()` must
-    /// return `false` while `cq_overflow()` is set so `wait(may_sleep = true)`
-    /// drains overflow without spuriously entering `sleep_unless_woken`.
+    /// Regression test (High #3b): overflowing the `socket_ring` CQ on
+    /// `ring_depth(32)` sets `IORING_SQ_CQ_OVERFLOW`; `can_sleep()` must return
+    /// `false` while `cq_overflow()` is set so `wait(may_sleep = true)` drains
+    /// overflow without spuriously entering `sleep_unless_woken`.
     #[test]
     fn poll_multi_socket_ring_cq_overflow_does_not_spuriously_sleep() {
-        use std::{
-            io::Write,
-            os::unix::io::{FromRawFd, IntoRawFd},
-        };
+        use std::io::Write;
 
         if !supports_poll_multi() {
             return;
@@ -10137,21 +10368,17 @@ mod tests {
         ex.run(async {
             let reactor = crate::executor().reactor();
             let mut buf = [0u8; 16];
-            // ring_depth(32) has a 64-entry CQ; 48 dispatched drops produce 96 CQEs (> 64 CQ cap).
-            let mut drop_pairs = Vec::with_capacity(48);
-            for _ in 0..48 {
-                let (ptx, prx) = std::os::unix::net::UnixStream::pair().unwrap();
-                prx.set_nonblocking(true).unwrap();
-                let mut rx = unsafe { crate::net::UnixStream::from_raw_fd(prx.into_raw_fd()) };
+            // Arm 72 PollMulti sockets on ring_depth(32) (64-entry CQ) and fire
+            // all 72 simultaneously to trigger a genuine CQ overflow.
+            let mut flood_pairs = Vec::with_capacity(72);
+            for _ in 0..72 {
+                let (ptx, mut rx) = unix_pair_std_peer();
                 assert!(futures_lite::future::poll_once(rx.read(&mut buf))
                     .await
                     .is_none());
-                drop_pairs.push((ptx, rx));
+                flood_pairs.push((ptx, rx));
             }
-            let (mut live_tx, live_rx_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            live_rx_std.set_nonblocking(true).unwrap();
-            let mut live_rx =
-                unsafe { crate::net::UnixStream::from_raw_fd(live_rx_std.into_raw_fd()) };
+            let (mut live_tx, mut live_rx) = unix_pair_std_peer();
             assert!(futures_lite::future::poll_once(live_rx.read(&mut buf))
                 .await
                 .is_none());
@@ -10178,25 +10405,29 @@ mod tests {
                     .unwrap()
                     .borrow()
                     .persistent_in_kernel,
-                49
+                73
             );
 
-            for (_peer, rx) in drop_pairs {
-                drop(rx);
+            for (peer, _rx) in &mut flood_pairs {
+                peer.write_all(b"x").unwrap();
             }
-            assert!(
-                reactor
-                    .sys
-                    .socket_ring()
-                    .unwrap()
-                    .borrow_mut()
-                    .has_cq_overflow(),
-                "48 dispatched drops on ring_depth(32) must overflow socket_ring CQ"
-            );
-            assert!(
-                !reactor.sys.socket_ring().unwrap().borrow_mut().can_sleep(),
-                "socket_ring with CQ overflow must report can_sleep() == false"
-            );
+            {
+                let mut sock = reactor.sys.socket_ring().unwrap().borrow_mut();
+                for _ in 0..4 {
+                    let _ = sock.enter_for_events();
+                    if sock.has_cq_overflow() {
+                        break;
+                    }
+                }
+                assert!(
+                    sock.has_cq_overflow(),
+                    "72 simultaneous arrivals on ring_depth(32) must overflow socket_ring CQ"
+                );
+                assert!(
+                    !sock.can_sleep(),
+                    "socket_ring with CQ overflow must report can_sleep() == false"
+                );
+            }
 
             live_tx.write_all(b"live").unwrap();
             let slept = reactor
@@ -10210,9 +10441,6 @@ mod tests {
             {
                 let mut sock = reactor.sys.socket_ring().unwrap().borrow_mut();
                 assert!(!sock.has_cq_overflow());
-                // Linux may retire a multishot poll without MORE on CQ overflow,
-                // leaving persistent_in_kernel at either 0 or 1, never leaked > 1.
-                assert!(sock.persistent_in_kernel <= 1);
             }
             let n = futures_lite::future::poll_once(live_rx.read(&mut buf))
                 .await
@@ -10220,23 +10448,7 @@ mod tests {
                 .unwrap();
             assert_eq!(&buf[..n], b"live");
 
-            // Confirm live_rx re-arms cleanly and drains to 0 on drop.
-            assert!(futures_lite::future::poll_once(live_rx.read(&mut buf))
-                .await
-                .is_none());
-            reactor
-                .sys
-                .wait(|| None, None, None, false, 0, || 0)
-                .unwrap();
-            assert_eq!(
-                reactor
-                    .sys
-                    .socket_ring()
-                    .unwrap()
-                    .borrow()
-                    .persistent_in_kernel,
-                1
-            );
+            drop(flood_pairs);
             drop(live_rx);
             reactor
                 .sys
@@ -10258,7 +10470,6 @@ mod tests {
         use std::{
             cell::Cell,
             io::{Read, Write},
-            os::unix::io::{FromRawFd, IntoRawFd},
         };
 
         if !supports_poll_multi() {
@@ -10271,12 +10482,8 @@ mod tests {
             .unwrap();
         let mut peer_b = ex.run(async {
             let reactor = crate::executor().reactor();
-            let (mut peer_a, rx_a_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            let (peer_b, rx_b_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            rx_a_std.set_nonblocking(true).unwrap();
-            rx_b_std.set_nonblocking(true).unwrap();
-            let mut rx_a = unsafe { crate::net::UnixStream::from_raw_fd(rx_a_std.into_raw_fd()) };
-            let mut rx_b = unsafe { crate::net::UnixStream::from_raw_fd(rx_b_std.into_raw_fd()) };
+            let (mut peer_a, mut rx_a) = unix_pair_std_peer();
+            let (peer_b, mut rx_b) = unix_pair_std_peer();
 
             let mut buf = [0u8; 16];
             assert!(futures_lite::future::poll_once(rx_a.read(&mut buf))
@@ -10351,7 +10558,6 @@ mod tests {
         use std::{
             cell::Cell,
             io::{Read, Write},
-            os::unix::io::{FromRawFd, IntoRawFd},
         };
 
         if !supports_poll_multi() {
@@ -10364,14 +10570,10 @@ mod tests {
             .unwrap();
         let mut peer_b = ex.run(async {
             let reactor = crate::executor().reactor();
-            assert!(reactor.sys.socket_ring.set(None).is_ok());
+            reactor.sys.socket_ring_disabled.set(true);
 
-            let (mut peer_a, rx_a_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            let (peer_b, rx_b_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            rx_a_std.set_nonblocking(true).unwrap();
-            rx_b_std.set_nonblocking(true).unwrap();
-            let mut rx_a = unsafe { crate::net::UnixStream::from_raw_fd(rx_a_std.into_raw_fd()) };
-            let mut rx_b = unsafe { crate::net::UnixStream::from_raw_fd(rx_b_std.into_raw_fd()) };
+            let (mut peer_a, mut rx_a) = unix_pair_std_peer();
+            let (peer_b, mut rx_b) = unix_pair_std_peer();
 
             let mut buf = [0u8; 16];
             assert!(futures_lite::future::poll_once(rx_a.read(&mut buf))
@@ -10432,10 +10634,7 @@ mod tests {
     /// the `AsyncCancel` SQE in the SQ before `close(fd)`.
     #[test]
     fn poll_multi_drop_retries_eintr_on_cancel_submit() {
-        use std::{
-            io::Read,
-            os::unix::io::{FromRawFd, IntoRawFd},
-        };
+        use std::io::Read;
 
         if !supports_poll_multi() {
             return;
@@ -10447,9 +10646,7 @@ mod tests {
             .unwrap();
         let mut peer = ex.run(async {
             let reactor = crate::executor().reactor();
-            let (peer, rx_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            rx_std.set_nonblocking(true).unwrap();
-            let mut rx = unsafe { crate::net::UnixStream::from_raw_fd(rx_std.into_raw_fd()) };
+            let (peer, mut rx) = unix_pair_std_peer();
 
             let mut buf = [0u8; 16];
             assert!(futures_lite::future::poll_once(rx.read(&mut buf))
@@ -10490,8 +10687,6 @@ mod tests {
     /// drop.
     #[test]
     fn preallocated_poll_fill_eof_disarms_poll_multi() {
-        use std::os::unix::io::{FromRawFd, IntoRawFd};
-
         if !supports_poll_multi() {
             return;
         }
@@ -10502,9 +10697,7 @@ mod tests {
             .unwrap();
         ex.run(async {
             let reactor = crate::executor().reactor();
-            let (peer, rx_std) = std::os::unix::net::UnixStream::pair().unwrap();
-            rx_std.set_nonblocking(true).unwrap();
-            let rx = unsafe { crate::net::UnixStream::from_raw_fd(rx_std.into_raw_fd()) };
+            let (peer, rx) = unix_pair_std_peer();
             let mut buffered = rx.buffered_with(crate::net::Preallocated::new(64));
 
             let mut large = [0u8; 128];
@@ -10596,8 +10789,6 @@ mod tests {
     /// so opening `ring_depth` sockets does not arm the throughput timer.
     #[test]
     fn main_ring_persistent_poll_multi_does_not_arm_throughput_timer() {
-        use std::os::unix::io::{FromRawFd, IntoRawFd};
-
         if !supports_poll_multi() {
             return;
         }
@@ -10609,15 +10800,13 @@ mod tests {
             .unwrap();
         ex.run(async {
             let reactor = crate::executor().reactor();
-            assert!(reactor.sys.socket_ring.set(None).is_ok());
+            reactor.sys.socket_ring_disabled.set(true);
 
             let depth = reactor.sys.ring_depth();
             let mut pairs = Vec::with_capacity(depth);
             let mut buf = [0u8; 8];
             for _ in 0..depth {
-                let (ptx, prx) = std::os::unix::net::UnixStream::pair().unwrap();
-                prx.set_nonblocking(true).unwrap();
-                let mut rx = unsafe { crate::net::UnixStream::from_raw_fd(prx.into_raw_fd()) };
+                let (ptx, mut rx) = unix_pair_std_peer();
                 assert!(futures_lite::future::poll_once(rx.read(&mut buf))
                     .await
                     .is_none());
@@ -10642,5 +10831,467 @@ mod tests {
             );
             drop(pairs);
         });
+    }
+
+    /// Regression test (H1): when an inline completion waker fires during
+    /// `wait_with_after_drain`'s top-of-pass `consume_rings!(sock_ring)`
+    /// (`may_sleep = false`) and drops 80 `PollMulti` streams, the subsequent
+    /// `flush_cancellations!(sock_ring)` must chunk below `DEFER_CANCEL_CHUNK`
+    /// so Linux's `io_run_local_work` cap never strands the last 40 cancels.
+    #[test]
+    fn wait_top_of_pass_inline_waker_batch_drop_80_delivers_all_eofs() {
+        use std::{
+            cell::Cell,
+            io::{Read, Write},
+        };
+
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        let peers = ex.run(async {
+            let reactor = crate::executor().reactor();
+            let (mut peer0, mut rx0) = unix_pair_std_peer();
+            let mut buf = [0u8; 16];
+            assert!(futures_lite::future::poll_once(rx0.read(&mut buf))
+                .await
+                .is_none());
+
+            let mut peers = Vec::with_capacity(80);
+            let mut rxs = Vec::with_capacity(80);
+            for _ in 0..80 {
+                let (p, mut rx) = unix_pair_std_peer();
+                assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .is_none());
+                peers.push(p);
+                rxs.push(rx);
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            let dropped = Rc::new(Cell::new(false));
+            let dropped_cb = dropped.clone();
+            crate::test_utils::poll_on_wake(async move {
+                let mut b = [0u8; 16];
+                let n = rx0.read(&mut b).await.unwrap();
+                assert_eq!(&b[..n], b"top80");
+                drop(rxs);
+                dropped_cb.set(true);
+            });
+
+            peer0.write_all(b"top80").unwrap();
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(dropped.get(), "top-of-pass inline waker did not run");
+            let sock = reactor.sys.socket_ring().unwrap().borrow();
+            assert!(sock.submission_queue.borrow().cancellations.is_empty());
+            assert_eq!(sock.persistent_in_kernel, 0);
+            peers
+        });
+
+        for (i, mut peer) in peers.into_iter().enumerate() {
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut b = [0u8; 8];
+            let n = peer
+                .read(&mut b)
+                .unwrap_or_else(|e| panic!("peer {i} hung instead of seeing immediate EOF: {e}"));
+            assert_eq!(n, 0);
+        }
+        drop(ex);
+    }
+
+    /// Regression test (M1): dropping 200 dispatched `PollMulti` streams in a
+    /// single task turn alongside 8 live `PollMulti` streams at default
+    /// `ring_depth(128)` must reap CQEs with deferred wakers before overflowing
+    /// the 256-entry CQ, so all 8/8 live multishots remain armed and all 200
+    /// dropped peers observe immediate EOF.
+    #[test]
+    fn poll_multi_drop_burst_does_not_overflow_cq_or_kill_live_multishots() {
+        use std::io::{Read, Write};
+
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        let dropped_peers = ex.run(async {
+            let reactor = crate::executor().reactor();
+            let mut buf = [0u8; 16];
+
+            let mut live_pairs = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let (p, mut rx) = unix_pair_std_peer();
+                assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .is_none());
+                live_pairs.push((p, rx));
+            }
+
+            let mut victim_peers = Vec::with_capacity(200);
+            let mut victim_rxs = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let (p, mut rx) = unix_pair_std_peer();
+                assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .is_none());
+                victim_peers.push(p);
+                victim_rxs.push(rx);
+            }
+
+            while !reactor
+                .sys
+                .socket_ring()
+                .unwrap()
+                .borrow()
+                .submission_queue
+                .borrow()
+                .submissions
+                .is_empty()
+            {
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+            }
+            assert_eq!(
+                reactor
+                    .sys
+                    .socket_ring()
+                    .unwrap()
+                    .borrow()
+                    .persistent_in_kernel,
+                208
+            );
+
+            drop(victim_rxs);
+
+            {
+                let mut sock = reactor.sys.socket_ring().unwrap().borrow_mut();
+                assert!(
+                    !sock.has_cq_overflow(),
+                    "200-drop burst must not overflow socket_ring CQ"
+                );
+            }
+
+            for (peer, _rx) in &mut live_pairs {
+                peer.write_all(b"k").unwrap();
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            assert_eq!(
+                reactor
+                    .sys
+                    .socket_ring()
+                    .unwrap()
+                    .borrow()
+                    .persistent_in_kernel,
+                8,
+                "all 8 live PollMulti streams must remain armed after a 200-drop burst"
+            );
+
+            for (_peer, mut rx) in live_pairs {
+                let n = futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .expect("live PollMulti reader must resolve immediately")
+                    .unwrap();
+                assert_eq!(&buf[..n], b"k");
+                drop(rx);
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(
+                reactor
+                    .sys
+                    .socket_ring()
+                    .unwrap()
+                    .borrow()
+                    .persistent_in_kernel,
+                0
+            );
+            victim_peers
+        });
+
+        for (i, mut peer) in dropped_peers.into_iter().enumerate() {
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut b = [0u8; 8];
+            let n = peer
+                .read(&mut b)
+                .unwrap_or_else(|e| panic!("dropped peer {i} did not observe immediate EOF: {e}"));
+            assert_eq!(n, 0);
+        }
+        drop(ex);
+    }
+
+    /// Regression test (M2): releasing `PollMulti` on EOF or `Preallocated`
+    /// `poll_fill` buffer lend must not issue a synchronous `io_uring_enter`,
+    /// while dropping the stream immediately afterwards without an intervening
+    /// reactor pass still flushes the pending cancellation for immediate EOF.
+    #[test]
+    fn poll_multi_eof_and_preallocated_lend_do_not_flush_synchronously() {
+        use std::io::Read;
+
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        let mut peer = ex.run(async {
+            let reactor = crate::executor().reactor();
+            let (peer, rx) = unix_pair_std_peer();
+            let mut buffered = rx.buffered_with(crate::net::Preallocated::new(64));
+
+            let mut large = [0u8; 128];
+            assert!(futures_lite::future::poll_once(buffered.read(&mut large))
+                .await
+                .is_none());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            let enters_before_lend = reactor.sys.socket_ring().unwrap().borrow().enter_count;
+            let mut small = [0u8; 8];
+            assert!(futures_lite::future::poll_once(buffered.read(&mut small))
+                .await
+                .is_none());
+            let enters_after_lend = reactor.sys.socket_ring().unwrap().borrow().enter_count;
+            assert_eq!(
+                enters_after_lend, enters_before_lend,
+                "Preallocated poll_fill lend must release PollMulti lazily with zero enters"
+            );
+
+            // Dropping immediately before any reactor pass must still flush
+            // both the lazily released PollMulti and the in-flight recv_into.
+            drop(buffered);
+            peer
+        });
+
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut b = [0u8; 8];
+        assert_eq!(
+            peer.read(&mut b)
+                .expect("peer must see immediate EOF after drop following lazy release"),
+            0
+        );
+        drop(ex);
+    }
+
+    /// Regression test (M3): on `RecvBuffers::none()`, an idle parked
+    /// `PollMulti` socket uses `DEFER_TASKRUN | TASKRUN_FLAG` (`PollSocket`),
+    /// so non-sleeping reactor passes with no arrivals pay zero `io_uring_enter`
+    /// syscalls on `socket_ring`.
+    #[test]
+    fn idle_poll_multi_socket_makes_zero_socket_ring_enters_on_idle_passes() {
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            let (_peer, mut rx) = unix_pair_std_peer();
+            let mut buf = [0u8; 16];
+            assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                .await
+                .is_none());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            let has_taskrun_flag = reactor.sys.socket_ring().unwrap().borrow().taskrun_flag;
+            if !has_taskrun_flag {
+                // Kernel lacks TASKRUN_FLAG (pre-5.19).
+                return;
+            }
+            let enters_before = reactor.sys.socket_ring().unwrap().borrow().enter_count;
+            for _ in 0..100 {
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+            }
+            let enters_after = reactor.sys.socket_ring().unwrap().borrow().enter_count;
+            assert_eq!(
+                enters_after, enters_before,
+                "idle PollMulti socket must make zero socket_ring io_uring_enter calls across 100 passes"
+            );
+            drop(rx);
+        });
+    }
+
+    /// Regression test (T2): dropping 12 dispatched `PollMulti` streams at
+    /// `ring_depth(2)` (2-entry SQ, 4-entry CQ) alongside 2 live streams must
+    /// cancel cleanly, deliver immediate EOF to all 12 peers, and keep both
+    /// live streams healthy.
+    #[test]
+    fn poll_multi_ring_depth_2_drop_burst_cancels_cleanly() {
+        use std::io::{Read, Write};
+
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .ring_depth(2)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        let dropped_peers = ex.run(async {
+            let reactor = crate::executor().reactor();
+            let mut buf = [0u8; 16];
+
+            let mut live_pairs = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let (p, mut rx) = unix_pair_std_peer();
+                assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .is_none());
+                live_pairs.push((p, rx));
+            }
+            let mut victim_peers = Vec::with_capacity(12);
+            let mut victim_rxs = Vec::with_capacity(12);
+            for _ in 0..12 {
+                let (p, mut rx) = unix_pair_std_peer();
+                assert!(futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .is_none());
+                victim_peers.push(p);
+                victim_rxs.push(rx);
+            }
+
+            while !reactor
+                .sys
+                .socket_ring()
+                .unwrap()
+                .borrow()
+                .submission_queue
+                .borrow()
+                .submissions
+                .is_empty()
+            {
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+            }
+            assert_eq!(
+                reactor
+                    .sys
+                    .socket_ring()
+                    .unwrap()
+                    .borrow()
+                    .persistent_in_kernel,
+                14
+            );
+
+            drop(victim_rxs);
+
+            for (p, _rx) in &mut live_pairs {
+                p.write_all(b"d2").unwrap();
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            for (_p, mut rx) in live_pairs {
+                let n = futures_lite::future::poll_once(rx.read(&mut buf))
+                    .await
+                    .expect("live reader at ring_depth(2) must resolve")
+                    .unwrap();
+                assert_eq!(&buf[..n], b"d2");
+                drop(rx);
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            let sock = reactor.sys.socket_ring().unwrap().borrow();
+            assert_eq!(sock.persistent_in_kernel, 0);
+            assert_eq!(sock.in_kernel, 0);
+            victim_peers
+        });
+
+        for (i, mut peer) in dropped_peers.into_iter().enumerate() {
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut b = [0u8; 8];
+            let n = peer
+                .read(&mut b)
+                .unwrap_or_else(|e| panic!("ring_depth(2) peer {i} hung instead of EOF: {e}"));
+            assert_eq!(n, 0);
+        }
+        drop(ex);
+    }
+
+    /// Regression test (L5): dropping a `Preallocated` buffered stream while a
+    /// completion-based `recv_into` (`rx_source`) is dispatched on `main_ring`,
+    /// or dropping a `RecvBuffers` stream while `RecvMulti` (`rx_multi`) is
+    /// dispatched on `socket_ring`, must cancel and flush before `close(fd)` so
+    /// the peer observes immediate EOF while the executor stays alive.
+    #[test]
+    fn buffered_recv_into_and_recv_multi_drop_deliver_immediate_eof() {
+        use std::io::Read;
+
+        for recv_buffers in [
+            crate::RecvBuffers::none(),
+            crate::RecvBuffers::exact(32, 4096),
+        ] {
+            let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+                .recv_buffers(recv_buffers)
+                .make()
+                .unwrap();
+            let mut peer = ex.run(async {
+                let reactor = crate::executor().reactor();
+                let (peer, rx) = unix_pair_std_peer();
+                let mut buffered = rx.buffered_with(crate::net::Preallocated::new(64));
+                let mut small = [0u8; 8];
+                assert!(futures_lite::future::poll_once(buffered.read(&mut small))
+                    .await
+                    .is_none());
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+                drop(buffered);
+                peer
+            });
+
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut b = [0u8; 8];
+            assert_eq!(
+                peer.read(&mut b)
+                    .expect("peer must observe immediate EOF after buffered stream drop"),
+                0
+            );
+            drop(ex);
+        }
     }
 }

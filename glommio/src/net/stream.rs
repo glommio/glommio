@@ -462,22 +462,41 @@ impl Timeout {
     }
 }
 
-/// RAII owner for a stream's read-readiness [`Source`].
+/// RAII owner for a stream's active [`Source`].
 ///
-/// Declared before the owned socket descriptor in [`NonBufferedStream`] so a
-/// dispatched persistent `PollMulti` cancels and flushes its `AsyncCancel` SQE
-/// before `close(fd)` runs, releasing the kernel's `req->file` reference
-/// immediately so TCP FIN / Unix EOF is not delayed until a later reactor pass.
+/// Declared before the owned socket descriptor in [`NonBufferedStream`] and
+/// [`GlommioStream`] so any dispatched in-flight request (`PollMulti`, oneshot
+/// `PollAdd`, `SockRecvInto`, or `RecvMulti`) cancels and flushes its
+/// `AsyncCancel` SQE before `close(fd)` or descriptor migration runs, releasing
+/// the kernel's `struct file` reference immediately so TCP FIN / Unix EOF is
+/// not delayed until a later reactor pass.
+///
+/// Non-closing transitions (EOF while the fd stays open, `buffered_with`,
+/// `poll_fill` buffer lending, or replacing a completed source) call
+/// [`Self::release`], which drops the [`Source`] lazily without issuing a
+/// synchronous `io_uring_enter` while recording its queue in `pending_flush` so
+/// an immediate subsequent [`Drop`] or [`Self::disarm_and_flush`] still flushes
+/// the cancellation if no reactor pass ran in between.
 #[derive(Debug)]
-struct RxSourceGuard {
+struct SourceDropGuard {
     source: Option<Source>,
+    pending_flush: Option<crate::sys::ReactorQueue>,
     reactor: Weak<Reactor>,
 }
 
-impl RxSourceGuard {
+impl SourceDropGuard {
     fn new(reactor: Weak<Reactor>) -> Self {
         Self {
             source: None,
+            pending_flush: None,
+            reactor,
+        }
+    }
+
+    fn with_source(reactor: Weak<Reactor>, source: Option<Source>) -> Self {
+        Self {
+            source,
+            pending_flush: None,
             reactor,
         }
     }
@@ -490,40 +509,84 @@ impl RxSourceGuard {
         self.source.is_none()
     }
 
+    fn is_some(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Takes ownership of the wrapped source without scheduling a flush (used
+    /// when a completion-based source has already finished and the caller needs
+    /// to extract its buffer).
+    fn take(&mut self) -> Option<Source> {
+        self.source.take()
+    }
+
     fn set(&mut self, source: Source) {
-        self.disarm();
+        self.release();
         self.source = Some(source);
     }
 
-    fn disarm(&mut self) {
+    fn set_opt(&mut self, source: Option<Source>) {
+        self.release();
+        self.source = source;
+    }
+
+    /// Lazily drops the held source without entering the kernel, letting the
+    /// queued `AsyncCancel` batch with the next reactor pass while tracking the
+    /// owning queue in case the stream closes before that pass runs.
+    fn release(&mut self) {
         if let Some(source) = self.source.take() {
-            let flush_queue = source.dispatched_poll_multi_queue();
+            source.clear_waiters();
+            let queue = source.dispatched_queue();
             drop(source);
-            if let Some(queue) = flush_queue {
+            if let Some(queue) = queue {
+                if let Some(prev) = self.pending_flush.replace(queue) {
+                    if !Rc::ptr_eq(&prev, self.pending_flush.as_ref().unwrap())
+                        && prev.borrow().has_cancellations()
+                    {
+                        if let Some(reactor) = self.reactor.upgrade() {
+                            reactor.flush_cancellations_for(&prev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancels any held source and synchronously flushes queued cancellations on
+    /// its owning ring if they have not already been submitted by a reactor
+    /// pass.
+    fn disarm_and_flush(&mut self) {
+        self.release();
+        if let Some(queue) = self.pending_flush.take() {
+            if queue.borrow().has_cancellations() {
                 if let Some(reactor) = self.reactor.upgrade() {
-                    reactor.flush_poll_multi_cancellations_for(&queue);
+                    reactor.flush_cancellations_for(&queue);
                 }
             }
         }
     }
 }
 
-impl Drop for RxSourceGuard {
+impl Drop for SourceDropGuard {
     fn drop(&mut self) {
-        self.disarm();
+        self.disarm_and_flush();
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct NonBufferedStream<S> {
     reactor: Weak<Reactor>,
-    source_tx: Option<Source>,
-    source_rx: RxSourceGuard,
+    source_tx: SourceDropGuard,
+    source_rx: SourceDropGuard,
     write_timeout: Timeout,
     read_timeout: Timeout,
     stream: S,
     rx_consecutive: Cell<bool>,
     tx_consecutive: bool,
+    /// Set if a per-fd `PollMulti` terminated with `EINVAL`, falling back to
+    /// oneshot `POLL_ADD` for this stream without disabling `PollMulti` on the
+    /// rest of the reactor.
+    rx_poll_multi_refused: bool,
     /// Last `PollMultiState::ready_gen` observed before an `EAGAIN` read.
     rx_seen_gen: Cell<u64>,
     /// True when a persistent `PollMulti` is armed and the last non-blocking
@@ -605,10 +668,12 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         Ok(sz)
     }
 
-    /// Cancels and flushes any armed read-readiness source (such as a
-    /// persistent `PollMulti`) and clears the cached empty-socket flag.
-    pub(crate) fn disarm_rx(&mut self) {
-        self.source_rx.disarm();
+    /// Lazily releases any armed read-readiness source (such as a persistent
+    /// `PollMulti`) and clears the cached empty-socket flag without entering
+    /// the kernel. Used when the fd remains open; closing or migrating the
+    /// stream still flushes any pending cancel via [`SourceDropGuard`].
+    pub(crate) fn release_rx(&mut self) {
+        self.source_rx.release();
         self.rx_known_empty.set(false);
     }
 
@@ -674,7 +739,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
                                 let n = poll_err!(result);
                                 self.rx_consecutive.set(true);
                                 if n == 0 {
-                                    self.disarm_rx();
+                                    self.release_rx();
                                 }
                                 return Poll::Ready(Ok(n));
                             }
@@ -700,7 +765,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
                         };
                         self.rx_consecutive.set(true);
                         if n == 0 {
-                            self.disarm_rx();
+                            self.release_rx();
                         }
                         return Poll::Ready(Ok(n));
                     }
@@ -719,11 +784,9 @@ impl<S: AsRawFd> NonBufferedStream<S> {
                     Some(Err(err)) if err.raw_os_error() == Some(libc::EINVAL)
                 );
                 if refused {
-                    if let Some(reactor) = self.reactor.upgrade() {
-                        reactor.note_poll_multi_refused();
-                    }
+                    self.rx_poll_multi_refused = true;
                 }
-                self.disarm_rx();
+                self.release_rx();
             }
         }
 
@@ -738,7 +801,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
                 return Poll::Pending;
             }
             if let Some(result) = super::yolo_recv_uninit(self.stream.as_raw_fd(), buf) {
-                self.disarm_rx();
+                self.release_rx();
                 self.read_timeout.cancel_timer();
                 self.rx_consecutive.set(true);
                 let result = poll_err!(result);
@@ -752,7 +815,10 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         poll_err!(self.read_timeout.check(reactor));
 
         if no_pending_poll {
-            if let Some(multi) = reactor.poll_read_multi(self.stream.as_raw_fd()) {
+            if let Some(multi) = (!self.rx_poll_multi_refused)
+                .then(|| reactor.poll_read_multi(self.stream.as_raw_fd()))
+                .flatten()
+            {
                 self.source_rx.set(multi);
                 self.rx_seen_gen.set(0);
                 self.rx_known_empty.set(true);
@@ -795,7 +861,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         }
         if let Some(result) = super::yolo_sendv(self.stream.as_raw_fd(), bufs) {
             self.write_timeout.cancel_timer();
-            self.source_tx.take();
+            self.source_tx.release();
             self.tx_consecutive = true;
             return Poll::Ready(result);
         }
@@ -818,7 +884,8 @@ impl<S: AsRawFd> NonBufferedStream<S> {
             .unwrap_or(true);
 
         if no_pending_poll {
-            self.source_tx = Some(reactor.poll_write_ready(self.stream.as_raw_fd()));
+            self.source_tx
+                .set(reactor.poll_write_ready(self.stream.as_raw_fd()));
         }
 
         let source = self.source_tx.as_ref().unwrap();
@@ -838,7 +905,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         }
         if let Some(result) = super::yolo_send(self.stream.as_raw_fd(), buf) {
             self.write_timeout.cancel_timer();
-            self.source_tx.take();
+            self.source_tx.release();
             self.tx_consecutive = true;
             return Poll::Ready(result);
         }
@@ -848,7 +915,7 @@ impl<S: AsRawFd> NonBufferedStream<S> {
     }
 
     pub(crate) fn poll_close(&mut self, _: &Context<'_>) -> Poll<io::Result<()>> {
-        self.source_tx.take();
+        self.source_tx.release();
         self.write_timeout.cancel_timer();
         Poll::Ready(sys::shutdown(self.stream.as_raw_fd(), Shutdown::Write))
     }
@@ -871,16 +938,19 @@ impl<S: AsRawFd> NonBufferedStream<S> {
 
 #[derive(Debug)]
 pub(crate) struct GlommioStream<S, B> {
-    stream: NonBufferedStream<S>,
-    rx_buf: B,
-    rx_done: Cell<bool>,
     /// A completion-based read with the receive buffer lent to the kernel.
-    rx_source: Option<Source>,
+    /// Declared before `stream` so dropping mid-read cancels and flushes before
+    /// `close(fd)`.
+    rx_source: SourceDropGuard,
     /// The multishot receive a buffered stream arms for its lifetime, when
     /// the executor lends buffers. While it is armed every byte the socket
     /// produces lands in one of those buffers, so nothing here reads the
-    /// socket directly.
-    rx_multi: Option<Source>,
+    /// socket directly. Declared before `stream` so drop cancels and flushes
+    /// before `close(fd)`.
+    rx_multi: SourceDropGuard,
+    stream: NonBufferedStream<S>,
+    rx_buf: B,
+    rx_done: Cell<bool>,
     /// The multishot receive ran out of buffers with nothing on the socket.
     /// Re-arming it then would only run into the empty pool again, at once
     /// and on every pass, so the stream fills with plain reads until one
@@ -897,21 +967,22 @@ where
         let stream = NonBufferedStream {
             write_timeout: Timeout::new(reactor.clone()),
             read_timeout: Timeout::new(reactor.clone()),
-            source_rx: RxSourceGuard::new(reactor.clone()),
-            reactor,
+            source_tx: SourceDropGuard::new(reactor.clone()),
+            source_rx: SourceDropGuard::new(reactor.clone()),
+            reactor: reactor.clone(),
             stream: socket.into(),
-            source_tx: None,
             rx_consecutive: Cell::new(false),
             tx_consecutive: false,
+            rx_poll_multi_refused: false,
             rx_seen_gen: Cell::new(0),
             rx_known_empty: Cell::new(false),
         };
         GlommioStream {
+            rx_source: SourceDropGuard::new(reactor.clone()),
+            rx_multi: SourceDropGuard::new(reactor),
             stream,
             rx_buf: NonBuffered,
             rx_done: Cell::new(false),
-            rx_source: None,
-            rx_multi: None,
             rx_multi_parked: false,
         }
     }
@@ -935,16 +1006,17 @@ where
 
 impl<S: AsRawFd> GlommioStream<S, NonBuffered> {
     pub(crate) fn buffered_with<B: Buffered>(mut self, rx_buf: B) -> GlommioStream<S, B> {
-        self.stream.disarm_rx();
+        self.stream.release_rx();
         let rx_multi = self.stream.reactor.upgrade().and_then(|reactor| {
             reactor.recv_multi(self.stream.stream.as_raw_fd(), rx_buf.buffer_size())
         });
+        let reactor = self.stream.reactor.clone();
         GlommioStream {
+            rx_source: self.rx_source,
+            rx_multi: SourceDropGuard::with_source(reactor, rx_multi),
             stream: self.stream,
             rx_buf,
             rx_done: self.rx_done,
-            rx_source: self.rx_source,
-            rx_multi,
             rx_multi_parked: false,
         }
     }
@@ -1316,7 +1388,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             self.stream.read_timeout.cancel_timer();
             self.stream.rx_consecutive.set(true);
             if matches!(result, Ok(0)) {
-                self.stream.disarm_rx();
+                self.stream.release_rx();
             }
             return Poll::Ready(result);
         }
@@ -1325,9 +1397,10 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
 
         match self.rx_buf.take_kernel_buffer() {
             Some(buffer) => {
-                self.stream.disarm_rx();
+                self.stream.release_rx();
                 let reactor = self.stream.reactor.upgrade().unwrap();
-                self.rx_source = Some(reactor.recv_into(self.stream.stream.as_raw_fd(), buffer));
+                self.rx_source
+                    .set(reactor.recv_into(self.stream.stream.as_raw_fd(), buffer));
                 self.poll_fill(cx)
             }
             None => self.stream.poll_read(cx, self.rx_buf.unfilled()),
@@ -1436,7 +1509,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 }
                 _ => unreachable!("rx_multi holds a multishot receive"),
             };
-            self.rx_multi = None;
+            self.rx_multi.release();
             let exhausted = match result {
                 Ok(0) => {
                     self.rx_done.set(true);
@@ -1449,8 +1522,12 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                     reactor.refuse_recv_multi(was_bundled);
                     if was_bundled {
-                        self.rx_multi = reactor
-                            .recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+                        self.rx_multi.set_opt(
+                            reactor.recv_multi(
+                                self.stream.stream.as_raw_fd(),
+                                self.rx_buf.buffer_size(),
+                            ),
+                        );
                         if self.rx_multi.is_some() {
                             continue;
                         }
@@ -1479,7 +1556,8 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 self.stream.rx_consecutive.set(true);
                 let result = poll_err!(result);
                 if result > 0 {
-                    self.rx_multi = reactor.recv_multi(fd, self.rx_buf.buffer_size());
+                    self.rx_multi
+                        .set_opt(reactor.recv_multi(fd, self.rx_buf.buffer_size()));
                 } else {
                     self.rx_done.set(true);
                 }
@@ -1497,7 +1575,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
                 return Poll::Ready(Ok(self.read_from_rx_buf_uninit(buf)));
             }
             match reactor.recv_multi(fd, self.rx_buf.buffer_size()) {
-                Some(source) => self.rx_multi = Some(source),
+                Some(source) => self.rx_multi.set(source),
                 None => {
                     if buf.len() >= self.rx_buf.buffer_size() && self.rx_source.is_none() {
                         let n = poll_err!(ready!(self.stream.poll_read_uninit(cx, buf)));
@@ -1527,11 +1605,12 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     ) -> Poll<io::Result<usize>> {
         let result = poll_err!(ready!(self.stream.poll_read_uninit(cx, buf)));
         self.rx_multi_parked = false;
-        self.stream.disarm_rx();
+        self.stream.release_rx();
         if result > 0 {
             if let Some(reactor) = self.stream.reactor.upgrade() {
-                self.rx_multi =
-                    reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+                self.rx_multi.set_opt(
+                    reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size()),
+                );
             }
         } else {
             self.rx_done.set(true);
@@ -1546,11 +1625,12 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     fn poll_fill_parked(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
         let result = poll_err!(ready!(self.poll_fill(cx)));
         self.rx_multi_parked = false;
-        self.stream.disarm_rx();
+        self.stream.release_rx();
         if result > 0 {
             let reactor = self.stream.reactor.upgrade().unwrap();
-            self.rx_multi =
-                reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+            self.rx_multi.set_opt(
+                reactor.recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size()),
+            );
         }
         self.rx_buf.handle_result(result);
         Poll::Ready(Ok(result))
@@ -1607,7 +1687,7 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// plain read in flight yet.
     #[cfg(test)]
     pub(crate) fn park_multishot(&mut self) {
-        self.rx_multi = None;
+        self.rx_multi.release();
         self.rx_multi_parked = true;
     }
 
@@ -1741,11 +1821,12 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
             return;
         }
         let wanted = self.rx_buf.buffer_size();
-        self.rx_multi = None;
+        self.rx_multi.release();
         if exhausted {
             reactor.note_recv_buffers_exhausted();
         }
-        self.rx_multi = reactor.recv_multi(self.stream.stream.as_raw_fd(), wanted);
+        self.rx_multi
+            .set_opt(reactor.recv_multi(self.stream.stream.as_raw_fd(), wanted));
     }
 
     /// Moves queued arrivals into `self.rx_buf` until it is full or the queue
@@ -1998,7 +2079,7 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
                 }
                 _ => unreachable!("rx_multi holds a multishot receive"),
             };
-            self.rx_multi = None;
+            self.rx_multi.release();
             let exhausted = match result {
                 Ok(0) => {
                     self.rx_done.set(true);
@@ -2011,8 +2092,12 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                     reactor.refuse_recv_multi(was_bundled);
                     if was_bundled {
-                        self.rx_multi = reactor
-                            .recv_multi(self.stream.stream.as_raw_fd(), self.rx_buf.buffer_size());
+                        self.rx_multi.set_opt(
+                            reactor.recv_multi(
+                                self.stream.stream.as_raw_fd(),
+                                self.rx_buf.buffer_size(),
+                            ),
+                        );
                         if self.rx_multi.is_some() {
                             continue;
                         }
@@ -2034,7 +2119,8 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
                 self.stream.rx_consecutive.set(true);
                 let result = poll_err!(result);
                 if result > 0 {
-                    self.rx_multi = reactor.recv_multi(fd, self.rx_buf.buffer_size());
+                    self.rx_multi
+                        .set_opt(reactor.recv_multi(fd, self.rx_buf.buffer_size()));
                 } else {
                     self.rx_done.set(true);
                 }
@@ -2050,7 +2136,7 @@ impl<S: AsRawFd, B: Buffered> GlommioStream<S, B> {
                 return Poll::Ready(Ok(FillBufReady::RxBuf));
             }
             match reactor.recv_multi(fd, self.rx_buf.buffer_size()) {
-                Some(source) => self.rx_multi = Some(source),
+                Some(source) => self.rx_multi.set(source),
                 None => {
                     let result = poll_err!(ready!(self.poll_fill(cx)));
                     if result == 0 {
@@ -2139,12 +2225,13 @@ impl<S: AsRawFd> NonBufferedStream<S> {
         let rx = NonBufferedStream {
             reactor: self.reactor.clone(),
             stream: stream.clone(),
-            source_tx: None,
+            source_tx: SourceDropGuard::new(self.reactor.clone()),
             source_rx: self.source_rx,
             write_timeout: Timeout::new(self.reactor.clone()),
             read_timeout: self.read_timeout,
             rx_consecutive: Cell::new(self.rx_consecutive.get()),
             tx_consecutive: false,
+            rx_poll_multi_refused: self.rx_poll_multi_refused,
             rx_seen_gen: Cell::new(self.rx_seen_gen.get()),
             rx_known_empty: Cell::new(self.rx_known_empty.get()),
         };
@@ -2152,11 +2239,12 @@ impl<S: AsRawFd> NonBufferedStream<S> {
             reactor: self.reactor.clone(),
             stream,
             source_tx: self.source_tx,
-            source_rx: RxSourceGuard::new(self.reactor.clone()),
+            source_rx: SourceDropGuard::new(self.reactor.clone()),
             write_timeout: self.write_timeout,
             read_timeout: Timeout::new(self.reactor),
             rx_consecutive: Cell::new(false),
             tx_consecutive: self.tx_consecutive,
+            rx_poll_multi_refused: false,
             rx_seen_gen: Cell::new(0),
             rx_known_empty: Cell::new(false),
         };
@@ -2188,6 +2276,7 @@ impl<S: AsRawFd> NonBufferedStream<Rc<S>> {
             read_timeout: rx.read_timeout,
             rx_consecutive: rx.rx_consecutive,
             tx_consecutive: tx.tx_consecutive,
+            rx_poll_multi_refused: rx.rx_poll_multi_refused,
             rx_seen_gen: rx.rx_seen_gen,
             rx_known_empty: rx.rx_known_empty,
         }
@@ -2202,22 +2291,23 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<S, B> {
     /// Splits into a read half, which keeps the receive buffer, and a write
     /// half over the same socket.
     pub(crate) fn split(self) -> SplitPair<S, B> {
+        let reactor = self.stream.reactor.clone();
         let (rx, tx) = self.stream.split();
         (
             GlommioStream {
+                rx_source: self.rx_source,
+                rx_multi: self.rx_multi,
                 stream: rx,
                 rx_buf: self.rx_buf,
                 rx_done: self.rx_done,
-                rx_source: self.rx_source,
-                rx_multi: self.rx_multi,
                 rx_multi_parked: self.rx_multi_parked,
             },
             GlommioStream {
+                rx_source: SourceDropGuard::new(reactor.clone()),
+                rx_multi: SourceDropGuard::new(reactor),
                 stream: tx,
                 rx_buf: NonBuffered,
                 rx_done: Cell::new(false),
-                rx_source: None,
-                rx_multi: None,
                 rx_multi_parked: false,
             },
         )
@@ -2239,11 +2329,11 @@ impl<S: AsRawFd, B: RxBuf> GlommioStream<Rc<S>, B> {
             return Err((rx, tx));
         }
         Ok(GlommioStream {
+            rx_source: rx.rx_source,
+            rx_multi: rx.rx_multi,
             stream: NonBufferedStream::unsplit(rx.stream, tx.stream),
             rx_buf: rx.rx_buf,
             rx_done: rx.rx_done,
-            rx_source: rx.rx_source,
-            rx_multi: rx.rx_multi,
             rx_multi_parked: rx.rx_multi_parked,
         })
     }
@@ -2253,8 +2343,9 @@ impl<S: AsRawFd + IntoRawFd> NonBufferedStream<S> {
     /// Extracts the raw file descriptor, cleaning up glommio state
     /// but keeping the fd open.
     fn into_raw_fd(mut self) -> RawFd {
-        self.source_tx.take();
-        self.disarm_rx();
+        self.source_tx.disarm_and_flush();
+        self.source_rx.disarm_and_flush();
+        self.rx_known_empty.set(false);
         self.write_timeout.cancel_timer();
         self.read_timeout.cancel_timer();
         self.stream.into_raw_fd()
@@ -2264,7 +2355,9 @@ impl<S: AsRawFd + IntoRawFd> NonBufferedStream<S> {
 impl<S: AsRawFd + IntoRawFd> GlommioStream<S, NonBuffered> {
     /// Extracts the raw file descriptor, cleaning up glommio state
     /// but keeping the fd open.
-    pub(crate) fn into_raw_fd(self) -> RawFd {
+    pub(crate) fn into_raw_fd(mut self) -> RawFd {
+        self.rx_source.disarm_and_flush();
+        self.rx_multi.disarm_and_flush();
         self.stream.into_raw_fd()
     }
 }
@@ -2572,22 +2665,23 @@ mod miri_probes {
 
     fn stream(pool: &Pool, rx: usize) -> GlommioStream<FakeFd, Preallocated> {
         GlommioStream {
+            rx_source: SourceDropGuard::new(Weak::new()),
+            rx_multi: SourceDropGuard::with_source(Weak::new(), Some(multi_source(pool))),
             stream: NonBufferedStream {
                 reactor: Weak::new(),
                 stream: FakeFd,
-                source_tx: None,
-                source_rx: RxSourceGuard::new(Weak::new()),
+                source_tx: SourceDropGuard::new(Weak::new()),
+                source_rx: SourceDropGuard::new(Weak::new()),
                 write_timeout: Timeout::new(Weak::new()),
                 read_timeout: Timeout::new(Weak::new()),
                 rx_consecutive: Cell::new(false),
                 tx_consecutive: false,
+                rx_poll_multi_refused: false,
                 rx_seen_gen: Cell::new(0),
                 rx_known_empty: Cell::new(false),
             },
             rx_buf: Preallocated::new(rx),
             rx_done: Cell::new(false),
-            rx_source: None,
-            rx_multi: Some(multi_source(pool)),
             rx_multi_parked: false,
         }
     }

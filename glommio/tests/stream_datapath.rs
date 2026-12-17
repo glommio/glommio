@@ -44,19 +44,45 @@ fn poll_multi_enabled() -> bool {
             .multi(true)
             .build()
             .user_data(1);
+    // SAFETY: `PollAdd` carries no user-space buffer pointers, `ring` is local
+    // and exclusively owned, and `ring` is explicitly dropped before `efd`.
     unsafe {
         if ring.submission().push(&entry).is_err() {
+            drop(ring);
             return false;
         }
     }
-    if ring.submit_and_wait(1).is_err() {
-        return false;
+    loop {
+        match ring.submit() {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                drop(ring);
+                return false;
+            }
+        }
     }
     let supported = matches!(
         ring.completion().next(),
         Some(cqe) if cqe.result() >= 0 && io_uring::cqueue::more(cqe.flags())
     );
+    drop(ring);
+    drop(efd);
     supported
+}
+
+/// Creates a connected Unix socket pair whose peer is a standard blocking
+/// `std::os::unix::net::UnixStream` (usable from OS threads or synchronously
+/// without going through the glommio reactor) and whose local end is a
+/// glommio [`UnixStream`].
+fn unix_pair_std_peer() -> (std::os::unix::net::UnixStream, UnixStream) {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+
+    let (std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    // SAFETY: `std_rx.into_raw_fd()` transfers unique ownership of a valid,
+    // open Unix stream socket descriptor directly into `UnixStream::from_raw_fd`.
+    let rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
+    (std_tx, rx)
 }
 
 /// Creates a connected loopback TCP stream pair `(server, client)`.
@@ -665,11 +691,8 @@ fn poll_multi_short_read_followed_by_immediate_eof_never_hangs() {
 
         {
             use std::io::Write;
-            use std::os::unix::io::{FromRawFd, IntoRawFd};
 
-            let (mut std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
-            std_rx.set_nonblocking(true).unwrap();
-            let mut u_rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
+            let (mut std_tx, mut u_rx) = unix_pair_std_peer();
             let mut buf = vec![0u8; 4096];
             assert!(poll_once(u_rx.read(&mut buf)).await.is_none());
             glommio::timer::sleep(Duration::from_millis(1)).await;
@@ -788,7 +811,6 @@ fn poll_multi_abandoned_read_peek_split_unsplit_and_buffered_handoff() {
 #[test]
 fn poll_multi_exceeding_ring_depth_cancels_cleanly_on_drop() {
     use std::io::Read;
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
     let mut dropped_peers = Vec::with_capacity(200);
@@ -797,9 +819,7 @@ fn poll_multi_exceeding_ring_depth_cancels_cleanly_on_drop() {
         let mut pairs = Vec::with_capacity(260);
         let mut buf = [0u8; 64];
         for _ in 0..260 {
-            let (std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
-            std_rx.set_nonblocking(true).unwrap();
-            let mut rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
+            let (std_tx, mut rx) = unix_pair_std_peer();
             assert!(poll_once(rx.read(&mut buf)).await.is_none());
             pairs.push((std_tx, rx));
         }
@@ -903,32 +923,25 @@ fn poll_multi_drop_and_into_accepted_deliver_eof_immediately() {
         return;
     }
     use std::io::{Read, Write};
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
     {
-        let (std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
-        std_rx.set_nonblocking(true).unwrap();
-
-        let peer = std::thread::spawn(move || {
-            let mut peer = std_tx;
-            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut buf = [0u8; 8];
-            let n = peer
-                .read(&mut buf)
-                .expect("peer must observe immediate EOF after glommio stream drops");
-            assert_eq!(n, 0);
-        });
-
         let ex = LocalExecutor::default();
-        ex.run(async move {
-            let mut rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
+        let peer = ex.run(async move {
+            let (std_tx, mut rx) = unix_pair_std_peer();
             let mut buf = [0u8; 32];
             assert!(poll_once(rx.read(&mut buf)).await.is_none());
             glommio::timer::sleep(Duration::from_millis(1)).await;
             drop(rx);
+            std_tx
         });
-        peer.join().unwrap();
+        let mut peer = peer;
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 8];
+        let n = peer
+            .read(&mut buf)
+            .expect("peer must observe immediate EOF after glommio stream drops");
+        assert_eq!(n, 0);
         drop(ex);
     }
 
@@ -999,16 +1012,13 @@ fn poll_multi_drop_and_into_accepted_deliver_eof_immediately() {
 #[test]
 fn poll_multi_to_preallocated_recv_into_handoff() {
     use std::io::Read;
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
-    let (std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
-    std_rx.set_nonblocking(true).unwrap();
-
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (peer_tx, peer_rx) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || {
         use std::io::Write;
-        let mut peer = std_tx;
+        let mut peer: std::os::unix::net::UnixStream = peer_rx.recv().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         ready_rx.recv().unwrap();
         peer.write_all(b"large-read-msg").unwrap();
@@ -1026,7 +1036,8 @@ fn poll_multi_to_preallocated_recv_into_handoff() {
         .make()
         .unwrap();
     ex.run(async move {
-        let rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
+        let (std_tx, rx) = unix_pair_std_peer();
+        peer_tx.send(std_tx).unwrap();
         let mut buffered = rx.buffered_with(Preallocated::new(64));
 
         let mut large = [0u8; 128];
@@ -1058,7 +1069,6 @@ fn poll_multi_peek_shutdown_and_expired_timeout_with_ready_data() {
         return;
     }
     use std::io::Write;
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
     LocalExecutor::default().run(async {
@@ -1086,9 +1096,7 @@ fn poll_multi_peek_shutdown_and_expired_timeout_with_ready_data() {
             .unwrap();
         assert_eq!(eof, 0);
 
-        let (mut std_tx, std_rx) = std::os::unix::net::UnixStream::pair().unwrap();
-        std_rx.set_nonblocking(true).unwrap();
-        let mut rx = unsafe { UnixStream::from_raw_fd(std_rx.into_raw_fd()) };
+        let (mut std_tx, mut rx) = unix_pair_std_peer();
         assert!(poll_once(rx.read(&mut buf)).await.is_none());
         glommio::timer::sleep(Duration::from_millis(1)).await;
 
@@ -1104,4 +1112,144 @@ fn poll_multi_peek_shutdown_and_expired_timeout_with_ready_data() {
             .expect("ready data in socket must win over expired read_timeout");
         assert_eq!(&buf[..n], b"on-time");
     });
+}
+
+/// Regression test (T2): dropping the split read half while `PollMulti` is
+/// dispatched and the write half stays alive must cancel `PollMulti` cleanly
+/// without closing the shared socket; once the write half drops, the peer must
+/// observe immediate EOF while the executor remains alive.
+#[test]
+fn poll_multi_split_rx_drop_while_tx_lives_delivers_eof_when_tx_drops() {
+    use std::io::Read;
+    use std::time::Duration;
+
+    let ex = LocalExecutor::default();
+    let mut peer = ex.run(async {
+        let (peer, stream) = unix_pair_std_peer();
+        let (mut rx, mut tx) = stream.split();
+        let mut buf = [0u8; 16];
+        assert!(poll_once(rx.read(&mut buf)).await.is_none());
+        glommio::timer::sleep(Duration::from_millis(1)).await;
+
+        // Drop rx while tx still owns the shared Rc<UnixStream>.
+        drop(rx);
+        tx.write_all(b"still-open").await.unwrap();
+        drop(tx);
+        peer
+    });
+
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut got = [0u8; 10];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"still-open");
+    let mut eof = [0u8; 8];
+    assert_eq!(
+        peer.read(&mut eof)
+            .expect("peer must see immediate EOF after tx half drops"),
+        0
+    );
+    drop(ex);
+}
+
+/// Regression test (T2): extracting a `TcpStream` descriptor via `into_raw_fd()`
+/// while `PollMulti` is dispatched and re-wrapping it on the same executor must
+/// cancel the old `PollMulti`, receive subsequent bytes cleanly, and deliver
+/// immediate FIN on drop.
+#[test]
+fn poll_multi_into_raw_fd_rewrap_same_executor() {
+    use std::io::{Read, Write};
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use std::time::Duration;
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    drop(std_listener);
+
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let addr = addr_rx.recv().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        go_rx.recv().unwrap();
+        client.write_all(b"rewrapped").unwrap();
+        let mut eof = [0u8; 8];
+        let n = client
+            .read(&mut eof)
+            .expect("peer must see immediate TCP FIN after rewrapped stream drops");
+        assert_eq!(n, 0);
+    });
+
+    let ex = LocalExecutor::default();
+    ex.run(async move {
+        let listener = TcpListener::bind(addr).unwrap();
+        addr_tx.send(listener.local_addr().unwrap()).unwrap();
+        let mut stream = listener.accept().await.unwrap();
+        let mut buf = [0u8; 32];
+        assert!(poll_once(stream.read(&mut buf)).await.is_none());
+        glommio::timer::sleep(Duration::from_millis(1)).await;
+
+        let raw_fd = stream.into_raw_fd();
+        // SAFETY: `into_raw_fd()` disarmed and flushed Glommio state while
+        // transferring unique ownership of the still-open TCP descriptor.
+        let mut rewrapped = unsafe { TcpStream::from_raw_fd(raw_fd) };
+        go_tx.send(()).unwrap();
+        let mut got = [0u8; 9];
+        rewrapped.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"rewrapped");
+        drop(rewrapped);
+    });
+    peer.join().unwrap();
+    drop(ex);
+}
+
+/// Regression test (T2): exercises `PollMulti` on an executor with eager
+/// `RecvBuffers` (provided-buffer `DEFER_TASKRUN` socket ring) across
+/// non-buffered reads, buffered upgrade (`RecvMulti`), and immediate EOF on
+/// drop.
+#[test]
+fn poll_multi_with_eager_recv_buffers_nonbuffered_and_buffered_handoff() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let ex = LocalExecutorBuilder::new(Placement::Unbound)
+        .recv_buffers(RecvBuffers::exact(64, 4096))
+        .make()
+        .unwrap();
+    let mut peer = ex.run(async {
+        let (mut peer, mut rx) = unix_pair_std_peer();
+        let mut buf = [0u8; 32];
+        assert!(poll_once(rx.read(&mut buf)).await.is_none());
+        glommio::timer::sleep(Duration::from_millis(1)).await;
+
+        peer.write_all(b"eager-poll").unwrap();
+        let n = rx.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"eager-poll");
+
+        // Re-park PollMulti, then upgrade to buffered (RecvMulti) and read.
+        assert!(poll_once(rx.read(&mut buf)).await.is_none());
+        glommio::timer::sleep(Duration::from_millis(1)).await;
+        let mut buffered = rx.buffered_with(Preallocated::new(256));
+        peer.write_all(b"eager-recv").unwrap();
+        let mut out = [0u8; 10];
+        buffered.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"eager-recv");
+
+        // Park RecvMulti and drop while armed; peer must see immediate EOF.
+        assert!(poll_once(buffered.read(&mut out)).await.is_none());
+        glommio::timer::sleep(Duration::from_millis(1)).await;
+        drop(buffered);
+        peer
+    });
+
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut eof = [0u8; 8];
+    assert_eq!(
+        peer.read(&mut eof)
+            .expect("peer must see immediate EOF after eager RecvMulti drop"),
+        0
+    );
+    drop(ex);
 }

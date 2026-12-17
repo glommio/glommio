@@ -1285,13 +1285,10 @@ impl Source {
     }
 
     /// Returns the owning ring's submission queue if this source currently
-    /// holds a dispatched `PollMulti` request in the kernel (which retains a
-    /// kernel `struct file` reference until its cancellation is submitted).
-    pub(crate) fn dispatched_poll_multi_queue(&self) -> Option<ReactorQueue> {
+    /// holds a dispatched request in the kernel (which retains a kernel
+    /// `struct file` reference until its cancellation is submitted).
+    pub(crate) fn dispatched_queue(&self) -> Option<ReactorQueue> {
         let inner = self.inner.borrow();
-        if !matches!(inner.source_type, SourceType::PollMulti(_)) {
-            return None;
-        }
         match inner.enqueued.as_ref() {
             Some(EnqueuedSource {
                 queue,
@@ -1307,7 +1304,19 @@ impl Source {
     /// cancellation is submitted).
     #[cfg(test)]
     pub(crate) fn is_dispatched_poll_multi(&self) -> bool {
-        self.dispatched_poll_multi_queue().is_some()
+        let inner = self.inner.borrow();
+        matches!(inner.source_type, SourceType::PollMulti(_))
+            && matches!(
+                inner.enqueued.as_ref().map(|e| e.status),
+                Some(EnqueuedStatus::Dispatched)
+            )
+    }
+
+    /// Drops any registered waiters without waking them. Used when a stream
+    /// disarms or drops a source whose previous polling future can no longer
+    /// observe completion.
+    pub(crate) fn clear_waiters(&self) {
+        self.inner.borrow_mut().wakers.waiters.clear();
     }
 
     /// Returns the result of this I/O source, if it has completed.

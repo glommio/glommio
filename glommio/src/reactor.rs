@@ -589,7 +589,7 @@ impl Reactor {
     }
 
     pub(crate) fn poll_read_multi(&self, fd: RawFd) -> Option<Source> {
-        if self.sys.poll_multi_refused() {
+        if !self.sys.supports_poll_multi() {
             return None;
         }
         let source = self.new_source(fd, SourceType::PollMulti(sys::PollMultiState::new()), None);
@@ -598,12 +598,8 @@ impl Reactor {
         Some(source)
     }
 
-    pub(crate) fn note_poll_multi_refused(&self) {
-        self.sys.note_poll_multi_refused();
-    }
-
-    pub(crate) fn flush_poll_multi_cancellations_for(&self, queue: &sys::ReactorQueue) {
-        self.sys.flush_poll_multi_cancellations_for(queue);
+    pub(crate) fn flush_cancellations_for(&self, queue: &sys::ReactorQueue) {
+        self.sys.flush_cancellations_for(queue);
     }
 
     pub(crate) fn poll_write_ready(&self, fd: RawFd) -> Source {

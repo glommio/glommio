@@ -433,6 +433,15 @@ impl UnixStream {
             stream: self.stream.buffered_with(buf),
         }
     }
+
+    /// Wraps a standard library Unix stream without raw-fd `unsafe` for
+    /// crate-internal tests.
+    #[cfg(test)]
+    pub(crate) fn from_std(stream: net::UnixStream) -> Self {
+        Self {
+            stream: GlommioStream::from(Socket::from(stream)),
+        }
+    }
 }
 
 impl<B: RxBuf> UnixStream<B> {

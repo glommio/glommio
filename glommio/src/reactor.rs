@@ -232,8 +232,9 @@ impl ReactorDriver for LinuxUringDriver {
 /// events.
 ///
 /// Embeds [`CoreReactor<LinuxUringDriver>`] inline so timers hold a single
-/// `Weak<Reactor>` and [`Self::need_preempt`] stays a single atomic load
-/// without extra indirection.
+/// `Weak<Reactor>` and [`Self::need_preempt`] stays an inline CQ-ring check
+/// without extra indirection once any lazy preemption deadline is promoted or
+/// cleared.
 pub(crate) struct Reactor {
     core: CoreReactor<LinuxUringDriver>,
     record_io_latencies: bool,

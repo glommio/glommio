@@ -728,37 +728,38 @@ fn poll_multi_ping_pong_timeout_and_recovery() {
 
     LocalExecutor::default().run(async {
         let (mut server, mut client) = tcp_pair().await;
-        let mut sbuf = vec![0u8; 4096];
-        let mut cbuf = vec![0u8; 4096];
 
         let echo = glommio::spawn_local(async move {
+            let mut sbuf = [0u8; 8];
             for _ in 0..100u32 {
-                let n = server.read(&mut sbuf).await.unwrap();
-                assert!(n > 0);
-                server.write_all(&sbuf[..n]).await.unwrap();
+                server.read_exact(&mut sbuf).await.unwrap();
+                server.write_all(&sbuf).await.unwrap();
             }
             glommio::timer::sleep(Duration::from_millis(60)).await;
             server.write_all(b"after-timeout").await.unwrap();
         });
 
+        let mut cbuf = [0u8; 8];
         for i in 0..100u32 {
-            let msg = format!("req-{i}");
+            let msg = format!("req-{i:04}");
             client.write_all(msg.as_bytes()).await.unwrap();
-            let n = client.read(&mut cbuf).await.unwrap();
-            assert_eq!(&cbuf[..n], msg.as_bytes());
+            client.read_exact(&mut cbuf).await.unwrap();
+            assert_eq!(&cbuf, msg.as_bytes());
         }
 
         client
             .set_read_timeout(Some(Duration::from_millis(15)))
             .unwrap();
-        let err = client.read(&mut cbuf).await.unwrap_err();
+        let mut timeout_buf = [0u8; 16];
+        let err = client.read(&mut timeout_buf).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
 
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let n = client.read(&mut cbuf).await.unwrap();
-        assert_eq!(&cbuf[..n], b"after-timeout");
+        let mut after = [0u8; 13];
+        client.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"after-timeout");
         echo.await;
     });
 }
@@ -946,10 +947,6 @@ fn poll_multi_drop_and_into_accepted_deliver_eof_immediately() {
     }
 
     {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        drop(std_listener);
-
         let ex1 = LocalExecutor::default();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel();
@@ -975,7 +972,7 @@ fn poll_multi_drop_and_into_accepted_deliver_eof_immediately() {
         });
 
         let accepted = ex1.run(async move {
-            let listener = TcpListener::bind(addr).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             addr_tx.send(listener.local_addr().unwrap()).unwrap();
             let mut stream = listener.accept().await.unwrap();
             let mut buf = [0u8; 32];
@@ -1161,10 +1158,6 @@ fn poll_multi_into_raw_fd_rewrap_same_executor() {
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = std_listener.local_addr().unwrap();
-    drop(std_listener);
-
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || {
@@ -1184,7 +1177,7 @@ fn poll_multi_into_raw_fd_rewrap_same_executor() {
 
     let ex = LocalExecutor::default();
     ex.run(async move {
-        let listener = TcpListener::bind(addr).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         addr_tx.send(listener.local_addr().unwrap()).unwrap();
         let mut stream = listener.accept().await.unwrap();
         let mut buf = [0u8; 32];

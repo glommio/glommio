@@ -1316,7 +1316,8 @@ impl Source {
     /// disarms or drops a source whose previous polling future can no longer
     /// observe completion.
     pub(crate) fn clear_waiters(&self) {
-        self.inner.borrow_mut().wakers.waiters.clear();
+        let waiters = self.inner.borrow_mut().wakers.take_waiters();
+        drop(waiters);
     }
 
     /// Returns the result of this I/O source, if it has completed.

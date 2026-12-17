@@ -598,8 +598,8 @@ impl Reactor {
         Some(source)
     }
 
-    pub(crate) fn flush_cancellations_for(&self, queue: &sys::ReactorQueue) {
-        self.sys.flush_cancellations_for(queue);
+    pub(crate) fn flush_cancellations_for(&self, queue: &sys::ReactorQueue) -> bool {
+        self.sys.flush_cancellations_for(queue)
     }
 
     pub(crate) fn poll_write_ready(&self, fd: RawFd) -> Source {

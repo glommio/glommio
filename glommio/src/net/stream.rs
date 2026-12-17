@@ -540,11 +540,9 @@ impl SourceDropGuard {
             drop(source);
             if let Some(queue) = queue {
                 if let Some(prev) = self.pending_flush.replace(queue) {
-                    if !Rc::ptr_eq(&prev, self.pending_flush.as_ref().unwrap())
-                        && prev.borrow().has_cancellations()
-                    {
+                    if !Rc::ptr_eq(&prev, self.pending_flush.as_ref().unwrap()) {
                         if let Some(reactor) = self.reactor.upgrade() {
-                            reactor.flush_cancellations_for(&prev);
+                            let _ = reactor.flush_cancellations_for(&prev);
                         }
                     }
                 }
@@ -558,10 +556,12 @@ impl SourceDropGuard {
     fn disarm_and_flush(&mut self) {
         self.release();
         if let Some(queue) = self.pending_flush.take() {
-            if queue.borrow().has_cancellations() {
-                if let Some(reactor) = self.reactor.upgrade() {
-                    reactor.flush_cancellations_for(&queue);
-                }
+            let flushed = self
+                .reactor
+                .upgrade()
+                .is_none_or(|reactor| reactor.flush_cancellations_for(&queue));
+            if !flushed {
+                self.pending_flush = Some(queue);
             }
         }
     }

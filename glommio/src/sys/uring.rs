@@ -2995,6 +2995,9 @@ impl SleepableRing {
         if self.waiting_kernel_submission() != 0 || self.ring.submission().is_full() {
             return None;
         }
+        let Ok(mut source_map) = self.source_map.try_borrow_mut() else {
+            return None;
+        };
         let source = Source::new(
             IoRequirements::default(),
             -1,
@@ -3006,17 +3009,15 @@ impl SleepableRing {
             SourceType::Timeout(ts, events) => UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events),
             _ => unreachable!(),
         };
-        let id = self
-            .source_map
-            .borrow_mut()
-            .add_source(&source, self.submission_queue.clone());
+        let id = source_map.add_source(&source, self.submission_queue.clone());
         let desc = UringDescriptor {
             args: op,
             fd: -1,
             flags: squeue::Flags::empty(),
             user_data: to_user_data(id),
         };
-        let entry = fill_sqe(&desc, |_| None, &mut self.source_map.borrow_mut());
+        let entry = fill_sqe(&desc, |_| None, &mut source_map);
+        drop(source_map);
         source
             .inner
             .borrow_mut()
@@ -5297,13 +5298,17 @@ impl Reactor {
                                     sock_ring = self.socket_ring().map(|ring| ring.borrow_mut());
                                 }
                                 if let Some(sock_ring) = sock_ring.as_deref_mut() {
-                                    if !sock_ring
-                                        .submission_queue()
-                                        .borrow()
-                                        .cancellations
-                                        .is_empty()
+                                    if !sock_ring.submission_queue().borrow().is_empty()
+                                        || sock_ring.needs_kernel_enter()
                                     {
-                                        Self::flush_post_consume_cancellations(sock_ring, &mut 0);
+                                        flush_cancellations!(into &mut 0; sock_ring);
+                                        flush_rings!(sock_ring)?;
+                                        consume_rings!(into &mut 0; sock_ring);
+                                        Self::flush_post_consume_cancellations_both(
+                                            &mut main_ring,
+                                            sock_ring,
+                                            &mut 0,
+                                        );
                                     }
                                 }
                             } else {
@@ -5346,6 +5351,7 @@ impl Reactor {
                 lat_ring = self.latency_ring.borrow_mut();
             }
             if lat_ring.waiting_kernel_submission() > 0 {
+                flush_cancellations!(into &mut 0; lat_ring);
                 flush_rings!(lat_ring)?;
                 consume_rings!(into &mut 0; lat_ring);
             }
@@ -12986,9 +12992,13 @@ mod tests {
             let _lat_borrow = reactor.latency_ring.borrow_mut();
             assert!(!reactor.check_lazy_preempt());
         }
+        {
+            let _sm_borrow = reactor.source_map.borrow_mut();
+            assert!(!reactor.check_lazy_preempt());
+        }
         assert!(
             reactor.lazy_preempt_deadline.get().is_some(),
-            "borrowed latency_ring must defer promotion without dropping lazy deadline"
+            "borrowed latency_ring or source_map must defer promotion without dropping lazy deadline"
         );
         sys::test_support::fail_next_submit("latency", libc::EBUSY);
         assert!(!reactor.check_lazy_preempt());
@@ -13241,55 +13251,59 @@ mod tests {
     fn direct_lat_sleep_flushes_lat_sqes_when_drain_makes_main_ring_busy() {
         use std::os::fd::AsRawFd as _;
 
-        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
-            .recv_buffers(crate::RecvBuffers::none())
-            .make()
-            .unwrap();
-        ex.run(async {
-            let reactor = crate::executor().reactor();
-            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
-            reactor
-                .sys
-                .wait(|| None, None, None, false, 0, || 0)
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+                .recv_buffers(crate::RecvBuffers::none())
+                .make()
                 .unwrap();
-            assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+            ex.run(async {
+                let reactor = crate::executor().reactor();
+                sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+                assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
 
-            let (pipe_r, _pipe_w) = nix::unistd::pipe().unwrap();
-            let pending_read = RefCell::new(None);
-            let start = Instant::now();
-            let slept = reactor
-                .sys
-                .wait(
-                    || None,
-                    Some(Duration::from_millis(20)),
-                    None,
-                    true,
-                    0,
-                    || {
-                        let mut slot = pending_read.borrow_mut();
-                        if slot.is_none() {
-                            let src = reactor.read_buffered(pipe_r.as_raw_fd(), u64::MAX, 4, None);
-                            src.add_waiter_single(std::task::Waker::noop());
-                            let mut main = reactor.sys.main_ring.borrow_mut();
-                            let _ = main.consume_submission_queue();
-                            *slot = Some(src);
-                        }
-                        0
-                    },
-                )
-                .unwrap();
-            assert!(slept);
-            assert!(
-                start.elapsed() < Duration::from_secs(2),
-                "linked sleep hung because latency_ring user_timer was never submitted"
-            );
-            drop(pending_read);
-            drop(pipe_r);
-            reactor
-                .sys
-                .wait(|| None, None, None, false, 0, || 0)
-                .unwrap();
+                let (pipe_r, _pipe_w) = nix::unistd::pipe().unwrap();
+                let pending_read = RefCell::new(None);
+                let slept = reactor
+                    .sys
+                    .wait(
+                        || None,
+                        Some(Duration::from_millis(20)),
+                        None,
+                        true,
+                        0,
+                        || {
+                            let mut slot = pending_read.borrow_mut();
+                            if slot.is_none() {
+                                let src =
+                                    reactor.read_buffered(pipe_r.as_raw_fd(), u64::MAX, 4, None);
+                                src.add_waiter_single(std::task::Waker::noop());
+                                let mut main = reactor.sys.main_ring.borrow_mut();
+                                let _ = main.consume_submission_queue();
+                                *slot = Some(src);
+                            }
+                            0
+                        },
+                    )
+                    .unwrap();
+                assert!(slept);
+                drop(pending_read);
+                drop(pipe_r);
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+            });
+            let _ = done.send(());
         });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("linked sleep hung because latency_ring user_timer was never submitted");
+        worker.join().unwrap();
     }
 
     /// Regression test: an unobserved expired lazy preempt timer must
@@ -13456,5 +13470,111 @@ mod tests {
             0,
             "deferred SQEs must be flushed after an abandoned direct park"
         );
+    }
+
+    /// Regression test: when `used_direct_sleep` wakes on a `latency_ring`
+    /// completion (`SockRecv`) whose inline waker lazily initializes
+    /// `socket_ring` and queues a `PollMulti` submission, `wait` must flush
+    /// `socket_ring` immediately before returning (matching the linked-sleep
+    /// path) without entering idle `main_ring`.
+    #[test]
+    fn direct_lat_sleep_inline_waker_lazy_socket_ring_init_flushes_immediately() {
+        use std::os::fd::AsRawFd as _;
+
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            assert!(reactor.sys.socket_ring().is_none());
+
+            let (dgram_tx, dgram_rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let (_sock_tx, sock_rx) = std::os::unix::net::UnixStream::pair().unwrap();
+            sock_rx.set_nonblocking(true).unwrap();
+
+            let poll_src = Rc::new(RefCell::new(Some(Source::new(
+                IoRequirements::default(),
+                sock_rx.as_raw_fd(),
+                SourceType::PollMulti(crate::sys::PollMultiState::new()),
+                None,
+                None,
+            ))));
+            let mask = ((common_flags() | read_flags()).bits() as u32) | (libc::POLLRDHUP as u32);
+            let armed_in_waker = Rc::new(Cell::new(false));
+            let armed_clone = armed_in_waker.clone();
+            let poll_src_cb = poll_src.clone();
+            let reactor_cb = reactor.clone();
+
+            let recv_src = reactor.recv(dgram_rx.as_raw_fd(), 4, MsgFlags::empty());
+            crate::test_utils::poll_on_wake(async move {
+                let n = recv_src.collect_rw().await.unwrap();
+                assert_eq!(n, 4);
+                let src_ref = poll_src_cb.borrow();
+                reactor_cb
+                    .sys
+                    .poll_ready_multi(src_ref.as_ref().unwrap(), mask);
+                armed_clone.set(true);
+            });
+
+            // Dispatch SockRecv onto latency_ring while main_ring stays idle.
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(reactor.sys.main_ring.borrow().in_kernel(), 0);
+            assert!(reactor.sys.socket_ring().is_none());
+            let main_before = reactor.sys.main_ring.borrow().enter_count;
+
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                dgram_tx.send(b"ping").unwrap();
+            });
+            let slept = reactor
+                .sys
+                .wait(|| None, Some(Duration::from_secs(5)), None, true, 0, || 0)
+                .unwrap();
+            sender.join().unwrap();
+
+            assert!(slept);
+            assert!(
+                armed_in_waker.get(),
+                "inline waker on direct-sleep latency_ring SockRecv did not run"
+            );
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_before,
+                "direct latency_ring sleep must not enter idle main_ring"
+            );
+            let sock_ring = reactor
+                .sys
+                .socket_ring()
+                .expect("inline waker must have lazily initialized socket_ring");
+            assert!(
+                sock_ring
+                    .borrow_mut()
+                    .submission_queue()
+                    .borrow()
+                    .submissions
+                    .is_empty(),
+                "newly initialized socket_ring submissions must be flushed before wait returns"
+            );
+            assert_eq!(
+                sock_ring.borrow().in_kernel(),
+                1,
+                "PollAddMulti armed by direct-sleep inline waker must be dispatched immediately"
+            );
+
+            drop(poll_src.borrow_mut().take());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(sock_ring.borrow().persistent_in_kernel, 0);
+        });
     }
 }

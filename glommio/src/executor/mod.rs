@@ -38,7 +38,7 @@ use crate::{
     io::DmaBuffer,
     reactor,
     sys::{self, blocking::BlockingThreadPool},
-    task, GlommioError, IoStats, Latency, Shares,
+    task, BeforeParkHandle, GlommioError, IoStats, Latency, Shares,
 };
 use glommio_core::{
     error::QueueErrorKind,
@@ -2249,7 +2249,123 @@ pub(crate) fn try_mark_yield_if_needed() -> bool {
     .unwrap_or(false)
 }
 
+/// Spawns `future` into the running queue, polling it at once, except during
+/// a batch of before-park callbacks: tasks spawned there wait in the queue
+/// until the whole batch has run.
+///
+/// # Safety
+/// The caller must guarantee that `future` and any stored output `T` are
+/// dropped before any non-`'static` references they capture become invalid.
+#[inline(always)]
+unsafe fn spawn_current_queue<T>(
+    local_ex: &CoreContext<LinuxBackend>,
+    future: impl Future<Output = T>,
+) -> glommio_core::executor::Task<T> {
+    if local_ex.backend().reactor().idle_workers.is_running() {
+        unsafe { local_ex.spawn_into_unchecked(future, local_ex.current_task_queue()) }
+            .expect("the running task queue exists")
+    } else {
+        unsafe { local_ex.spawn_internal_unchecked(future) }
+    }
+}
+
 impl ExecutorProxy {
+    /// Registers a synchronous callback to run before the reactor attempts to park.
+    /// Callbacks run in an unspecified order. The callbacks run in the default queue
+    /// so keep that in mind when spawning tasks (use [`crate::spawn_local_into`] if
+    /// you want to pick the queue). Callbacks run when there's no more work before
+    /// any spinning [`LocalExecutorBuilder::spin_before_park`] may have configured.
+    ///
+    /// Callbacks may spawn futures which will prevent the reactor from going idle.
+    /// However, all the callbacks that were present at the start of the park attempt
+    /// are invoked. Adding/removing callbacks won't take effect until the next time
+    /// the reactor goes to try to sleep and any spawned tasks within the callback
+    /// will only execute once all registered callbacks have been invoked.
+    ///
+    /// Dropping the returned handle unregisters the callback. Callbacks are
+    /// also released when the executor is dropped, even if their handles
+    /// survive. A callback panic unwinds out of [`LocalExecutor::run`].
+    ///
+    /// # Caution
+    ///
+    /// Giving the executor work unconditionally from the idle callback
+    /// (e.g. spawning a task) will result in an infinite spinning of the reactor even
+    /// if that task would immediately block. As soon as the task yields we'll still
+    /// invoke the registered callback again resulting in that work getting scheduled.
+    /// This callback isn't really intended for spawning tasks but they're supported in
+    /// case you have some async work. For example, you're implementing the idea behind
+    /// Nagle's algorithm and want to make sure any asynchronous writes to a file or
+    /// network are sent out as a single write call. You'd consume that list in
+    /// spawning a task to do the I/O, leaving an empty list behind. That way the
+    /// subsequent idle callback when the write blocks will encounter an empty list and
+    /// no I/O to spawn schedule.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no executor running on this thread.
+    ///
+    /// # Errors
+    ///
+    /// If an attempt is made to register more callbacks than is supported.
+    ///
+    /// # Examples
+    ///
+    /// Accumulate pending buffers, then send them together from a single async
+    /// task when the executor becomes idle. Draining the list before spawning
+    /// prevents the next idle callback from resubmitting the same work.
+    ///
+    /// ```
+    /// use glommio::{executor, net::UnixDatagram, spawn_local, LocalExecutor};
+    /// use std::{cell::RefCell, rc::Rc};
+    ///
+    /// LocalExecutor::default().run(async {
+    ///     let (sender, receiver) = UnixDatagram::pair().unwrap();
+    ///     let sender = Rc::new(sender);
+    ///     let pending = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    ///     let worker = executor().register_before_park({
+    ///         let pending = pending.clone();
+    ///         move || {
+    ///             let batch = std::mem::take(&mut *pending.borrow_mut());
+    ///             if !batch.is_empty() {
+    ///                 let sender = sender.clone();
+    ///                 spawn_local(async move {
+    ///                     let bytes = batch.concat();
+    ///                     sender.send(&bytes).await.unwrap();
+    ///                 }).detach();
+    ///             }
+    ///         }
+    ///     }).unwrap();
+    ///
+    ///     pending.borrow_mut().push(b"hello ".to_vec());
+    ///     pending.borrow_mut().push(b"world".to_vec());
+    ///
+    ///     let mut bytes = [0; 64];
+    ///     let received = receiver.recv(&mut bytes).await.unwrap();
+    ///     assert_eq!(&bytes[..received], b"hello world");
+    ///     assert!(pending.borrow().is_empty());
+    ///     drop(worker);
+    /// });
+    /// ```
+    pub fn register_before_park(
+        &self,
+        callback: impl FnMut() + 'static,
+    ) -> Result<BeforeParkHandle> {
+        CoreContext::<LinuxBackend>::with_current(|local_ex| {
+            local_ex
+                .backend()
+                .reactor()
+                .idle_workers
+                .register(callback)
+                .map(|registration| {
+                    BeforeParkHandle::new(
+                        registration,
+                        glommio_core::__private::executor::context_tasks(local_ex),
+                    )
+                })
+                .map_err(|error| GlommioError::IoError(std::io::Error::other(error)))
+        })
+    }
+
     /// Checks if this task has run for too long and need to be preempted. This
     /// is useful for situations where we can't call .await, for instance,
     /// if a [`RefMut`] is held. If this tests true, then the user is
@@ -2669,7 +2785,7 @@ impl ExecutorProxy {
         T: 'static,
     {
         CoreContext::<LinuxBackend>::with_current(|local_ex| {
-            Task::from_core(local_ex.spawn_internal(future))
+            Task::from_core(unsafe { spawn_current_queue(local_ex, future) })
         })
     }
 
@@ -2747,7 +2863,7 @@ impl ExecutorProxy {
         future: impl Future<Output = T> + 'a,
     ) -> ScopedTask<'a, T> {
         CoreContext::<LinuxBackend>::with_current(|local_ex| {
-            ScopedTask::<'a, T>::from_core(unsafe { local_ex.spawn_internal_unchecked(future) })
+            ScopedTask::<'a, T>::from_core(unsafe { spawn_current_queue(local_ex, future) })
         })
     }
 

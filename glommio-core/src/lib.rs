@@ -56,7 +56,7 @@ pub mod __private {
     pub mod executor {
         pub use crate::executor::internal::{
             context_end_preempted_window, context_enter, context_get_queue, context_queues,
-            context_requeue, context_tasks, executor_finish_task_queue_run,
+            context_requeue, context_tasks, context_with_cleanup, executor_finish_task_queue_run,
             executor_preempt_timer_duration, executor_run_task_queues_idle, queues_preempted_last,
             task_queue_handle, ExecutorQueues, Held, Preempted, Runnable, Scheduler, TaskQueue,
         };

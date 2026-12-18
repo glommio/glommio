@@ -31,6 +31,7 @@ use smallvec::SmallVec;
 
 use crate::sys::source::{ConnectAddr, NativePath, RecvMsgStorage, SendMsgStorage, StatxStorage};
 use crate::{
+    idle::IdleWorkers,
     io::{FileScheduler, IoScheduler, ScheduledSource},
     sys::{
         self, blocking::BlockingThreadPool, common_flags, read_flags, DirectIo, DmaBuffer,
@@ -238,6 +239,7 @@ impl ReactorDriver for LinuxUringDriver {
 /// without extra indirection.
 pub(crate) struct Reactor {
     core: CoreReactor<LinuxUringDriver>,
+    pub(crate) idle_workers: IdleWorkers,
     record_io_latencies: bool,
 }
 
@@ -288,6 +290,7 @@ impl Reactor {
         };
         Ok(Reactor {
             core: CoreReactor::new(driver),
+            idle_workers: IdleWorkers::default(),
             record_io_latencies,
         })
     }

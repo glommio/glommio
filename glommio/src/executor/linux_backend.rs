@@ -249,10 +249,20 @@ impl ExecutorBackend for LinuxBackend {
         }
     }
 
+    #[inline(always)]
+    fn wants_idle(&self) -> bool {
+        self.reactor.idle_workers.has_workers()
+    }
+
+    fn on_idle(&self) {
+        self.reactor.idle_workers.run();
+    }
+
     fn on_shutdown(&self) {
         sys::get_sleep_notifier_for(self.id)
             .expect("executor's sleep notifier disappeared before shutdown")
             .close_foreign_wakes();
+        self.reactor.idle_workers.shutdown();
     }
 }
 

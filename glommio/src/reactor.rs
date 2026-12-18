@@ -5,10 +5,8 @@
 //!
 //!
 
-#[cfg(test)]
-use std::cell::Cell;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{btree_map::Entry, BTreeMap},
     fmt,
     future::Future,
@@ -106,6 +104,10 @@ pub(crate) struct LinuxUringDriver {
     /// `sys.notifier`'s `Arc`.
     executor_id: usize,
 
+    /// Fast-path guard avoiding `shared_channels` borrows and map scans on
+    /// passes where no shared channel has connecting or pending wakers.
+    has_shared_channel_waiters: Cell<bool>,
+
     shared_channels: RefCell<SharedChannels>,
 
     io_scheduler: Rc<IoScheduler>,
@@ -120,14 +122,36 @@ pub(crate) struct LinuxUringDriver {
 }
 
 impl LinuxUringDriver {
+    #[inline]
+    fn refresh_shared_channel_waiters(&self, channels: &SharedChannels) {
+        self.has_shared_channel_waiters
+            .set(!channels.connecting.is_empty() || !channels.pending.is_empty());
+    }
+
     /// Releases the channel registry before local or foreign wake callbacks.
+    #[inline]
     fn process_shared_channels(&self) -> usize {
-        let ready = self.shared_channels.borrow_mut().take_ready_wakers();
+        let processed = if self.has_shared_channel_waiters.get() {
+            self.process_shared_channels_slow()
+        } else {
+            0
+        };
+        processed + self.sys.process_foreign_wakes()
+    }
+
+    #[inline(never)]
+    fn process_shared_channels_slow(&self) -> usize {
+        let ready = {
+            let mut channels = self.shared_channels.borrow_mut();
+            let ready = channels.take_ready_wakers();
+            self.refresh_shared_channel_waiters(&channels);
+            ready
+        };
         let processed = ready.len();
         for waker in ready {
             wake!(waker);
         }
-        processed + self.sys.process_foreign_wakes()
+        processed
     }
 }
 
@@ -280,6 +304,7 @@ impl Reactor {
         let driver = LinuxUringDriver {
             preempt_status,
             executor_id,
+            has_shared_channel_waiters: Cell::new(false),
             shared_channels: RefCell::new(SharedChannels::new()),
             io_scheduler: Rc::new(IoScheduler::new()),
             sys,
@@ -401,6 +426,7 @@ impl Reactor {
             channels.pending.remove(&id),
             channels.connecting.remove(&id),
         );
+        self.refresh_shared_channel_waiters(&channels);
         drop(channels);
         drop(removed);
     }
@@ -431,6 +457,7 @@ impl Reactor {
                 (!current.will_wake(waker)).then(|| mem::replace(current, waker.clone()))
             }
         };
+        self.has_shared_channel_waiters.set(true);
         drop(channels);
         drop(replaced);
     }
@@ -439,17 +466,32 @@ impl Reactor {
     ///
     /// [`wait_for_shared_channel_peer`]: Self::wait_for_shared_channel_peer
     pub(crate) fn stop_waiting_for_shared_channel_peer(&self, id: u64) {
-        let removed = self.shared_channels.borrow_mut().connecting.remove(&id);
+        let removed = {
+            let mut channels = self.shared_channels.borrow_mut();
+            let removed = channels.connecting.remove(&id);
+            self.refresh_shared_channel_waiters(&channels);
+            removed
+        };
         drop(removed);
     }
 
     /// Queues `waker` for the half `id`, unless it is queued there already.
     pub(crate) fn add_shared_channel_waker(&self, id: u64, waker: &Waker) {
         let mut channels = self.shared_channels.borrow_mut();
-        let wakers = channels.pending.entry(id).or_default();
-        if !wakers.iter().any(|queued| queued.will_wake(waker)) {
-            wakers.push(waker.clone());
+        match channels.pending.entry(id) {
+            Entry::Occupied(mut slot) => {
+                let wakers = slot.get_mut();
+                if !wakers.iter().any(|queued| queued.will_wake(waker)) {
+                    wakers.push(waker.clone());
+                }
+            }
+            Entry::Vacant(slot) => {
+                let mut wakers = SmallVec::new();
+                wakers.push(waker.clone());
+                slot.insert(wakers);
+            }
         }
+        self.has_shared_channel_waiters.set(true);
     }
 
     pub(crate) fn alloc_dma_buffer(&self, size: usize) -> DmaBuffer {
@@ -1039,12 +1081,12 @@ impl Reactor {
     }
 
     pub(crate) fn process_shared_channels_by_id(&self, id: u64) -> usize {
-        let ready = self
-            .shared_channels
-            .borrow_mut()
-            .pending
-            .remove(&id)
-            .unwrap_or_default();
+        let ready = {
+            let mut channels = self.shared_channels.borrow_mut();
+            let ready = channels.pending.remove(&id).unwrap_or_default();
+            self.refresh_shared_channel_waiters(&channels);
+            ready
+        };
         let processed = ready.len();
         for waker in ready {
             wake!(waker);
@@ -1430,5 +1472,102 @@ mod tests {
         if let Some(id) = t3_id.take() {
             reactor.remove_timer(id);
         }
+    }
+
+    #[test]
+    fn add_shared_channel_waker_panic_on_clone_leaves_no_empty_slot_or_stale_flag() {
+        use std::task::{RawWaker, RawWakerVTable};
+
+        /// Builds a waker whose `clone` always panics.
+        ///
+        /// Soundness: the `RawWaker` carries a null data pointer that none of
+        /// the vtable callbacks ever dereference, and `VTABLE` is `'static`.
+        fn panicking_clone_waker() -> Waker {
+            unsafe fn panic_clone(_: *const ()) -> RawWaker {
+                panic!("waker clone panic");
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(panic_clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let bad_waker = panicking_clone_waker();
+
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let ch_id = 9_999_101;
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reactor.add_shared_channel_waker(ch_id, &bad_waker);
+        }));
+        assert!(res.is_err());
+        assert!(
+            !reactor
+                .shared_channels
+                .borrow()
+                .pending
+                .contains_key(&ch_id),
+            "panicking Waker::clone must not leave an empty SmallVec slot in pending"
+        );
+        assert!(
+            !reactor.has_shared_channel_waiters.get(),
+            "has_shared_channel_waiters must remain false after a panicking clone"
+        );
+    }
+
+    /// Verifies `has_shared_channel_waiters` tracks connecting registrations,
+    /// pending waker inserts and removals, and partial vs full drain passes.
+    #[test]
+    fn shared_channel_waiters_flag_tracks_insert_remove_and_drain_transitions() {
+        let (_ex, reactor) = reactor_with_latency_queue();
+        let ch_connect = 9_999_102;
+        let ch_tmp = 9_999_103;
+
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        let connected = Rc::new(Cell::new(false));
+        let peer_connected: Rc<dyn Fn() -> bool> = {
+            let connected = Rc::clone(&connected);
+            Rc::new(move || connected.get())
+        };
+        reactor.wait_for_shared_channel_peer(ch_connect, &peer_connected, Waker::noop());
+        assert!(reactor.has_shared_channel_waiters.get());
+        reactor.stop_waiting_for_shared_channel_peer(ch_connect);
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        reactor.add_shared_channel_waker(ch_tmp, Waker::noop());
+        assert!(reactor.has_shared_channel_waiters.get());
+        reactor.unregister_shared_channel(ch_tmp);
+        assert!(!reactor.has_shared_channel_waiters.get());
+
+        let ready_flag = Rc::new(Cell::new(true));
+        let not_ready_flag = Rc::new(Cell::new(false));
+        let ch_pending = reactor.register_shared_channel({
+            let ready_flag = Rc::clone(&ready_flag);
+            Box::new(move || usize::from(ready_flag.get()))
+        });
+        let ch_pending_not_ready = reactor.register_shared_channel({
+            let not_ready_flag = Rc::clone(&not_ready_flag);
+            Box::new(move || usize::from(not_ready_flag.get()))
+        });
+        reactor.add_shared_channel_waker(ch_pending, Waker::noop());
+        reactor.add_shared_channel_waker(ch_pending_not_ready, Waker::noop());
+        assert!(reactor.has_shared_channel_waiters.get());
+
+        assert_eq!(reactor.process_shared_channels(), 1);
+        assert!(
+            reactor.has_shared_channel_waiters.get(),
+            "flag must stay true while ch_pending_not_ready still waits"
+        );
+
+        not_ready_flag.set(true);
+        assert_eq!(reactor.process_shared_channels(), 1);
+        assert!(
+            !reactor.has_shared_channel_waiters.get(),
+            "flag must clear once all pending channels have been drained"
+        );
+
+        reactor.unregister_shared_channel(ch_pending);
+        reactor.unregister_shared_channel(ch_pending_not_ready);
     }
 }

@@ -340,6 +340,11 @@ impl<T: Send + Sized> ConnectedSender<T> {
     /// updates; should a push still find the slot taken, this waits again
     /// rather than failing.
     ///
+    /// # Panics
+    ///
+    /// Panics if it has to wait for room after the executor this sender
+    /// connected on was dropped. The receiver wakes only that executor.
+    ///
     /// # Examples
     /// ```
     /// use glommio::{channels::shared_channel, prelude::*};
@@ -381,7 +386,7 @@ impl<T: Send + Sized> ConnectedSender<T> {
             false => {
                 self.reactor
                     .upgrade()
-                    .unwrap()
+                    .expect("ConnectedSender: the executor it connected on was dropped")
                     .add_shared_channel_waker(self.id, cx.waker());
                 Poll::Pending
             }
@@ -457,6 +462,12 @@ impl<T: Send + Sized> ConnectedReceiver<T> {
     /// is that [`StreamExt`]'s [`next`] method takes a mutable reference to
     /// self. If the LocalReceiver is, say, behind an [`Rc`] it may be more
     /// ergonomic to `recv`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it has to wait for an item after the executor this receiver
+    /// connected on was dropped. The sender wakes only that executor. Polling
+    /// it as a [`Stream`] panics the same way.
     ///
     /// # Examples
     /// ```
@@ -553,7 +564,7 @@ impl<T: Send + Sized> ConnectedReceiver<T> {
             Err(TryRecvError::Empty) => {
                 self.reactor
                     .upgrade()
-                    .unwrap()
+                    .expect("ConnectedReceiver: the executor it connected on was dropped")
                     .add_shared_channel_waker(self.id, cx.waker());
                 Poll::Pending
             }
@@ -1952,5 +1963,80 @@ mod test {
             took < POST_DROP_DEADLINE / 2,
             "the parked receiver waited {took:?} after post-drop try_send + close"
         );
+    }
+
+    /// A sender that outlives the executor it connected on can still send
+    /// while there is room, but cannot wait for room on another executor.
+    /// Checks we now give a proper developer error instead of a cryptic
+    /// internal unwind crash
+    #[test]
+    #[should_panic(expected = "ConnectedSender: the executor it connected on was dropped")]
+    fn a_sender_cannot_wait_for_room_after_its_executor_drops() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel::<()>();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // Receiver executor, kept alive for duration of test
+        let receiver = crate::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let rx = rx.connect().await;
+                connected_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                drop(rx);
+            })
+            .unwrap();
+
+        // Setup the sender to outlive the executor
+        let first = crate::LocalExecutor::default();
+        let tx = first.run(tx.connect());
+        connected_rx.recv().unwrap();
+        drop(first);
+
+        // First send never has to touch executor so succeeds (`wait_for_room` match evaluates to true)
+        let second = crate::LocalExecutor::default();
+        second
+            .run(tx.send(1))
+            .expect("a send with room does not wait");
+
+        // This one panics as it waits for room in the reactor that no longer exists
+        let waited =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| second.run(tx.send(2))));
+        drop(release);
+        receiver.join().unwrap();
+        std::panic::resume_unwind(waited.expect_err("a send that has to wait must panic"));
+    }
+
+    /// A receiver that outlives the executor it connected on can still take
+    /// a queued item, but cannot wait for one on another executor.
+    #[test]
+    #[should_panic(expected = "ConnectedReceiver: the executor it connected on was dropped")]
+    fn a_receiver_cannot_wait_for_an_item_after_its_executor_drops() {
+        let (tx, rx) = new_bounded::<u32>(1);
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = crate::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let tx = tx.connect().await;
+                tx.try_send(1).unwrap();
+                sent_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                drop(tx);
+            })
+            .unwrap();
+        let first = crate::LocalExecutor::default();
+        let rx = first.run(rx.connect());
+        sent_rx.recv().unwrap();
+        drop(first);
+        let second = crate::LocalExecutor::default();
+        assert_eq!(
+            second.run(rx.recv()),
+            Some(1),
+            "a queued item needs no wait"
+        );
+        let waited =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| second.run(rx.recv())));
+        drop(release);
+        sender.join().unwrap();
+        std::panic::resume_unwind(waited.expect_err("a recv that has to wait must panic"));
     }
 }

@@ -65,6 +65,7 @@ enum UringOpDescriptor {
     Fallocate(u64, u64, libc::c_int),
     StatxFd,
     Timeout(*const crate::sys::KernelTimespec, u32),
+    TimeoutAbs(*const crate::sys::KernelTimespec, u32),
     TimeoutRemove(u64),
     SockSend(*const u8, usize, i32),
     SockSendMsg(i32),
@@ -749,6 +750,12 @@ where
         UringOpDescriptor::Timeout(timespec, events) => {
             opcode::Timeout::new(timespec as *const types::Timespec)
                 .count(events)
+                .build()
+        }
+        UringOpDescriptor::TimeoutAbs(timespec, events) => {
+            opcode::Timeout::new(timespec as *const types::Timespec)
+                .count(events)
+                .flags(types::TimeoutFlags::ABS)
                 .build()
         }
         UringOpDescriptor::TimeoutRemove(timer) => opcode::TimeoutRemove::new(timer).build(),
@@ -2258,6 +2265,10 @@ struct SleepableRing {
     task_queue_stats: AHashMap<TaskQueueHandle, RingIoStats>,
     source_map: Rc<RefCell<SourceMap>>,
     in_kernel: usize,
+    /// Number of SQEs from the front of the kernel SQ that must still be
+    /// submitted before the currently installed `eventfd` read SQE is in the
+    /// kernel (`0` when no `eventfd` read is waiting submission).
+    eventfd_pending_sqes: usize,
     /// Persistent `IORING_POLL_ADD_MULTI` SQEs pushed to this ring (waiting
     /// submission or in kernel) and not yet retired. Excluded from throughput
     /// preemption depth accounting so idle open sockets do not arm the
@@ -2485,6 +2496,7 @@ impl SleepableRing {
             task_queue_stats: AHashMap::new(),
             source_map,
             in_kernel: 0,
+            eventfd_pending_sqes: 0,
             persistent_in_kernel: 0,
             throttle_epoch: 1,
             deferred_throttle_checks: Vec::new(),
@@ -2553,6 +2565,7 @@ impl SleepableRing {
             task_queue_stats: AHashMap::new(),
             source_map,
             in_kernel: 0,
+            eventfd_pending_sqes: 0,
             persistent_in_kernel: 0,
             throttle_epoch: 1,
             deferred_throttle_checks: Vec::new(),
@@ -2806,6 +2819,7 @@ impl SleepableRing {
                 record_stats(self, &mut src, &res);
                 if let SourceType::ForeignNotifier(_, installed) = &mut src.source_type {
                     *installed = false;
+                    debug_assert_eq!(self.eventfd_pending_sqes, 0);
                 }
                 res
             },
@@ -2940,6 +2954,13 @@ impl SleepableRing {
     /// out with the next submit, and the ring cannot sleep until it has.
     /// Calling it uninstalled would queue a second read into the same buffer.
     fn install_eventfd(&mut self, eventfd_src: &Source) -> bool {
+        self.install_eventfd_inner(eventfd_src, true)
+    }
+
+    /// Queues the `eventfd` read SQE on this ring, optionally deferring
+    /// `submit_sqes()` so callers about to call [`Self::sleep_direct`] can
+    /// submit the read and wait in a single `io_uring_enter`.
+    fn install_eventfd_inner(&mut self, eventfd_src: &Source, submit: bool) -> bool {
         if !self.ring.submission().is_full() {
             let op = UringDescriptor {
                 fd: eventfd_src.raw(),
@@ -2959,15 +2980,136 @@ impl SleepableRing {
                     .push(&entry)
                     .expect("submission queue was checked to have room");
             }
+            self.eventfd_pending_sqes = self.ring.submission().len();
 
             match &mut *eventfd_src.source_type_mut() {
                 SourceType::ForeignNotifier(_, installed) => *installed = true,
                 _ => unreachable!("Expected ForeignNotifier source type"),
             }
-            let _ = self.submit_sqes();
+            if submit {
+                let _ = self.submit_sqes();
+            }
             true
         } else {
             false
+        }
+    }
+
+    /// Whether `eventfd_src` is installed and its read SQE has actually been
+    /// submitted to the kernel (not still queued in the SQ after a deferred
+    /// install or transient submit failure).
+    #[inline]
+    fn is_eventfd_submitted(&self, eventfd_src: &Source) -> bool {
+        eventfd_src.is_installed().unwrap() && self.eventfd_pending_sqes == 0
+    }
+
+    /// Submits a single standalone absolute `IORING_OP_TIMEOUT`
+    /// (`IORING_TIMEOUT_ABS` on `CLOCK_MONOTONIC`) directly to this ring when
+    /// its kernel SQ is empty and has room, used to promote a lazy preemption
+    /// timer mid-slice without draining unrelated queued submissions, drifting
+    /// across a deschedule, or risking partial-submit ambiguity.
+    ///
+    /// `abs_monotonic` must fit in `TimeSpec64` without saturating (verified by
+    /// the caller). Returns `Some(src)` only if the kernel accepted this exact
+    /// timeout SQE (`submit_sqes() == Ok(1)`). On transient submit failures
+    /// (`EBUSY`, `EAGAIN`, `EINTR`), drops `src` (queueing cancellation for the
+    /// next reactor pass) and leaves `waiting_kernel_submission() == 1` so
+    /// further promotion attempts during the same slice become no-ops instead
+    /// of accumulating duplicate timeouts.
+    fn try_submit_timeout_direct_abs(&mut self, abs_monotonic: Duration) -> Option<Source> {
+        if self.waiting_kernel_submission() != 0 || self.ring.submission().is_full() {
+            return None;
+        }
+        let Ok(mut source_map) = self.source_map.try_borrow_mut() else {
+            return None;
+        };
+        let source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Timeout(TimeoutSpec::from_duration(abs_monotonic), 0),
+            None,
+            None,
+        );
+        let op = match &*source.source_type() {
+            SourceType::Timeout(ts, events) => {
+                UringOpDescriptor::TimeoutAbs(ts.as_raw_ptr(), *events)
+            }
+            _ => unreachable!(),
+        };
+        let id = source_map.add_source(&source, self.submission_queue.clone());
+        let desc = UringDescriptor {
+            args: op,
+            fd: -1,
+            flags: squeue::Flags::empty(),
+            user_data: to_user_data(id),
+        };
+        let entry = fill_sqe(&desc, |_| None, &mut source_map);
+        drop(source_map);
+        source
+            .inner
+            .borrow_mut()
+            .enqueued
+            .as_mut()
+            .expect("source was just added to source_map")
+            .status = EnqueuedStatus::Dispatched;
+        // SAFETY: `self.ring.submission().is_full()` was checked above so the
+        // SQ has room for `entry`. `entry` carries `ts.as_raw_ptr()` from
+        // `TimeoutSpec::Pinned`, and `source_map` retains a strong
+        // `Pin<Rc<RefCell<InnerSource>>>` clone until the timeout's CQE retires
+        // the source (or ring teardown drops `self.ring` before `source_map`),
+        // so the pinned timespec stays valid even if `submit_sqes()` fails,
+        // `drop(source)` queues cancellation, and the SQE remains pending in
+        // the SQ until a later pass submits it.
+        unsafe {
+            self.ring
+                .submission()
+                .push(&entry)
+                .expect("submission queue was checked to have room");
+        }
+        match self.submit_sqes() {
+            Ok(1) => Some(source),
+            _ => {
+                drop(source);
+                None
+            }
+        }
+    }
+
+    /// Sleeps directly on this ring (used for `latency_ring` when all other
+    /// rings have zero in-flight or queued operations), submitting any pending
+    /// SQEs (such as a freshly queued `eventfd` read or `user_timer`) and
+    /// waiting for at least one completion in a single `io_uring_enter`.
+    ///
+    /// Returns `Ok(true)` if the wait succeeded, or `Ok(false)` if the wait
+    /// returned a transient error (`EBUSY`, `EAGAIN`, `EINTR`, or an injected
+    /// test failure) or failed to submit all pending SQEs.
+    fn sleep_direct(&mut self) -> io::Result<bool> {
+        let pending = self.waiting_kernel_submission();
+        #[cfg(test)]
+        if let Some(err) = sys::test_support::take_submit_failure(self.name) {
+            let _ = Err::<usize, _>(err)
+                .or_else(Reactor::busy_ok)
+                .or_else(Reactor::again_ok)
+                .or_else(Reactor::intr_ok)?;
+            return Ok(false);
+        }
+        #[cfg(test)]
+        {
+            self.enter_count += 1;
+        }
+        match self.ring.submit_and_wait(1) {
+            Ok(submitted) => {
+                self.in_kernel += submitted;
+                self.eventfd_pending_sqes = self.eventfd_pending_sqes.saturating_sub(submitted);
+                Ok(pending == 0 || submitted == pending)
+            }
+            Err(err) => {
+                let _ = Err::<usize, _>(err)
+                    .or_else(Reactor::busy_ok)
+                    .or_else(Reactor::again_ok)
+                    .or_else(Reactor::intr_ok)?;
+                Ok(false)
+            }
         }
     }
 
@@ -3039,6 +3181,7 @@ impl SleepableRing {
                 .or_else(Reactor::again_ok)
                 .or_else(Reactor::intr_ok)?;
             self.in_kernel += submitted;
+            self.eventfd_pending_sqes = self.eventfd_pending_sqes.saturating_sub(submitted);
             if submitted != links.len() {
                 Err(io::Error::from_raw_os_error(libc::EBUSY))
             } else {
@@ -3183,6 +3326,7 @@ impl UringCommon for SleepableRing {
             self.ring.submit()?
         };
         self.in_kernel += x;
+        self.eventfd_pending_sqes = self.eventfd_pending_sqes.saturating_sub(x);
         Ok(x)
     }
 
@@ -3284,6 +3428,14 @@ impl UringCommon for SleepableRing {
     }
 }
 
+/// Outcome of converting an `Instant` deadline to an absolute `CLOCK_MONOTONIC`
+/// timestamp for `IORING_OP_TIMEOUT | IORING_TIMEOUT_ABS`.
+enum MonotonicDeadline {
+    At(Duration),
+    Expired,
+    Unavailable,
+}
+
 /// Pairs the lazily created socket `SleepableRing` with direct handles to its
 /// submission queue and optional provided-buffer ring so `poll_ready_multi` and
 /// `recv_buffers` can run without borrowing `RefCell<SleepableRing>` (for
@@ -3328,6 +3480,14 @@ pub(crate) struct Reactor {
     /// Read only while that is set, so that registering a latency timer can
     /// tell without reading the clock whether a pass comes before it.
     latency_preemption_fires_by: Cell<Option<Instant>>,
+    /// Userspace deadline for a lazily-armed preemption timer. Avoids arming
+    /// and cancelling a kernel `IORING_OP_TIMEOUT` on short wake-handle-park
+    /// bursts while promoting to a real kernel timeout after
+    /// [`LAZY_PREEMPT_PROMOTE_CHECKS`] polls so sustained slices keep the 2 ns
+    /// CQ-ring check.
+    lazy_preempt_deadline: Cell<Option<Instant>>,
+    lazy_preempt_checks: Cell<u8>,
+    lazy_preempt_expired: Cell<bool>,
     /// A timeout for the earliest timer registered from a `Latency::Matters`
     /// queue. Timers live in a wheel that only a reactor pass reads, so
     /// without it a task holding the CPU would learn that such a timer came
@@ -3672,6 +3832,9 @@ impl Reactor {
             latency_preemption_timeout_src: Cell::new(None),
             latency_preemption_armed_for: Cell::new(None),
             latency_preemption_fires_by: Cell::new(None),
+            lazy_preempt_deadline: Cell::new(None),
+            lazy_preempt_checks: Cell::new(0),
+            lazy_preempt_expired: Cell::new(false),
             latency_timer_src: Cell::new(None),
             latency_timer_armed_for: Cell::new(None),
             latency_timer_deferred: Cell::new(false),
@@ -4155,9 +4318,9 @@ impl Reactor {
 
     pub(crate) fn install_eventfd(&self) {
         if !self.eventfd_src.is_installed().unwrap() {
-            self.latency_ring
-                .borrow_mut()
-                .install_eventfd(&self.eventfd_src);
+            if let Ok(mut lat_ring) = self.latency_ring.try_borrow_mut() {
+                lat_ring.install_eventfd(&self.eventfd_src);
+            }
         }
     }
 
@@ -4662,18 +4825,16 @@ impl Reactor {
     /// We may not be able to register an `SQE` at this point, so we return an
     /// Error and will just not sleep.
     fn link_rings_and_sleep(&self, ring: &mut SleepableRing, fds: &[RawFd]) -> io::Result<()> {
-        let links: Vec<Source> = fds
-            .iter()
-            .map(|&fd| {
-                Source::new(
-                    IoRequirements::default(),
-                    fd,
-                    SourceType::LinkRings,
-                    None,
-                    None,
-                )
-            })
-            .collect();
+        let mut links: SmallVec<[Source; 2]> = SmallVec::with_capacity(fds.len());
+        for &fd in fds {
+            links.push(Source::new(
+                IoRequirements::default(),
+                fd,
+                SourceType::LinkRings,
+                None,
+                None,
+            ));
+        }
         ring.sleep(&links).or_else(Self::busy_ok).map(|_| {})
     }
 
@@ -4930,7 +5091,9 @@ impl Reactor {
                     consume_rings!(into &mut woke; sock_ring);
                 }
                 if !may_sleep {
-                    let slice_expired = lat_ring.waiting_kernel_collection() > 0;
+                    let slice_expired = sock_ring.inline_enter_spent
+                        && (lat_ring.waiting_kernel_collection() > 0
+                            || self.lazy_preempt_is_expired());
                     sock_ring.run_deferred_work_for_pass(slice_expired)?;
                     sock_ring.flush_pending_taskrun()?;
                     consume_rings!(into &mut woke; sock_ring);
@@ -4978,18 +5141,35 @@ impl Reactor {
             non_throughput_in_flight + count_live_submissions(submissions, &source_map)
                 >= self.ring_depth()
         };
+        let mut armed_throughput = false;
         if should_arm_throughput {
-            self.throughput_preemption_timeout_src.set(Some(
-                main_ring.prepare_throughput_preemption_timer(
-                    self.ring_depth() as u32,
-                    self.eventfd_src.raw(),
-                ),
-            ));
+            if !self.eventfd_src.is_installed().unwrap() {
+                if lat_ring.ring.submission().is_full() {
+                    flush_cancellations!(into &mut woke; lat_ring);
+                    flush_rings!(lat_ring)?;
+                }
+                lat_ring.install_eventfd(&self.eventfd_src);
+            } else if lat_ring.eventfd_pending_sqes > 0 {
+                flush_cancellations!(into &mut woke; lat_ring);
+                flush_rings!(lat_ring)?;
+            }
+            if lat_ring.is_eventfd_submitted(&self.eventfd_src) {
+                self.throughput_preemption_timeout_src.set(Some(
+                    main_ring.prepare_throughput_preemption_timer(
+                        self.ring_depth() as u32,
+                        self.eventfd_src.raw(),
+                    ),
+                ));
+                armed_throughput = true;
+            }
         }
 
         flush_cancellations!(into &mut woke; lat_ring, poll_ring, main_ring);
         flush_rings!(lat_ring, poll_ring, main_ring)?;
         consume_rings!(into &mut woke; lat_ring, poll_ring, main_ring);
+        if armed_throughput && !self.eventfd_src.is_installed().unwrap() {
+            lat_ring.install_eventfd(&self.eventfd_src);
+        }
         if !main_ring
             .submission_queue()
             .borrow()
@@ -5037,9 +5217,20 @@ impl Reactor {
             }
         }
 
+        let main_busy = main_ring.in_kernel() > 0 || main_ring.waiting_kernel_submission() > 0;
+        let sock_busy = sock_ring.as_deref_mut().is_some_and(|ring| {
+            ring.in_kernel() > 0 || ring.waiting_kernel_submission() > 0 || ring.needs_getevents()
+        });
+        let direct_lat_sleep = !main_busy && !sock_busy;
+
         if should_sleep && !self.eventfd_src.is_installed().unwrap() {
-            lat_ring.install_eventfd(&self.eventfd_src);
-            should_sleep = self.eventfd_src.is_installed().unwrap() && lat_ring.can_sleep();
+            if direct_lat_sleep {
+                lat_ring.install_eventfd_inner(&self.eventfd_src, false);
+                should_sleep = self.eventfd_src.is_installed().unwrap();
+            } else {
+                lat_ring.install_eventfd(&self.eventfd_src);
+                should_sleep = self.eventfd_src.is_installed().unwrap() && lat_ring.can_sleep();
+            }
         }
 
         after_drain(self);
@@ -5049,16 +5240,32 @@ impl Reactor {
             drop(settled);
             drop(self.latency_preemption_timeout_src.take());
             self.latency_preemption_armed_for.set(None);
+            self.latency_preemption_fires_by.set(None);
+            self.lazy_preempt_deadline.set(None);
+            self.lazy_preempt_checks.set(0);
+            self.lazy_preempt_expired.set(false);
 
             if let Some(dur) = user_timer() {
                 self.latency_preemption_timeout_src
                     .set(Some(lat_ring.prepare_latency_preemption_timer(dur)));
-                should_sleep = flush_rings!(lat_ring)? > 0;
+                if direct_lat_sleep {
+                    let q = lat_ring.submission_queue();
+                    let mut queue = q.borrow_mut();
+                    lat_ring
+                        .consume_sqe_queue(&mut queue.submissions, false)
+                        .or_else(Self::busy_ok)
+                        .or_else(Self::again_ok)
+                        .or_else(Self::intr_ok)?;
+                    should_sleep = queue.submissions.is_empty();
+                } else {
+                    should_sleep = flush_rings!(lat_ring)? > 0;
+                }
             }
             if should_sleep {
                 debug_assert!(self.eventfd_src.is_installed().unwrap());
                 drop((poll_ring, main_ring, lat_ring, sock_ring));
-                self.notifier.sleep_unless_woken(
+                let mut direct_sleep_ok = true;
+                let _ = self.notifier.sleep_unless_woken(
                     || process_remote_channels() + self.flush_syscall_thread(),
                     || {
                         let mut poll_ring = self.poll_ring.borrow_mut();
@@ -5071,7 +5278,9 @@ impl Reactor {
                                 || main_ring.waiting_kernel_submission() > 0
                                 || main_ring.needs_getevents()
                                 || !main_ring.deferred_wakes.is_empty()
-                                || !lat_ring.submission_queue().borrow().submissions.is_empty()
+                                || !lat_ring.submission_queue().borrow().is_empty()
+                                || lat_ring.needs_getevents()
+                                || !lat_ring.deferred_wakes.is_empty()
                                 || sock_ring.as_deref_mut().is_some_and(|ring| {
                                     !ring.submission_queue().borrow().is_empty()
                                         || ring.waiting_kernel_submission() > 0
@@ -5079,53 +5288,120 @@ impl Reactor {
                                         || !ring.deferred_wakes.is_empty()
                                 });
                         if self.eventfd_src.is_installed().unwrap() {
+                            let mut used_direct_sleep = false;
                             if !has_unsubmitted_work {
-                                let sleep_on_socket =
+                                let main_busy = main_ring.in_kernel() > 0
+                                    || main_ring.waiting_kernel_submission() > 0;
+                                let sock_busy =
                                     sock_ring.as_deref_mut().is_some_and(|ring| !ring.is_idle());
-                                if sleep_on_socket {
-                                    self.link_rings_and_sleep(
-                                        sock_ring.as_deref_mut().unwrap(),
-                                        &self.link_fds,
-                                    )
-                                    .expect("some error");
+                                let needs_link_sleep = main_busy || sock_busy;
+                                let can_link_sleep = if needs_link_sleep
+                                    && lat_ring.waiting_kernel_submission() > 0
+                                {
+                                    flush_rings!(lat_ring)?;
+                                    if lat_ring.waiting_kernel_submission() > 0
+                                        || !lat_ring.can_sleep()
+                                    {
+                                        direct_sleep_ok = false;
+                                        false
+                                    } else {
+                                        true
+                                    }
                                 } else {
-                                    self.link_rings_and_sleep(&mut main_ring, &self.link_fds[1..])
-                                        .expect("some error");
+                                    true
+                                };
+                                if can_link_sleep {
+                                    match (sock_ring.as_deref_mut(), main_busy, sock_busy) {
+                                        (Some(sock_ring), true, true) => self
+                                            .link_rings_and_sleep(sock_ring, &self.link_fds)
+                                            .expect("some error"),
+                                        (Some(sock_ring), false, true) => self
+                                            .link_rings_and_sleep(sock_ring, &self.link_fds[1..])
+                                            .expect("some error"),
+                                        (_, true, false) => self
+                                            .link_rings_and_sleep(
+                                                &mut main_ring,
+                                                &self.link_fds[1..],
+                                            )
+                                            .expect("some error"),
+                                        _ => {
+                                            used_direct_sleep = true;
+                                            direct_sleep_ok = lat_ring.sleep_direct()?;
+                                        }
+                                    }
                                 }
                             }
-                            flush_cancellations!(into &mut 0; lat_ring, poll_ring, main_ring);
-                            flush_rings!(lat_ring, poll_ring, main_ring)?;
-                            consume_rings!(into &mut 0; lat_ring, poll_ring, main_ring);
-                            if !main_ring
-                                .submission_queue()
-                                .borrow()
-                                .cancellations
-                                .is_empty()
-                            {
-                                Self::flush_post_consume_cancellations(&mut main_ring, &mut 0);
-                            }
-                            if sock_ring.is_none() {
-                                sock_ring = self.socket_ring().map(|ring| ring.borrow_mut());
-                            }
-                            if let Some(sock_ring) = sock_ring.as_deref_mut() {
-                                if !sock_ring.is_idle() {
-                                    flush_cancellations!(into &mut 0; sock_ring);
-                                    flush_rings!(sock_ring)?;
-                                    sock_ring.flush_pending_taskrun()?;
-                                    consume_rings!(into &mut 0; sock_ring);
-                                    Self::flush_post_consume_cancellations_both(
-                                        &mut main_ring,
-                                        sock_ring,
-                                        &mut 0,
-                                    );
+                            if used_direct_sleep {
+                                consume_rings!(into &mut 0; lat_ring);
+                                if !main_ring
+                                    .submission_queue()
+                                    .borrow()
+                                    .cancellations
+                                    .is_empty()
+                                {
+                                    Self::flush_post_consume_cancellations(&mut main_ring, &mut 0);
+                                }
+                                if sock_ring.is_none() {
+                                    sock_ring = self.socket_ring().map(|ring| ring.borrow_mut());
+                                }
+                                if let Some(sock_ring) = sock_ring.as_deref_mut() {
+                                    if !sock_ring.submission_queue().borrow().is_empty()
+                                        || sock_ring.needs_kernel_enter()
+                                    {
+                                        flush_cancellations!(into &mut 0; sock_ring);
+                                        flush_rings!(sock_ring)?;
+                                        sock_ring.flush_pending_taskrun()?;
+                                        consume_rings!(into &mut 0; sock_ring);
+                                        Self::flush_post_consume_cancellations_both(
+                                            &mut main_ring,
+                                            sock_ring,
+                                            &mut 0,
+                                        );
+                                    }
+                                }
+                            } else {
+                                flush_cancellations!(into &mut 0; lat_ring, poll_ring, main_ring);
+                                flush_rings!(lat_ring, poll_ring, main_ring)?;
+                                consume_rings!(into &mut 0; lat_ring, poll_ring, main_ring);
+                                if !main_ring
+                                    .submission_queue()
+                                    .borrow()
+                                    .cancellations
+                                    .is_empty()
+                                {
+                                    Self::flush_post_consume_cancellations(&mut main_ring, &mut 0);
+                                }
+                                if sock_ring.is_none() {
+                                    sock_ring = self.socket_ring().map(|ring| ring.borrow_mut());
+                                }
+                                if let Some(sock_ring) = sock_ring.as_deref_mut() {
+                                    if !sock_ring.is_idle() {
+                                        flush_cancellations!(into &mut 0; sock_ring);
+                                        flush_rings!(sock_ring)?;
+                                        sock_ring.flush_pending_taskrun()?;
+                                        consume_rings!(into &mut 0; sock_ring);
+                                        Self::flush_post_consume_cancellations_both(
+                                            &mut main_ring,
+                                            sock_ring,
+                                            &mut 0,
+                                        );
+                                    }
                                 }
                             }
                         }
                         Ok(())
                     },
                 )?;
+                if !direct_sleep_ok {
+                    should_sleep = false;
+                }
                 main_ring = self.main_ring.borrow_mut();
                 lat_ring = self.latency_ring.borrow_mut();
+            }
+            if lat_ring.waiting_kernel_submission() > 0 {
+                flush_cancellations!(into &mut 0; lat_ring);
+                flush_rings!(lat_ring)?;
+                consume_rings!(into &mut 0; lat_ring);
             }
             Settled(())
         } else {
@@ -5139,14 +5415,169 @@ impl Reactor {
             let fires_by = now.checked_add(preempt);
             self.latency_preemption_armed_for.set(Some(preempt));
             self.latency_preemption_fires_by.set(fires_by);
-            self.latency_preemption_timeout_src
-                .set(Some(lat_ring.prepare_latency_preemption_timer(preempt)));
-            self.arm_latency_timer_beyond(&mut lat_ring, now, fires_by);
-            flush_cancellations!(into &mut 0; lat_ring);
-            flush_rings!(lat_ring, main_ring)?;
+            if self.latency_timer_beyond.get().is_none()
+                && self.latency_timer_armed_for.get().is_none()
+                && preempt >= Self::LAZY_PREEMPT_MIN_DURATION
+            {
+                if let Some(deadline) = fires_by {
+                    if let Some(prev) = self.latency_preemption_timeout_src.take() {
+                        drop(prev);
+                        flush_cancellations!(into &mut 0; lat_ring);
+                        flush_rings!(lat_ring)?;
+                    }
+                    self.lazy_preempt_deadline.set(Some(deadline));
+                    self.lazy_preempt_checks.set(0);
+                    self.lazy_preempt_expired.set(false);
+                } else {
+                    self.arm_kernel_preempt_timer(
+                        &mut lat_ring,
+                        &mut main_ring,
+                        preempt,
+                        now,
+                        fires_by,
+                    )?;
+                }
+            } else {
+                self.arm_kernel_preempt_timer(
+                    &mut lat_ring,
+                    &mut main_ring,
+                    preempt,
+                    now,
+                    fires_by,
+                )?;
+            }
         }
 
         Ok(should_sleep)
+    }
+
+    /// Minimum preemption slice eligible for lazy userspace deadline tracking.
+    const LAZY_PREEMPT_MIN_DURATION: Duration = Duration::from_millis(1);
+
+    /// Number of `need_preempt()` polls within a slice before a lazy preemption
+    /// timer is promoted to a kernel `IORING_OP_TIMEOUT` so sustained loops
+    /// keep the 2 ns CQ-ring check.
+    const LAZY_PREEMPT_PROMOTE_CHECKS: u8 = 16;
+
+    /// Minimum remaining slice time worth submitting a promoted kernel timeout.
+    const LAZY_PREEMPT_MIN_PROMOTE_REMAINING: Duration = Duration::from_micros(250);
+
+    fn arm_kernel_preempt_timer(
+        &self,
+        lat_ring: &mut SleepableRing,
+        main_ring: &mut SleepableRing,
+        preempt: Duration,
+        now: Instant,
+        fires_by: Option<Instant>,
+    ) -> io::Result<()> {
+        self.lazy_preempt_deadline.set(None);
+        self.lazy_preempt_checks.set(0);
+        self.lazy_preempt_expired.set(false);
+        self.latency_preemption_timeout_src
+            .set(Some(lat_ring.prepare_latency_preemption_timer(preempt)));
+        self.arm_latency_timer_beyond(lat_ring, now, fires_by);
+        flush_cancellations!(into &mut 0; lat_ring);
+        flush_rings!(lat_ring, main_ring)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn lazy_preempt_is_expired(&self) -> bool {
+        if self.lazy_preempt_expired.get() {
+            return true;
+        }
+        self.lazy_preempt_deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Checks whether a lazily-armed preemption deadline has expired, promoting
+    /// to a kernel `IORING_OP_TIMEOUT` once the slice makes
+    /// [`Self::LAZY_PREEMPT_PROMOTE_CHECKS`] polls.
+    #[inline(always)]
+    pub(crate) fn check_lazy_preempt(&self) -> bool {
+        if self.lazy_preempt_deadline.get().is_none() {
+            return false;
+        }
+        self.check_lazy_preempt_slow()
+    }
+
+    /// Converts an `Instant` deadline into an absolute `CLOCK_MONOTONIC`
+    /// `Duration` suitable for `IORING_OP_TIMEOUT | IORING_TIMEOUT_ABS` without
+    /// drifting later across deschedules.
+    ///
+    /// Samples `CLOCK_MONOTONIC` before `Instant::now()` so any stall between
+    /// the two reads can only make the resulting absolute timestamp slightly
+    /// earlier, never later than `deadline`.
+    fn monotonic_abs_deadline_for(deadline: Instant) -> MonotonicDeadline {
+        let Ok(ts) = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC) else {
+            return MonotonicDeadline::Unavailable;
+        };
+        let (Ok(secs), Ok(nanos)) = (u64::try_from(ts.tv_sec()), u32::try_from(ts.tv_nsec()))
+        else {
+            return MonotonicDeadline::Unavailable;
+        };
+        if nanos >= 1_000_000_000 {
+            return MonotonicDeadline::Unavailable;
+        }
+        let mono_now = Duration::new(secs, nanos);
+        let now = Instant::now();
+        if now >= deadline {
+            return MonotonicDeadline::Expired;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let Some(abs) = mono_now.checked_add(remaining) else {
+            return MonotonicDeadline::Unavailable;
+        };
+        if i64::try_from(abs.as_secs()).is_err() {
+            return MonotonicDeadline::Unavailable;
+        }
+        MonotonicDeadline::At(abs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_lazy_preempt_slow(&self) -> bool {
+        let Some(deadline) = self.lazy_preempt_deadline.get() else {
+            return false;
+        };
+        if self.lazy_preempt_expired.get() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            self.lazy_preempt_expired.set(true);
+            return true;
+        }
+        let checks = self.lazy_preempt_checks.get().saturating_add(1);
+        if checks >= Self::LAZY_PREEMPT_PROMOTE_CHECKS
+            && deadline.saturating_duration_since(now) >= Self::LAZY_PREEMPT_MIN_PROMOTE_REMAINING
+        {
+            match Self::monotonic_abs_deadline_for(deadline) {
+                MonotonicDeadline::Expired => {
+                    self.lazy_preempt_expired.set(true);
+                    return true;
+                }
+                MonotonicDeadline::Unavailable => {}
+                MonotonicDeadline::At(abs_deadline) => {
+                    if let Ok(mut lat_ring) = self.latency_ring.try_borrow_mut() {
+                        if let Some(src) = lat_ring.try_submit_timeout_direct_abs(abs_deadline) {
+                            if Instant::now() >= deadline {
+                                drop(src);
+                                self.lazy_preempt_expired.set(true);
+                                return true;
+                            }
+                            self.lazy_preempt_deadline.set(None);
+                            self.lazy_preempt_checks.set(0);
+                            self.latency_preemption_timeout_src.set(Some(src));
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        self.lazy_preempt_checks.set(checks);
+        false
     }
 
     /// Gives up the held timer unless it is exactly the preempt timer still
@@ -5157,6 +5588,19 @@ impl Reactor {
     /// Called before the flush so a discarded timer's cancellation leaves with
     /// it. Deliberately not a decision: it only ever gives up, never installs.
     fn discard_unusable_preempt_timer(&self, wanted: Option<Duration>, may_sleep: bool) {
+        let keep_lazy = !may_sleep
+            && wanted.is_some()
+            && self.latency_preemption_armed_for.get() == wanted
+            && !self.lazy_preempt_expired.get()
+            && self
+                .lazy_preempt_deadline
+                .get()
+                .is_some_and(|deadline| Instant::now() < deadline);
+        if !keep_lazy {
+            self.lazy_preempt_deadline.set(None);
+            self.lazy_preempt_checks.set(0);
+            self.lazy_preempt_expired.set(false);
+        }
         match self.latency_preemption_timeout_src.take() {
             Some(src)
                 if !may_sleep
@@ -5168,7 +5612,10 @@ impl Reactor {
             }
             unusable => {
                 drop(unusable);
-                self.latency_preemption_armed_for.set(None);
+                if !keep_lazy {
+                    self.latency_preemption_armed_for.set(None);
+                    self.latency_preemption_fires_by.set(None);
+                }
             }
         }
     }
@@ -5303,6 +5750,15 @@ impl Reactor {
         {
             return Ok(());
         }
+        if let Some(deadline) = self.lazy_preempt_deadline.get() {
+            if let Some(new_deadline) = Instant::now().checked_add(latency) {
+                if new_deadline < deadline {
+                    self.lazy_preempt_deadline.set(Some(new_deadline));
+                    self.latency_preemption_fires_by.set(Some(new_deadline));
+                }
+            }
+            return Ok(());
+        }
         match Instant::now().checked_add(latency) {
             Some(deadline) => self.hasten_latency_timer(deadline),
             None => Ok(()),
@@ -5320,9 +5776,17 @@ impl Reactor {
     /// ends.
     fn preempt_timer_pending(&self) -> bool {
         let held = self.latency_preemption_timeout_src.take();
-        let pending = held.as_ref().is_some_and(|held| held.result().is_none());
+        let kernel_pending = held.as_ref().is_some_and(|held| held.result().is_none());
         self.latency_preemption_timeout_src.set(held);
-        pending
+        if kernel_pending {
+            return true;
+        }
+        if self.lazy_preempt_expired.get() {
+            return false;
+        }
+        self.lazy_preempt_deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() < deadline)
     }
 
     /// Forgets what an earlier pass recorded about latency timers, as a pass
@@ -5429,8 +5893,18 @@ impl Reactor {
             }
             fired => {
                 drop(fired);
-                self.latency_preemption_armed_for.set(None);
-                None
+                if self.lazy_preempt_deadline.get().is_some_and(|deadline| {
+                    !self.lazy_preempt_expired.get() && Instant::now() < deadline
+                }) {
+                    self.latency_preemption_armed_for.get()
+                } else {
+                    self.lazy_preempt_deadline.set(None);
+                    self.lazy_preempt_checks.set(0);
+                    self.lazy_preempt_expired.set(false);
+                    self.latency_preemption_armed_for.set(None);
+                    self.latency_preemption_fires_by.set(None);
+                    None
+                }
             }
         };
         PreemptObservation { armed_for, wanted }
@@ -6508,7 +6982,8 @@ mod tests {
         assert!((300..350).contains(&elapsed_ms));
     }
 
-    /// Injects the state produced by a timer completion after the keep decision.
+    /// Injects the state produced by a timer completion after the keep decision,
+    /// covering both lazy (`>= 1ms`) and eager (`< 1ms`) rearm paths.
     #[test]
     fn review_rearms_timer_completed_during_drain() {
         let notifier = sys::new_sleep_notifier().unwrap();
@@ -6540,14 +7015,53 @@ mod tests {
                 },
             )
             .unwrap();
+        assert!(
+            reactor.latency_preemption_timeout_src.take().is_none(),
+            "completed kernel timer was retained instead of dropped"
+        );
+        assert!(
+            reactor.lazy_preempt_deadline.get().is_some(),
+            "long preempt slice was not rearmed lazily after completed kernel timer"
+        );
+        assert_eq!(reactor.latency_preemption_armed_for.get(), Some(duration));
+
+        let short = Duration::from_micros(500);
+        let short_source = Source::new(
+            IoRequirements::default(),
+            -1,
+            SourceType::Timeout(TimeoutSpec::from_duration(short), 0),
+            None,
+            None,
+        );
+        let short_original = short_source.inner.clone();
+        reactor.lazy_preempt_deadline.set(None);
+        reactor
+            .latency_preemption_timeout_src
+            .set(Some(short_source));
+        reactor.latency_preemption_armed_for.set(Some(short));
+        reactor
+            .wait_with_after_drain(
+                || Some(short),
+                || None,
+                None,
+                false,
+                true,
+                0,
+                || 0,
+                |_| {
+                    short_original.borrow_mut().wakers.result =
+                        Some(Err(io::Error::from_raw_os_error(libc::ETIME)));
+                },
+            )
+            .unwrap();
         let current = reactor.latency_preemption_timeout_src.take().unwrap();
         assert!(
             current.result().is_none(),
-            "completed timer was retained instead of rearmed"
+            "completed short timer was retained instead of rearmed"
         );
         assert!(
-            !std::ptr::eq(&*original, &*current.inner),
-            "timer source was not replaced"
+            !std::ptr::eq(&*short_original, &*current.inner),
+            "short timer source was not replaced"
         );
         reactor.latency_preemption_timeout_src.set(Some(current));
     }
@@ -6942,16 +7456,39 @@ mod tests {
         );
     }
 
-    /// The fast path this whole decision exists for.
+    /// The fast path this whole decision exists for: an unchanged preempt
+    /// timer stays armed across waits both while lazy and after promotion to a
+    /// kernel `IORING_OP_TIMEOUT`.
     #[test]
     fn an_unchanged_preempt_timer_stays_armed_across_waits() {
         let notifier = sys::new_sleep_notifier().unwrap();
         let pool = BlockingThreadPool::new(PoolPlacement::Unbound(1), notifier.clone()).unwrap();
         let reactor = Reactor::new(notifier, 0, 128, pool, crate::RecvBuffers::none()).unwrap();
         let wanted = Duration::from_millis(100);
+        let lat_enters_before = reactor.latency_ring.borrow().enter_count;
         reactor
             .wait(|| Some(wanted), None, None, false, 0, || 0)
             .unwrap();
+        let lazy_deadline = reactor
+            .lazy_preempt_deadline
+            .get()
+            .expect("long slice arms lazily first");
+        assert_eq!(
+            reactor.latency_ring.borrow().enter_count,
+            lat_enters_before,
+            "lazy preempt arm must not enter latency_ring"
+        );
+        for _ in 0..3 {
+            reactor
+                .wait(|| Some(wanted), None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(reactor.lazy_preempt_deadline.get(), Some(lazy_deadline));
+        }
+
+        for _ in 0..Reactor::LAZY_PREEMPT_PROMOTE_CHECKS {
+            assert!(!reactor.check_lazy_preempt());
+        }
+        assert!(reactor.lazy_preempt_deadline.get().is_none());
         let first = reactor.latency_preemption_timeout_src.take().unwrap();
         let armed = first.inner.clone();
         reactor.latency_preemption_timeout_src.set(Some(first));
@@ -12026,6 +12563,7 @@ mod tests {
 
             let sock_enters_before = reactor.sys.socket_ring().unwrap().borrow().enter_count;
             let main_enters_before = reactor.sys.main_ring.borrow().enter_count;
+            let lat_enters_before = reactor.sys.latency_ring.borrow().enter_count;
 
             for _ in 0..20 {
                 reactor
@@ -12057,9 +12595,14 @@ mod tests {
                 sock_enters_before,
                 "idle socket_ring must make zero io_uring_enter calls across passes, poll_io, and sleeps"
             );
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_enters_before,
+                "idle main_ring must make zero io_uring_enter calls during direct latency_ring sleeps"
+            );
             assert!(
-                reactor.sys.main_ring.borrow().enter_count >= main_enters_before + 5,
-                "sleeps with idle socket_ring must run on main_ring"
+                reactor.sys.latency_ring.borrow().enter_count >= lat_enters_before + 5,
+                "sleeps with idle main_ring and socket_ring must run directly on latency_ring"
             );
 
             // Re-activating socket_ring with a new PollMulti socket works cleanly.
@@ -12171,6 +12714,1201 @@ mod tests {
             );
             drop(rx2);
             drop(rx3);
+        });
+    }
+
+    /// Regression test: when `main_ring` and `socket_ring` have zero in-flight
+    /// operations, parking sleeps directly on `latency_ring` without entering
+    /// `main_ring` or `socket_ring`, and wakes on both `user_timer` and
+    /// cross-thread `eventfd` notifications.
+    #[test]
+    fn direct_latency_ring_sleep_skips_main_and_socket_ring_enters() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 4096))
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            let main_before = reactor.sys.main_ring.borrow().enter_count;
+            let sock_before = reactor
+                .sys
+                .socket_ring()
+                .map(|ring| ring.borrow().enter_count);
+
+            let start = Instant::now();
+            let slept = reactor
+                .sys
+                .wait(
+                    || None,
+                    Some(Duration::from_millis(15)),
+                    None,
+                    true,
+                    0,
+                    || 0,
+                )
+                .unwrap();
+            assert!(slept);
+            assert!(start.elapsed() >= Duration::from_millis(15));
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_before,
+                "idle direct latency_ring timer sleep must not enter main_ring"
+            );
+            assert_eq!(
+                reactor
+                    .sys
+                    .socket_ring()
+                    .map(|ring| ring.borrow().enter_count),
+                sock_before,
+                "idle direct latency_ring timer sleep must not enter socket_ring"
+            );
+
+            assert!(
+                reactor.sys.eventfd_src.is_installed().unwrap(),
+                "eventfd_src must be installed before the second direct park"
+            );
+            let notifier = reactor.sys.notifier.clone();
+            let waker_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                notifier.notify(true);
+            });
+            let eventfd_start = Instant::now();
+            let slept = reactor
+                .sys
+                .wait(|| None, Some(Duration::from_secs(5)), None, true, 0, || 0)
+                .unwrap();
+            let eventfd_elapsed = eventfd_start.elapsed();
+            waker_thread.join().unwrap();
+            assert!(slept);
+            assert!(
+                !reactor.sys.eventfd_src.is_installed().unwrap(),
+                "direct latency_ring park must be ended by reaping the eventfd read"
+            );
+            assert!(
+                eventfd_elapsed < Duration::from_secs(2),
+                "direct latency_ring eventfd wake took {eventfd_elapsed:?}, expected well under the 5s fallback timer"
+            );
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_before,
+                "idle direct latency_ring eventfd sleep must not enter main_ring"
+            );
+            assert_eq!(
+                reactor
+                    .sys
+                    .socket_ring()
+                    .map(|ring| ring.borrow().enter_count),
+                sock_before,
+                "idle direct latency_ring eventfd sleep must not enter socket_ring"
+            );
+        });
+    }
+
+    /// Design guard: selective ring linking covers every `(main_busy, sock_busy)`
+    /// combination when `socket_ring` is present, skipping idle rings without
+    /// missing completions on active rings.
+    #[test]
+    fn selective_ring_linking_covers_all_four_busy_combinations() {
+        use std::os::fd::AsRawFd as _;
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::exact(8, 256))
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            if reactor.sys.socket_ring().is_none() {
+                return;
+            }
+
+            // (main_busy = true, sock_busy = false): sleeps in main_ring
+            // watching only latency_ring, zero socket_ring enters.
+            let (pipe_r, pipe_w) = nix::unistd::pipe().unwrap();
+            let read_src = reactor.read_buffered(pipe_r.as_raw_fd(), u64::MAX, 4, None);
+            read_src.add_waiter_single(std::task::Waker::noop());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(read_src.result().is_none());
+
+            let sock_before = reactor.sys.socket_ring().unwrap().borrow().enter_count;
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                let mut f = std::fs::File::from(pipe_w);
+                std::io::Write::write_all(&mut f, b"main").unwrap();
+            });
+            let slept = reactor
+                .sys
+                .wait(|| None, Some(Duration::from_secs(5)), None, true, 0, || 0)
+                .unwrap();
+            writer.join().unwrap();
+            assert!(slept);
+            assert_eq!(read_src.result().unwrap().unwrap(), 4);
+            assert_eq!(
+                reactor.sys.socket_ring().unwrap().borrow().enter_count,
+                sock_before,
+                "main-only busy sleep must not enter idle socket_ring"
+            );
+            drop(pipe_r);
+
+            // (main_busy = false, sock_busy = true): sleeps in socket_ring
+            // watching only latency_ring, zero main_ring enters.
+            let (mut sock_w, sock_r) = std::os::unix::net::UnixStream::pair().unwrap();
+            let recv_src = reactor.recv_multi(sock_r.as_raw_fd(), usize::MAX).unwrap();
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            let main_before = reactor.sys.main_ring.borrow().enter_count;
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                std::io::Write::write_all(&mut sock_w, b"sock").unwrap();
+                sock_w
+            });
+            let slept = reactor
+                .sys
+                .wait(|| None, Some(Duration::from_secs(5)), None, true, 0, || 0)
+                .unwrap();
+            let sock_w = writer.join().unwrap();
+            assert!(slept);
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_before,
+                "socket-only busy sleep must not enter idle main_ring"
+            );
+            let (ready, _) = arrivals(&recv_src);
+            assert_eq!(ready.concat(), b"sock");
+
+            // (main_busy = true, sock_busy = true): sleeps in socket_ring
+            // watching both main_ring and latency_ring, wakes on main_ring I/O.
+            let (pipe2_r, pipe2_w) = nix::unistd::pipe().unwrap();
+            let read2_src = reactor.read_buffered(pipe2_r.as_raw_fd(), u64::MAX, 4, None);
+            read2_src.add_waiter_single(std::task::Waker::noop());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(read2_src.result().is_none());
+
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                let mut f = std::fs::File::from(pipe2_w);
+                std::io::Write::write_all(&mut f, b"both").unwrap();
+            });
+            let slept = reactor
+                .sys
+                .wait(|| None, Some(Duration::from_secs(5)), None, true, 0, || 0)
+                .unwrap();
+            writer.join().unwrap();
+            assert!(slept);
+            assert_eq!(read2_src.result().unwrap().unwrap(), 4);
+
+            drop(pipe2_r);
+            drop(recv_src);
+            drop(sock_w);
+            drop(sock_r);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+        });
+    }
+
+    /// Regression test: `install_eventfd_if_latency` skips rearming `eventfd`
+    /// when no `Latency::Matters` queue exists, arms immediately when a
+    /// latency queue is registered mid-slice, and `should_arm_throughput`
+    /// reinstalls `eventfd` before submitting the throughput preemption timer.
+    #[test]
+    fn deferred_eventfd_reinstall_respects_latency_queues_and_throughput_preempt() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .ring_depth(8)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+
+            let lat_before = reactor.sys.latency_ring.borrow().enter_count;
+            reactor.install_eventfd_if_latency();
+            assert!(
+                !reactor.sys.eventfd_src.is_installed().unwrap(),
+                "must not eagerly reinstall eventfd without Latency::Matters queues"
+            );
+            assert_eq!(reactor.sys.latency_ring.borrow().enter_count, lat_before);
+
+            // Creating a Latency::Matters queue transitions has_latency_queues
+            // false -> true and must arm eventfd immediately.
+            let lat_tq = crate::executor().create_task_queue(
+                crate::Shares::default(),
+                crate::Latency::Matters(Duration::from_millis(5)),
+                "lat",
+            );
+            assert!(
+                reactor.sys.eventfd_src.is_installed().unwrap(),
+                "inform_latency_queues(true) must install eventfd immediately"
+            );
+
+            // With a latency queue active, install_eventfd_if_latency reinstalls.
+            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+            reactor.install_eventfd_if_latency();
+            assert!(reactor.sys.eventfd_src.is_installed().unwrap());
+
+            crate::executor().remove_task_queue(lat_tq).unwrap();
+
+            // Even without latency queues, arming throughput preemption must
+            // ensure eventfd_src is installed before submitting the linked write.
+            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+
+            let depth = reactor.sys.ring_depth();
+            let mut timers = Vec::with_capacity(depth);
+            for _ in 0..depth {
+                let timer = Source::new(
+                    IoRequirements::default(),
+                    -1,
+                    SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_secs(60)), 0),
+                    None,
+                    None,
+                );
+                let op = match &*timer.source_type() {
+                    SourceType::Timeout(ts, events) => {
+                        UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
+                    }
+                    _ => unreachable!(),
+                };
+                queue_request_into_ring(
+                    &mut *reactor.sys.main_ring.borrow_mut(),
+                    &timer,
+                    op,
+                    &mut reactor.sys.source_map.borrow_mut(),
+                );
+                timers.push(timer);
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(
+                reactor.sys.eventfd_src.is_installed().unwrap(),
+                "throughput preemption must install eventfd_src"
+            );
+            drop(timers);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+        });
+    }
+
+    /// Regression & guard test for lazy preemption timers:
+    /// 1. Short slices arm with zero `latency_ring` syscalls and expire cleanly.
+    /// 2. An unobserved expired lazy deadline is discarded and refreshed on the
+    ///    next `wait` pass instead of leaking into the next slice.
+    /// 3. Injected `EBUSY` on promotion keeps the userspace lazy deadline armed
+    ///    so preemption is never lost.
+    /// 4. Promotion succeeds once kernel submission succeeds and triggers
+    ///    preemption via the kernel timeout.
+    /// 5. `tighten_preempt_timer` shrinks an active lazy deadline in place.
+    #[test]
+    fn lazy_preempt_expires_promotes_handles_ebusy_and_tightens() {
+        let reactor = bare_reactor();
+
+        // 1. Short slice expires in userspace with zero latency_ring enters.
+        let lat_before = reactor.latency_ring.borrow().enter_count;
+        reactor
+            .wait(
+                || Some(Duration::from_millis(5)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        assert_eq!(reactor.latency_ring.borrow().enter_count, lat_before);
+        assert!(reactor.lazy_preempt_deadline.get().is_some());
+        assert!(!reactor.check_lazy_preempt());
+        std::thread::sleep(Duration::from_millis(8));
+        assert!(reactor.check_lazy_preempt());
+        assert!(reactor.lazy_preempt_expired.get());
+
+        // 2. Unobserved expiry across wait is discarded and rearmed fresh.
+        reactor
+            .wait(
+                || Some(Duration::from_millis(5)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        let expired_deadline = reactor.lazy_preempt_deadline.get().unwrap();
+        std::thread::sleep(Duration::from_millis(8));
+        reactor
+            .wait(
+                || Some(Duration::from_millis(5)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        let refreshed_deadline = reactor.lazy_preempt_deadline.get().unwrap();
+        assert!(
+            refreshed_deadline > expired_deadline,
+            "expired lazy deadline was kept across wait instead of rearmed"
+        );
+        assert!(!reactor.check_lazy_preempt());
+
+        // 3. Promotion while latency_ring is borrowed is a safe no-op, and
+        // EBUSY on promotion keeps lazy_preempt_deadline active without
+        // leaking or queueing duplicate timeouts on subsequent polls.
+        let baseline_in_kernel = reactor.latency_ring.borrow().in_kernel();
+        let baseline_occupied = reactor.source_map.borrow().occupied();
+        reactor
+            .wait(
+                || Some(Duration::from_millis(50)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        for _ in 0..(Reactor::LAZY_PREEMPT_PROMOTE_CHECKS - 1) {
+            assert!(!reactor.check_lazy_preempt());
+        }
+        {
+            let _lat_borrow = reactor.latency_ring.borrow_mut();
+            assert!(!reactor.check_lazy_preempt());
+        }
+        {
+            let _sm_borrow = reactor.source_map.borrow_mut();
+            assert!(!reactor.check_lazy_preempt());
+        }
+        assert!(
+            reactor.lazy_preempt_deadline.get().is_some(),
+            "borrowed latency_ring or source_map must defer promotion without dropping lazy deadline"
+        );
+        sys::test_support::fail_next_submit("latency", libc::EBUSY);
+        assert!(!reactor.check_lazy_preempt());
+        assert!(
+            reactor.lazy_preempt_deadline.get().is_some(),
+            "failed promotion must keep lazy_preempt_deadline armed"
+        );
+        assert!(reactor.latency_preemption_timeout_src.take().is_none());
+        let occupied_after_ebusy = reactor.source_map.borrow().occupied();
+        for _ in 0..50 {
+            assert!(!reactor.check_lazy_preempt());
+        }
+        assert_eq!(
+            reactor.source_map.borrow().occupied(),
+            occupied_after_ebusy,
+            "repeated polls after failed promotion must not leak duplicate timeouts"
+        );
+
+        // 4. After wait flushes the pending latency SQE and its cancel,
+        // in_kernel and SourceMap occupancy return to baseline and a fresh
+        // slice promotes cleanly into a kernel IORING_OP_TIMEOUT.
+        reactor
+            .wait(
+                || Some(Duration::from_millis(100)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        assert_eq!(
+            reactor.latency_ring.borrow().in_kernel(),
+            baseline_in_kernel
+        );
+        assert_eq!(reactor.source_map.borrow().occupied(), baseline_occupied);
+        for _ in 0..Reactor::LAZY_PREEMPT_PROMOTE_CHECKS {
+            assert!(!reactor.check_lazy_preempt());
+        }
+        assert!(reactor.lazy_preempt_deadline.get().is_none());
+        let promoted = reactor.latency_preemption_timeout_src.take();
+        assert!(
+            promoted.is_some(),
+            "promotion must arm kernel latency_preemption_timeout_src"
+        );
+        reactor.latency_preemption_timeout_src.set(promoted);
+
+        // 5. tighten_preempt_timer shrinks an active lazy deadline in place
+        // without overwriting latency_preemption_armed_for, so a subsequent
+        // non-sleeping pass with a sub-1ms latency queue rearms a kernel timer.
+        reactor
+            .wait(|| Some(Duration::from_secs(10)), None, None, false, 0, || 0)
+            .unwrap();
+        let long_deadline = reactor.lazy_preempt_deadline.get().unwrap();
+        let lat_before_tighten = reactor.latency_ring.borrow().enter_count;
+        reactor
+            .tighten_preempt_timer(Duration::from_millis(5))
+            .unwrap();
+        assert_eq!(
+            reactor.latency_ring.borrow().enter_count,
+            lat_before_tighten,
+            "tightening a lazy preempt deadline needs no kernel submit"
+        );
+        let tightened = reactor.lazy_preempt_deadline.get().unwrap();
+        assert!(tightened < long_deadline);
+        assert_eq!(
+            reactor.latency_preemption_armed_for.get(),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(reactor.latency_preemption_fires_by.get(), Some(tightened));
+        std::thread::sleep(Duration::from_millis(8));
+        assert!(reactor.check_lazy_preempt());
+
+        reactor
+            .wait(|| Some(Duration::from_secs(10)), None, None, false, 0, || 0)
+            .unwrap();
+        reactor
+            .tighten_preempt_timer(Duration::from_micros(500))
+            .unwrap();
+        reactor
+            .wait(
+                || Some(Duration::from_micros(500)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        assert!(
+            reactor.lazy_preempt_deadline.get().is_none(),
+            "sub-1ms slice after tighten must switch to a kernel preempt timer"
+        );
+        assert!(reactor
+            .latency_preemption_timeout_src
+            .take()
+            .is_some_and(|s| {
+                reactor.latency_preemption_timeout_src.set(Some(s));
+                true
+            }));
+    }
+
+    /// Regression test: rearming a lazy preempt timer must drop
+    /// and cancel any previously held kernel preempt timer or early-woken
+    /// `user_timer`, maintaining strict mutual exclusion between
+    /// `latency_preemption_timeout_src` and `lazy_preempt_deadline`.
+    #[test]
+    fn lazy_rearm_cancels_prior_kernel_preempt_and_user_timers() {
+        let reactor = bare_reactor();
+
+        // Trace A: promoted 100ms kernel timer replaced by a 5ms lazy timer
+        // when `wanted` narrows mid-pass.
+        let requested = Cell::new(Duration::from_millis(100));
+        reactor
+            .wait(|| Some(requested.get()), None, None, false, 0, || 0)
+            .unwrap();
+        for _ in 0..Reactor::LAZY_PREEMPT_PROMOTE_CHECKS {
+            assert!(!reactor.check_lazy_preempt());
+        }
+        assert!(reactor
+            .latency_preemption_timeout_src
+            .take()
+            .is_some_and(|s| {
+                reactor.latency_preemption_timeout_src.set(Some(s));
+                true
+            }));
+
+        reactor
+            .wait_with_after_drain(
+                || Some(requested.get()),
+                || None,
+                None,
+                false,
+                true,
+                0,
+                || 0,
+                |_| requested.set(Duration::from_millis(5)),
+            )
+            .unwrap();
+        assert!(
+            reactor.latency_preemption_timeout_src.take().is_none(),
+            "lazy rearm must drop the old 100ms kernel preempt timer"
+        );
+        assert!(reactor.lazy_preempt_deadline.get().is_some());
+        assert_eq!(
+            reactor.latency_preemption_armed_for.get(),
+            Some(Duration::from_millis(5))
+        );
+
+        // Trace B: early wake from a park carrying a 60s `user_timer` with a
+        // 10ms preempt slice must drop the 60s kernel timer before arming the
+        // 10ms lazy timer.
+        let notifier = reactor.notifier.clone();
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            notifier.notify(true);
+        });
+        let slept = reactor
+            .wait(
+                || Some(Duration::from_millis(10)),
+                Some(Duration::from_secs(60)),
+                None,
+                true,
+                0,
+                || 0,
+            )
+            .unwrap();
+        waker.join().unwrap();
+        assert!(slept);
+        assert!(
+            reactor.latency_preemption_timeout_src.take().is_none(),
+            "lazy rearm after early park wake must drop the 60s user_timer"
+        );
+        assert!(reactor.lazy_preempt_deadline.get().is_some());
+        assert_eq!(
+            reactor.latency_preemption_armed_for.get(),
+            Some(Duration::from_millis(10))
+        );
+    }
+
+    /// Regression test: when `has_latency_queues == false` and a
+    /// stale write sits in the kernel `eventfd` counter while `eventfd_src` is
+    /// uninstalled, arming throughput preemption must leave `eventfd_src`
+    /// reinstalled after `consume_rings!` reaps the stale completion.
+    #[test]
+    fn throughput_preemption_reinstalls_eventfd_after_stale_counter_reap() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .ring_depth(8)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+
+            // Simulate a stale eventfd write arriving while eventfd_src is uninstalled.
+            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+
+            let depth = reactor.sys.ring_depth();
+            let mut timers = Vec::with_capacity(depth);
+            for _ in 0..depth {
+                let timer = Source::new(
+                    IoRequirements::default(),
+                    -1,
+                    SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_secs(60)), 0),
+                    None,
+                    None,
+                );
+                let op = match &*timer.source_type() {
+                    SourceType::Timeout(ts, events) => {
+                        UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
+                    }
+                    _ => unreachable!(),
+                };
+                queue_request_into_ring(
+                    &mut *reactor.sys.main_ring.borrow_mut(),
+                    &timer,
+                    op,
+                    &mut reactor.sys.source_map.borrow_mut(),
+                );
+                timers.push(timer);
+            }
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(
+                reactor.sys.eventfd_src.is_installed().unwrap(),
+                "eventfd_src must be reinstalled after reaping stale eventfd counter under throughput preemption"
+            );
+            drop(timers);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+        });
+    }
+
+    /// Regression test: when `direct_lat_sleep` defers submitting
+    /// `eventfd_src` and `user_timer` on `latency_ring`, and `drain()` returns
+    /// `0` after submitting an operation directly onto `main_ring` (flipping
+    /// `main_busy` from `false` to `true`), `wait` must flush `latency_ring`
+    /// before linking `main_ring` so the `user_timer` fires on time.
+    #[test]
+    fn direct_lat_sleep_flushes_lat_sqes_when_drain_makes_main_ring_busy() {
+        use std::os::fd::AsRawFd as _;
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+                .recv_buffers(crate::RecvBuffers::none())
+                .make()
+                .unwrap();
+            ex.run(async {
+                let reactor = crate::executor().reactor();
+                sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+                assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+
+                let (pipe_r, _pipe_w) = nix::unistd::pipe().unwrap();
+                let pending_read = RefCell::new(None);
+                let slept = reactor
+                    .sys
+                    .wait(
+                        || None,
+                        Some(Duration::from_millis(20)),
+                        None,
+                        true,
+                        0,
+                        || {
+                            let mut slot = pending_read.borrow_mut();
+                            if slot.is_none() {
+                                let src =
+                                    reactor.read_buffered(pipe_r.as_raw_fd(), u64::MAX, 4, None);
+                                src.add_waiter_single(std::task::Waker::noop());
+                                let mut main = reactor.sys.main_ring.borrow_mut();
+                                let _ = main.consume_submission_queue();
+                                *slot = Some(src);
+                            }
+                            0
+                        },
+                    )
+                    .unwrap();
+                assert!(slept);
+                drop(pending_read);
+                drop(pipe_r);
+                reactor
+                    .sys
+                    .wait(|| None, None, None, false, 0, || 0)
+                    .unwrap();
+            });
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("linked sleep hung because latency_ring user_timer was never submitted");
+        worker.join().unwrap();
+    }
+
+    /// Regression test: an unobserved expired lazy preempt timer must
+    /// not make `preempt_timer_pending()` return `true` during a pass's initial
+    /// drain, which would otherwise suppress `hasten_latency_timer` deferral.
+    #[test]
+    fn unobserved_expired_lazy_preempt_does_not_suppress_hasten_latency_timer() {
+        let reactor = bare_reactor();
+        reactor
+            .wait(
+                || Some(Duration::from_millis(5)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(8));
+        assert!(!reactor.lazy_preempt_expired.get());
+        assert!(
+            !reactor.preempt_timer_pending(),
+            "expired lazy preempt deadline must not report pending"
+        );
+
+        let _lat_borrow = reactor.latency_ring.borrow_mut();
+        reactor
+            .hasten_latency_timer(Instant::now() + Duration::from_millis(20))
+            .unwrap();
+        assert!(
+            reactor.take_deferred_latency_timer(),
+            "hasten_latency_timer must defer instead of trusting an expired lazy preempt timer"
+        );
+    }
+
+    /// Regression test: when `eventfd_src` is already installed and an
+    /// unrelated SQE sits unsubmitted in `latency_ring` (for example after an
+    /// `EBUSY` failure during lazy preempt promotion), `should_arm_throughput`
+    /// must flush `latency_ring` first so throughput preemption is not skipped
+    /// for the slice.
+    #[test]
+    fn throughput_preemption_arms_after_flushing_stuck_latency_sqe() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .ring_depth(8)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            reactor.sys.install_eventfd();
+            assert!(reactor.sys.eventfd_src.is_installed().unwrap());
+
+            reactor
+                .sys
+                .wait(
+                    || Some(Duration::from_millis(50)),
+                    None,
+                    None,
+                    false,
+                    0,
+                    || 0,
+                )
+                .unwrap();
+            for _ in 0..(Reactor::LAZY_PREEMPT_PROMOTE_CHECKS - 1) {
+                assert!(!reactor.sys.check_lazy_preempt());
+            }
+            sys::test_support::fail_next_submit("latency", libc::EBUSY);
+            assert!(!reactor.sys.check_lazy_preempt());
+            assert_eq!(
+                reactor
+                    .sys
+                    .latency_ring
+                    .borrow_mut()
+                    .waiting_kernel_submission(),
+                1
+            );
+
+            let depth = reactor.sys.ring_depth();
+            let mut timers = Vec::with_capacity(depth);
+            for _ in 0..depth {
+                let timer = Source::new(
+                    IoRequirements::default(),
+                    -1,
+                    SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_secs(60)), 0),
+                    None,
+                    None,
+                );
+                let op = match &*timer.source_type() {
+                    SourceType::Timeout(ts, events) => {
+                        UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
+                    }
+                    _ => unreachable!(),
+                };
+                queue_request_into_ring(
+                    &mut *reactor.sys.main_ring.borrow_mut(),
+                    &timer,
+                    op,
+                    &mut reactor.sys.source_map.borrow_mut(),
+                );
+                timers.push(timer);
+            }
+
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            let armed = reactor.sys.throughput_preemption_timeout_src.take();
+            assert!(
+                armed.is_some(),
+                "throughput preemption must arm after flushing a stuck latency_ring SQE"
+            );
+            reactor.sys.throughput_preemption_timeout_src.set(armed);
+
+            drop(timers);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+        });
+    }
+
+    /// Regression test: deferred `eventfd` and `user_timer` SQEs queued on
+    /// `latency_ring` for direct sleep are flushed cleanly when `sleep_direct`
+    /// returns `EINTR` or when `drain()` abandons the park.
+    #[test]
+    fn direct_lat_sleep_flushes_deferred_sqes_on_eintr_and_abandoned_park() {
+        let reactor = bare_reactor();
+
+        // Case A: EINTR on sleep_direct with uninstalled eventfd.
+        sys::write_eventfd(reactor.notifier.eventfd_fd());
+        reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+        assert!(!reactor.eventfd_src.is_installed().unwrap());
+
+        sys::test_support::fail_next_submit("latency", libc::EINTR);
+        let slept = reactor
+            .wait(|| None, Some(Duration::from_secs(60)), None, true, 0, || 0)
+            .unwrap();
+        assert!(!slept);
+        assert!(reactor.eventfd_src.is_installed().unwrap());
+        assert_eq!(
+            reactor
+                .latency_ring
+                .borrow_mut()
+                .waiting_kernel_submission(),
+            0,
+            "deferred SQEs must be flushed after sleep_direct EINTR"
+        );
+
+        // Case B: abandoned park (drain() > 0) with uninstalled eventfd.
+        sys::write_eventfd(reactor.notifier.eventfd_fd());
+        reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+        assert!(!reactor.eventfd_src.is_installed().unwrap());
+
+        let slept = reactor
+            .wait(|| None, Some(Duration::from_secs(60)), None, true, 0, || 1)
+            .unwrap();
+        assert!(slept);
+        assert!(reactor.eventfd_src.is_installed().unwrap());
+        assert_eq!(
+            reactor
+                .latency_ring
+                .borrow_mut()
+                .waiting_kernel_submission(),
+            0,
+            "deferred SQEs must be flushed after an abandoned direct park"
+        );
+    }
+
+    /// Regression test: when `used_direct_sleep` wakes on a `latency_ring`
+    /// completion (`SockRecv`) whose inline waker lazily initializes
+    /// `socket_ring` and queues a `PollMulti` submission, `wait` must flush
+    /// `socket_ring` immediately before returning (matching the linked-sleep
+    /// path) without entering idle `main_ring`.
+    #[test]
+    fn direct_lat_sleep_inline_waker_lazy_socket_ring_init_flushes_immediately() {
+        use std::os::fd::AsRawFd as _;
+
+        if !supports_poll_multi() {
+            return;
+        }
+
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            assert!(reactor.sys.socket_ring().is_none());
+
+            let (dgram_tx, dgram_rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let (_sock_tx, sock_rx) = std::os::unix::net::UnixStream::pair().unwrap();
+            sock_rx.set_nonblocking(true).unwrap();
+
+            let poll_src = Rc::new(RefCell::new(Some(Source::new(
+                IoRequirements::default(),
+                sock_rx.as_raw_fd(),
+                SourceType::PollMulti(crate::sys::PollMultiState::new()),
+                None,
+                None,
+            ))));
+            let mask = ((common_flags() | read_flags()).bits() as u32) | (libc::POLLRDHUP as u32);
+            let armed_in_waker = Rc::new(Cell::new(false));
+            let armed_clone = armed_in_waker.clone();
+            let poll_src_cb = poll_src.clone();
+            let reactor_cb = reactor.clone();
+
+            let recv_src = reactor.recv(dgram_rx.as_raw_fd(), 4, MsgFlags::empty());
+            crate::test_utils::poll_on_wake(async move {
+                let n = recv_src.collect_rw().await.unwrap();
+                assert_eq!(n, 4);
+                let src_ref = poll_src_cb.borrow();
+                reactor_cb
+                    .sys
+                    .poll_ready_multi(src_ref.as_ref().unwrap(), mask);
+                armed_clone.set(true);
+            });
+
+            // Dispatch SockRecv onto latency_ring while main_ring stays idle.
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(reactor.sys.main_ring.borrow().in_kernel(), 0);
+            assert!(reactor.sys.socket_ring().is_none());
+            let main_before = reactor.sys.main_ring.borrow().enter_count;
+
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                dgram_tx.send(b"ping").unwrap();
+            });
+            let slept = reactor
+                .sys
+                .wait(|| None, Some(Duration::from_secs(5)), None, true, 0, || 0)
+                .unwrap();
+            sender.join().unwrap();
+
+            assert!(slept);
+            assert!(
+                armed_in_waker.get(),
+                "inline waker on direct-sleep latency_ring SockRecv did not run"
+            );
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_before,
+                "direct latency_ring sleep must not enter idle main_ring"
+            );
+            let sock_ring = reactor
+                .sys
+                .socket_ring()
+                .expect("inline waker must have lazily initialized socket_ring");
+            assert!(
+                sock_ring
+                    .borrow_mut()
+                    .submission_queue()
+                    .borrow()
+                    .submissions
+                    .is_empty(),
+                "newly initialized socket_ring submissions must be flushed before wait returns"
+            );
+            assert_eq!(
+                sock_ring.borrow().in_kernel(),
+                1,
+                "PollAddMulti armed by direct-sleep inline waker must be dispatched immediately"
+            );
+
+            drop(poll_src.borrow_mut().take());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert_eq!(sock_ring.borrow().persistent_in_kernel, 0);
+        });
+    }
+
+    /// Regression test: promoting a lazy preemption timer submits an absolute
+    /// `CLOCK_MONOTONIC` `IORING_OP_TIMEOUT | IORING_TIMEOUT_ABS` so deschedules
+    /// before submission do not push the deadline out, and an already-past
+    /// absolute timestamp fires immediately.
+    #[test]
+    fn lazy_preempt_abs_promotion_preserves_original_deadline() {
+        let reactor = bare_reactor();
+
+        // 1. An already-past absolute monotonic timestamp fires immediately.
+        let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).unwrap();
+        let mono_now = Duration::new(ts.tv_sec() as u64, ts.tv_nsec() as u32);
+        let past = mono_now.saturating_sub(Duration::from_millis(5));
+        let src = reactor
+            .latency_ring
+            .borrow_mut()
+            .try_submit_timeout_direct_abs(past)
+            .expect("past absolute timeout must submit cleanly");
+        let start = Instant::now();
+        while reactor.preempt_status().is_empty() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !reactor.preempt_status().is_empty(),
+            "past absolute timeout must fire immediately"
+        );
+        reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+        assert_eq!(
+            src.result().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::ETIME),
+            "past absolute timeout must complete with ETIME, not EINVAL"
+        );
+        drop(src);
+
+        // 2. Mid-slice promotion fires at the original deadline, not a full
+        // fresh slice later.
+        reactor
+            .wait(
+                || Some(Duration::from_millis(30)),
+                None,
+                None,
+                false,
+                0,
+                || 0,
+            )
+            .unwrap();
+        let original_deadline = reactor.lazy_preempt_deadline.get().unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        for _ in 0..Reactor::LAZY_PREEMPT_PROMOTE_CHECKS {
+            assert!(!reactor.check_lazy_preempt());
+        }
+        assert!(reactor.lazy_preempt_deadline.get().is_none());
+        let promoted = reactor.latency_preemption_timeout_src.take();
+        assert!(promoted.is_some());
+        reactor.latency_preemption_timeout_src.set(promoted);
+
+        let wait_start = Instant::now();
+        while reactor.preempt_status().is_empty() && wait_start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !reactor.preempt_status().is_empty(),
+            "promoted absolute timeout did not fire"
+        );
+        assert!(
+            Instant::now()
+                >= original_deadline
+                    .checked_sub(Duration::from_millis(2))
+                    .unwrap(),
+            "promoted absolute timeout fired well before original deadline"
+        );
+        assert!(
+            wait_start.elapsed() < Duration::from_millis(250),
+            "promoted absolute timeout took unexpectedly long"
+        );
+        reactor.wait(|| None, None, None, false, 0, || 0).unwrap();
+    }
+
+    /// Regression test: throughput preemption tracks whether the `eventfd` read
+    /// SQE itself has been submitted to the kernel rather than requiring every
+    /// unrelated `latency_ring` SQE to have flushed, and refuses to arm when
+    /// `eventfd` submission itself hits transient `EBUSY`.
+    #[test]
+    fn throughput_preemption_tracks_eventfd_submission_independently_of_other_sqes() {
+        let ex = crate::LocalExecutorBuilder::new(crate::Placement::Unbound)
+            .ring_depth(8)
+            .recv_buffers(crate::RecvBuffers::none())
+            .make()
+            .unwrap();
+        ex.run(async {
+            let reactor = crate::executor().reactor();
+            let depth = reactor.sys.ring_depth();
+            let queue_depth_timers = || {
+                let mut timers = Vec::with_capacity(depth);
+                for _ in 0..depth {
+                    let timer = Source::new(
+                        IoRequirements::default(),
+                        -1,
+                        SourceType::Timeout(TimeoutSpec::from_duration(Duration::from_secs(60)), 0),
+                        None,
+                        None,
+                    );
+                    let op = match &*timer.source_type() {
+                        SourceType::Timeout(ts, events) => {
+                            UringOpDescriptor::Timeout(ts.as_raw_ptr(), *events)
+                        }
+                        _ => unreachable!(),
+                    };
+                    queue_request_into_ring(
+                        &mut *reactor.sys.main_ring.borrow_mut(),
+                        &timer,
+                        op,
+                        &mut reactor.sys.source_map.borrow_mut(),
+                    );
+                    timers.push(timer);
+                }
+                timers
+            };
+
+            // Case 1: eventfd is already submitted, an unrelated SQE sits in
+            // latency_ring's SQ, and latency_ring flush hits transient EBUSY.
+            // Throughput preemption must still arm because eventfd is in kernel.
+            reactor.sys.install_eventfd();
+            assert!(reactor
+                .sys
+                .latency_ring
+                .borrow()
+                .is_eventfd_submitted(&reactor.sys.eventfd_src));
+            reactor
+                .sys
+                .wait(
+                    || Some(Duration::from_millis(50)),
+                    None,
+                    None,
+                    false,
+                    0,
+                    || 0,
+                )
+                .unwrap();
+            for _ in 0..(Reactor::LAZY_PREEMPT_PROMOTE_CHECKS - 1) {
+                assert!(!reactor.sys.check_lazy_preempt());
+            }
+            sys::test_support::fail_next_submit("latency", libc::EBUSY);
+            assert!(!reactor.sys.check_lazy_preempt());
+            assert_eq!(
+                reactor
+                    .sys
+                    .latency_ring
+                    .borrow_mut()
+                    .waiting_kernel_submission(),
+                1
+            );
+
+            let timers = queue_depth_timers();
+            sys::test_support::fail_next_submit("latency", libc::EBUSY);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            let armed = reactor.sys.throughput_preemption_timeout_src.take();
+            assert!(
+                armed.is_some(),
+                "throughput preemption must arm when eventfd is already submitted even if an unrelated latency SQE hits EBUSY"
+            );
+            reactor.sys.throughput_preemption_timeout_src.set(armed);
+            drop(timers);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+
+            // Case 2: eventfd is NOT installed and its install_eventfd submit
+            // hits transient EBUSY. Throughput preemption must NOT arm until
+            // the eventfd read SQE is actually submitted.
+            sys::write_eventfd(reactor.sys.notifier.eventfd_fd());
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            assert!(!reactor.sys.eventfd_src.is_installed().unwrap());
+
+            let timers = queue_depth_timers();
+            sys::test_support::fail_next_submit("latency", libc::EBUSY);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            let armed = reactor.sys.throughput_preemption_timeout_src.take();
+            assert!(
+                armed.is_none(),
+                "throughput preemption must not arm when eventfd install failed to submit"
+            );
+            assert!(
+                reactor
+                    .sys
+                    .latency_ring
+                    .borrow()
+                    .is_eventfd_submitted(&reactor.sys.eventfd_src),
+                "later flush in the same pass must have submitted the pending eventfd read"
+            );
+
+            // Next pass sees eventfd submitted and arms throughput preemption.
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
+            let armed = reactor.sys.throughput_preemption_timeout_src.take();
+            assert!(
+                armed.is_some(),
+                "throughput preemption must arm once eventfd is submitted"
+            );
+            reactor.sys.throughput_preemption_timeout_src.set(armed);
+
+            drop(timers);
+            reactor
+                .sys
+                .wait(|| None, None, None, false, 0, || 0)
+                .unwrap();
         });
     }
 }

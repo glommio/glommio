@@ -787,6 +787,56 @@ impl Reactor {
         }
     }
 
+    pub(crate) fn read_dma_into(
+        &self,
+        raw: RawFd,
+        pos: u64,
+        buf: DmaBuffer,
+        pollable: PollableStatus,
+    ) -> Source {
+        const STATS: StatsCollection = StatsCollection {
+            fulfilled: Some(|result, stats, op_count| {
+                if let Ok(result) = result {
+                    stats.file_reads += op_count;
+                    stats.file_bytes_read += *result as u64 * op_count;
+                }
+            }),
+            reused: Some(|result, stats, op_count| {
+                if let Ok(result) = result {
+                    stats.file_deduped_reads += op_count;
+                    stats.file_deduped_bytes_read += *result as u64 * op_count;
+                }
+            }),
+            latency: Some(|pre_lat, io_lat, post_lat, stats| {
+                stats
+                    .pre_reactor_io_scheduler_latency_us
+                    .add(pre_lat.as_micros() as f64);
+                stats.io_latency_us.add(io_lat.as_micros() as f64);
+                stats
+                    .post_reactor_io_scheduler_latency_us
+                    .add(post_lat.as_micros() as f64)
+            }),
+        };
+        const STATS_WITHOUT_LATENCY: StatsCollection = StatsCollection {
+            latency: None,
+            ..STATS
+        };
+        let stats = if self.record_io_latencies {
+            &STATS
+        } else {
+            &STATS_WITHOUT_LATENCY
+        };
+
+        let size = buf.len();
+        let source = self.new_source(
+            raw,
+            SourceType::Read(pollable, Some(IoBuffer::DmaSink(buf))),
+            Some(stats),
+        );
+        self.sys.read_dma(&source, pos, size);
+        source
+    }
+
     pub(crate) fn read_buffered(
         &self,
         raw: RawFd,

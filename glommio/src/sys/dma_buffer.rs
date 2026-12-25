@@ -189,6 +189,57 @@ impl DmaBuffer {
     pub fn as_ptr(&self) -> *const u8 {
         self.storage.as_ptr()
     }
+
+    /// Whether the bytes live in ordinary system memory (as a buffer from
+    /// [`allocate_dma_buffer_global`](crate::allocate_dma_buffer_global) does),
+    /// rather than in an executor's io_uring arena or behind a read result.
+    pub fn is_system_memory(&self) -> bool {
+        matches!(self.storage, BufferStorage::Sys(_))
+    }
+
+    /// Turns a buffer in system memory into immutable [`Bytes`] that may be
+    /// shared and dropped on any thread, without copying. Any other buffer is
+    /// handed back, since its memory belongs to an executor.
+    pub fn into_bytes(self) -> Result<Bytes, DmaBuffer> {
+        match self.storage {
+            BufferStorage::Sys(alloc) => Ok(Bytes {
+                alloc,
+                size: self.size,
+            }),
+            storage => Err(DmaBuffer {
+                storage,
+                size: self.size,
+            }),
+        }
+    }
+}
+
+/// Immutable bytes in system memory, aligned like a [`DmaBuffer`], that may be
+/// shared across threads and dropped on any thread. See
+/// [`DmaBuffer::into_bytes`].
+///
+/// This is `glommio::io::Bytes`, not the `bytes` crate's `bytes::Bytes`, and
+/// it does not depend on the `bytes` feature.
+#[derive(Debug)]
+pub struct Bytes {
+    alloc: SysAlloc,
+    size: usize,
+}
+
+/// A `Bytes` uniquely owns its allocation, which is plain heap memory that
+/// nothing else aliases or mutates once the value exists, and freeing it
+/// needs no executor state.
+unsafe impl Send for Bytes {}
+
+/// A shared reference to a `Bytes` only allows reading the bytes.
+unsafe impl Sync for Bytes {}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.alloc.as_ptr(), self.size) }
+    }
 }
 
 impl AsRef<[u8]> for DmaBuffer {

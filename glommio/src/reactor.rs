@@ -602,6 +602,10 @@ impl Reactor {
         self.sys.flush_cancellations_for(queue)
     }
 
+    pub(crate) fn flush_all_cancellations(&self) {
+        self.sys.flush_all_cancellations();
+    }
+
     pub(crate) fn poll_write_ready(&self, fd: RawFd) -> Source {
         let source = self.new_source(fd, SourceType::PollAdd, None);
         self.sys

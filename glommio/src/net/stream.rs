@@ -465,18 +465,20 @@ impl Timeout {
 /// RAII owner for a stream's active [`Source`].
 ///
 /// Declared before the owned socket descriptor in [`NonBufferedStream`] and
-/// [`GlommioStream`] so any dispatched in-flight request (`PollMulti`, oneshot
-/// `PollAdd`, `SockRecvInto`, or `RecvMulti`) cancels and flushes its
-/// `AsyncCancel` SQE before `close(fd)` or descriptor migration runs, releasing
-/// the kernel's `struct file` reference immediately so TCP FIN / Unix EOF is
-/// not delayed until a later reactor pass.
+/// [`GlommioStream`] so dropping a stream clears its waiters and queues an
+/// `AsyncCancel` SQE before `close(fd)` runs without issuing a synchronous
+/// `io_uring_enter` inside `Drop`. Queued cancellations batch onto the next
+/// reactor pass (and are flushed once on [`LocalExecutor::run`](crate::LocalExecutor::run)
+/// exit so peers observing EOF while the executor stays alive never stall).
 ///
-/// Non-closing transitions (EOF while the fd stays open, `buffered_with`,
-/// `poll_fill` buffer lending, or replacing a completed source) call
-/// [`Self::release`], which drops the [`Source`] lazily without issuing a
-/// synchronous `io_uring_enter` while recording its queue in `pending_flush` so
-/// an immediate subsequent [`Drop`] or [`Self::disarm_and_flush`] still flushes
-/// the cancellation if no reactor pass ran in between.
+/// Ownership-transferring transitions that keep the descriptor open across
+/// executors or callers (`into_raw_fd`, `TcpStream::into_accepted`) call
+/// [`Self::disarm_and_flush`], which flushes any queued cancellation
+/// synchronously before releasing the raw descriptor. Non-closing transitions
+/// (`release`, used on EOF, `buffered_with`, `poll_fill` buffer lending, or
+/// replacing a completed source) record the dispatched queue in
+/// `pending_flush` so an immediate subsequent [`Self::disarm_and_flush`] still
+/// flushes the cancellation if no reactor pass ran in between.
 #[derive(Debug)]
 struct SourceDropGuard {
     source: Option<Source>,
@@ -532,7 +534,8 @@ impl SourceDropGuard {
 
     /// Lazily drops the held source without entering the kernel, letting the
     /// queued `AsyncCancel` batch with the next reactor pass while tracking the
-    /// owning queue in case the stream closes before that pass runs.
+    /// owning queue in case `into_raw_fd` / `into_accepted` runs before that
+    /// pass.
     fn release(&mut self) {
         if let Some(source) = self.source.take() {
             source.clear_waiters();
@@ -552,7 +555,7 @@ impl SourceDropGuard {
 
     /// Cancels any held source and synchronously flushes queued cancellations on
     /// its owning ring if they have not already been submitted by a reactor
-    /// pass.
+    /// pass. Used on `into_raw_fd()` / `TcpStream::into_accepted()`.
     fn disarm_and_flush(&mut self) {
         self.release();
         if let Some(queue) = self.pending_flush.take() {
@@ -569,7 +572,10 @@ impl SourceDropGuard {
 
 impl Drop for SourceDropGuard {
     fn drop(&mut self) {
-        self.disarm_and_flush();
+        if let Some(source) = self.source.take() {
+            source.clear_waiters();
+            drop(source);
+        }
     }
 }
 
@@ -670,8 +676,9 @@ impl<S: AsRawFd> NonBufferedStream<S> {
 
     /// Lazily releases any armed read-readiness source (such as a persistent
     /// `PollMulti`) and clears the cached empty-socket flag without entering
-    /// the kernel. Used when the fd remains open; closing or migrating the
-    /// stream still flushes any pending cancel via [`SourceDropGuard`].
+    /// the kernel. Used when the fd remains open; migrating the stream via
+    /// `into_raw_fd` / `into_accepted` still flushes any pending cancel via
+    /// [`SourceDropGuard::disarm_and_flush`].
     pub(crate) fn release_rx(&mut self) {
         self.source_rx.release();
         self.rx_known_empty.set(false);
@@ -939,14 +946,14 @@ impl<S: AsRawFd> NonBufferedStream<S> {
 #[derive(Debug)]
 pub(crate) struct GlommioStream<S, B> {
     /// A completion-based read with the receive buffer lent to the kernel.
-    /// Declared before `stream` so dropping mid-read cancels and flushes before
-    /// `close(fd)`.
+    /// Declared before `stream` so dropping mid-read clears waiters and queues
+    /// its cancellation before `close(fd)`.
     rx_source: SourceDropGuard,
     /// The multishot receive a buffered stream arms for its lifetime, when
     /// the executor lends buffers. While it is armed every byte the socket
     /// produces lands in one of those buffers, so nothing here reads the
-    /// socket directly. Declared before `stream` so drop cancels and flushes
-    /// before `close(fd)`.
+    /// socket directly. Declared before `stream` so drop clears waiters and
+    /// queues its cancellation before `close(fd)`.
     rx_multi: SourceDropGuard,
     stream: NonBufferedStream<S>,
     rx_buf: B,

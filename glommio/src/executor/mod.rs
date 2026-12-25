@@ -1513,6 +1513,13 @@ impl LocalExecutor {
     /// The main future can't be canceled, and its join handle is `None` only
     /// upon cancellation or panic, so in case of panic this just propagates.
     pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
+        struct RunExitCancelFlush<'a>(&'a reactor::Reactor);
+        impl Drop for RunExitCancelFlush<'_> {
+            fn drop(&mut self) {
+                self.0.flush_all_cancellations();
+            }
+        }
+        let _flush_on_exit = RunExitCancelFlush(self.core.backend().reactor());
         self.core.run(future)
     }
 }

@@ -628,95 +628,107 @@ fn empty_buffer_read_returns_ok_zero_immediately_across_modes() {
 /// `rx_known_empty`), short reads never set `rx_known_empty` and `ready_gen`
 /// clears it on `POLLIN | POLLRDHUP`, so the reader drains the final bytes and
 /// then observes `Ok(0)` EOF without hanging.
+///
+/// Wrapped in a worker thread + external deadline so a hang regression fails
+/// promptly instead of stalling the test suite.
 #[test]
 fn poll_multi_short_read_followed_by_immediate_eof_never_hangs() {
     use std::net::Shutdown;
     use std::time::Duration;
 
-    LocalExecutor::default().run(async {
-        for round in 0..100u32 {
-            let (mut server, mut client) = tcp_pair().await;
-            let mut buf = vec![0u8; 16 * 1024];
-            assert!(poll_once(server.read(&mut buf)).await.is_none());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        LocalExecutor::default().run(async {
+            for round in 0..100u32 {
+                let (mut server, mut client) = tcp_pair().await;
+                let mut buf = vec![0u8; 16 * 1024];
+                assert!(poll_once(server.read(&mut buf)).await.is_none());
 
-            client.write_all(b"warm").await.unwrap();
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"warm");
+                client.write_all(b"warm").await.unwrap();
+                let n = server.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"warm");
 
-            client.write_all(b"last").await.unwrap();
-            client.shutdown(Shutdown::Write).await.unwrap();
-            drop(client);
+                client.write_all(b"last").await.unwrap();
+                client.shutdown(Shutdown::Write).await.unwrap();
+                drop(client);
 
-            server
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut got = Vec::new();
-            loop {
-                let n = server
-                    .read(&mut buf)
-                    .await
-                    .unwrap_or_else(|e| panic!("TCP round {round}: read failed: {e}"));
-                if n == 0 {
-                    break;
+                server
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut got = Vec::new();
+                loop {
+                    let n = server
+                        .read(&mut buf)
+                        .await
+                        .unwrap_or_else(|e| panic!("TCP round {round}: read failed: {e}"));
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
                 }
-                got.extend_from_slice(&buf[..n]);
-            }
-            assert_eq!(got, b"last", "TCP round {round}");
+                assert_eq!(got, b"last", "TCP round {round}");
 
-            let (mut u_tx, mut u_rx) = UnixStream::pair().unwrap();
-            assert!(poll_once(u_rx.read(&mut buf)).await.is_none());
+                let (mut u_tx, mut u_rx) = UnixStream::pair().unwrap();
+                assert!(poll_once(u_rx.read(&mut buf)).await.is_none());
 
-            u_tx.write_all(b"warm").await.unwrap();
-            let n = u_rx.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"warm");
-
-            u_tx.write_all(b"last").await.unwrap();
-            u_tx.shutdown(Shutdown::Write).await.unwrap();
-            drop(u_tx);
-
-            u_rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            got.clear();
-            loop {
-                let n = u_rx
-                    .read(&mut buf)
-                    .await
-                    .unwrap_or_else(|e| panic!("Unix round {round}: read failed: {e}"));
-                if n == 0 {
-                    break;
-                }
-                got.extend_from_slice(&buf[..n]);
-            }
-            assert_eq!(got, b"last", "Unix round {round}");
-        }
-
-        {
-            use std::io::Write;
-
-            let (mut std_tx, mut u_rx) = unix_pair_std_peer();
-            let mut buf = vec![0u8; 4096];
-            assert!(poll_once(u_rx.read(&mut buf)).await.is_none());
-            glommio::timer::sleep(Duration::from_millis(1)).await;
-
-            let sender = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(10));
-                std_tx.write_all(b"parked-last").unwrap();
-                std_tx.shutdown(Shutdown::Write).unwrap();
-                drop(std_tx);
-            });
-
-            u_rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut got = Vec::new();
-            loop {
+                u_tx.write_all(b"warm").await.unwrap();
                 let n = u_rx.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
+                assert_eq!(&buf[..n], b"warm");
+
+                u_tx.write_all(b"last").await.unwrap();
+                u_tx.shutdown(Shutdown::Write).await.unwrap();
+                drop(u_tx);
+
+                u_rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                got.clear();
+                loop {
+                    let n = u_rx
+                        .read(&mut buf)
+                        .await
+                        .unwrap_or_else(|e| panic!("Unix round {round}: read failed: {e}"));
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
                 }
-                got.extend_from_slice(&buf[..n]);
+                assert_eq!(got, b"last", "Unix round {round}");
             }
-            assert_eq!(got, b"parked-last");
-            sender.join().unwrap();
-        }
+
+            {
+                use std::io::Write;
+
+                let (mut std_tx, mut u_rx) = unix_pair_std_peer();
+                let mut buf = vec![0u8; 4096];
+                assert!(poll_once(u_rx.read(&mut buf)).await.is_none());
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+
+                let sender = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(10));
+                    std_tx.write_all(b"parked-last").unwrap();
+                    std_tx.shutdown(Shutdown::Write).unwrap();
+                    drop(std_tx);
+                });
+
+                u_rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut got = Vec::new();
+                loop {
+                    let n = u_rx.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                assert_eq!(got, b"parked-last");
+                sender.join().unwrap();
+            }
+        });
+        let _ = done_tx.send(());
     });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("poll_multi_short_read_followed_by_immediate_eof_never_hangs timed out");
+    worker.join().unwrap();
 }
 
 /// Design guard for `IORING_POLL_ADD_MULTI` over repeated request/reply cycles,
@@ -912,12 +924,15 @@ fn poll_multi_short_reads_with_queued_bytes_never_hang() {
     });
 }
 
-/// Regression test verifying that dropping a stream (or migrating it via
-/// `into_accepted()`) while a persistent `PollMulti` is Dispatched in the
-/// kernel immediately cancels and flushes `PollMulti` so `req->file` is
-/// released before `close(fd)`, delivering immediate EOF / TCP FIN to the peer
-/// even if the owning `LocalExecutor` remains alive and never enters another
-/// reactor pass.
+/// Regression test verifying that:
+/// 1. Dropping a stream with a dispatched `PollMulti` right before
+///    `LocalExecutor::run` returns flushes its queued `AsyncCancel` on
+///    `run()` exit so the peer observes immediate EOF even while `ex` stays
+///    alive (and never enters another reactor pass).
+/// 2. Migrating a stream via `into_accepted()` synchronously flushes its
+///    dispatched `PollMulti` before transferring the raw descriptor to another
+///    executor so the peer sees TCP FIN immediately when the migrated stream
+///    drops while `ex1` stays alive.
 #[test]
 fn poll_multi_drop_and_into_accepted_deliver_eof_immediately() {
     if !poll_multi_enabled() {
@@ -1244,5 +1259,40 @@ fn poll_multi_with_eager_recv_buffers_nonbuffered_and_buffered_handoff() {
             .expect("peer must see immediate EOF after eager RecvMulti drop"),
         0
     );
+    drop(ex);
+}
+
+/// Regression test (Round 2 Choice A2): dropping a stream with an armed
+/// `PollMulti` right before `LocalExecutor::run` exits — including on a panic
+/// unwind — flushes queued cancellations on `run()` exit so a peer waiting for
+/// EOF never deadlocks while the `LocalExecutor` remains alive.
+#[test]
+fn poll_multi_drop_at_run_exit_and_panic_unwind_deliver_eof_while_executor_lives() {
+    use std::io::Read;
+    use std::time::Duration;
+
+    // Unwind path: stream dropped during panic unwind inside `ex.run(...)`.
+    let ex = LocalExecutor::default();
+    let (peer_tx, peer_rx) = std::sync::mpsc::channel();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ex.run(async move {
+            let (std_tx, mut rx) = unix_pair_std_peer();
+            peer_tx.send(std_tx).unwrap();
+            let mut buf = [0u8; 16];
+            assert!(poll_once(rx.read(&mut buf)).await.is_none());
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+            panic!("unwind with armed PollMulti still in scope");
+        });
+    }));
+    assert!(res.is_err());
+
+    let mut peer = peer_rx.recv().unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 8];
+    let n = peer
+        .read(&mut buf)
+        .expect("peer must observe immediate EOF after panic unwind inside ex.run while ex lives");
+    assert_eq!(n, 0);
     drop(ex);
 }

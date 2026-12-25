@@ -5292,9 +5292,8 @@ impl Reactor {
                             if !has_unsubmitted_work {
                                 let main_busy = main_ring.in_kernel() > 0
                                     || main_ring.waiting_kernel_submission() > 0;
-                                let sock_busy = sock_ring
-                                    .as_deref_mut()
-                                    .is_some_and(|ring| !ring.is_idle());
+                                let sock_busy =
+                                    sock_ring.as_deref_mut().is_some_and(|ring| !ring.is_idle());
                                 let needs_link_sleep = main_busy || sock_busy;
                                 let can_link_sleep = if needs_link_sleep
                                     && lat_ring.waiting_kernel_submission() > 0
@@ -5351,6 +5350,7 @@ impl Reactor {
                                     {
                                         flush_cancellations!(into &mut 0; sock_ring);
                                         flush_rings!(sock_ring)?;
+                                        sock_ring.flush_pending_taskrun()?;
                                         consume_rings!(into &mut 0; sock_ring);
                                         Self::flush_post_consume_cancellations_both(
                                             &mut main_ring,
@@ -12563,6 +12563,7 @@ mod tests {
 
             let sock_enters_before = reactor.sys.socket_ring().unwrap().borrow().enter_count;
             let main_enters_before = reactor.sys.main_ring.borrow().enter_count;
+            let lat_enters_before = reactor.sys.latency_ring.borrow().enter_count;
 
             for _ in 0..20 {
                 reactor
@@ -12594,9 +12595,14 @@ mod tests {
                 sock_enters_before,
                 "idle socket_ring must make zero io_uring_enter calls across passes, poll_io, and sleeps"
             );
+            assert_eq!(
+                reactor.sys.main_ring.borrow().enter_count,
+                main_enters_before,
+                "idle main_ring must make zero io_uring_enter calls during direct latency_ring sleeps"
+            );
             assert!(
-                reactor.sys.main_ring.borrow().enter_count >= main_enters_before + 5,
-                "sleeps with idle socket_ring must run on main_ring"
+                reactor.sys.latency_ring.borrow().enter_count >= lat_enters_before + 5,
+                "sleeps with idle main_ring and socket_ring must run directly on latency_ring"
             );
 
             // Re-activating socket_ring with a new PollMulti socket works cleanly.

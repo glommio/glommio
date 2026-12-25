@@ -425,6 +425,7 @@ mod test {
     }
 
     #[test]
+    #[allow(no_comments_allowed)]
     fn permit_raii_works() {
         test_executor!(async move {
             let sem = Rc::new(Semaphore::new(0));
@@ -626,9 +627,10 @@ mod test {
         test_executor!(
             async move {
                 wait_on_cond!(exec1, 1);
-                // even if try to acquire 0, which always succeed,
-                // we should fail if it is closed.
-                let _g = sem1.acquire_permit(0).await.unwrap();
+                let _g = sem1
+                    .acquire_permit(0)
+                    .await
+                    .expect("even if we try to acquire 0, which always succeeds, we should fail if it is closed");
             },
             async move {
                 sem2.close();
@@ -637,11 +639,11 @@ mod test {
         );
     }
 
+    /// In this test, for the acquire to happen first, we need to block on
+    /// the acquisition, so the semaphore starts at 0.
     #[test]
     #[should_panic]
     fn broken_semaphore_if_acquire_happens_first() {
-        // Notice how in this test, for the acquire to happen first, we
-        // need to block on the acquisition. So the semaphore starts at 0
         make_shared_var!(Semaphore::new(0), sem1, sem2);
         make_shared_var_mut!(0, exec1, exec2);
 

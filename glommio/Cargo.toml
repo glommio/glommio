@@ -202,6 +202,10 @@ required-features = ["bench"]
 harness = false
 name    = "tcp_datapath"
 
+[[bench]]
+harness = false
+name    = "park_notify"
+
 [[example]]
 name = "pingpong_ladder"
 path = "examples/pingpong_ladder.rs"

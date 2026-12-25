@@ -1,6 +1,6 @@
 [workspace]
 members  = ["examples", "glommio", "glommio-core", "glommio-macros"]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 version = "0.13.0"

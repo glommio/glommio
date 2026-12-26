@@ -251,6 +251,10 @@ pub(crate) struct SleepNotifier {
     /// checking `should_notify` from cross-thread notifiers stay in Shared
     /// MESI state without false sharing.
     should_notify: CachePadded<AtomicBool>,
+    /// Cache-line-padded fast-path flag set by foreign producers after
+    /// enqueueing a waker so idle/single-shard executors skip polling
+    /// `foreign_wakes` on every reactor pass.
+    has_foreign_wakes: CachePadded<AtomicBool>,
     foreign_wakes: crossbeam::channel::Receiver<Waker>,
     waker_sender: crossbeam::channel::Sender<Waker>,
     foreign_wakes_closed: AtomicBool,
@@ -295,6 +299,7 @@ impl SleepNotifier {
             eventfd,
             id,
             should_notify: CachePadded::new(AtomicBool::new(false)),
+            has_foreign_wakes: CachePadded::new(AtomicBool::new(false)),
             waker_sender,
             foreign_wakes,
             foreign_wakes_closed: AtomicBool::new(false),
@@ -377,6 +382,11 @@ impl SleepNotifier {
             return;
         }
         let result = self.waker_sender.send(make_waker());
+        #[cfg(loom)]
+        loom::thread::yield_now();
+        if result.is_ok() {
+            self.has_foreign_wakes.swap(true, Ordering::SeqCst);
+        }
         drop(guard);
 
         if result.is_err() {
@@ -403,12 +413,46 @@ impl SleepNotifier {
         self.foreign_wakes_closed.store(true, Ordering::Release);
         drop(guard);
 
+        self.has_foreign_wakes.swap(false, Ordering::SeqCst);
+        let mut first_panic = None;
         while let Ok(waker) = self.foreign_wakes.try_recv() {
-            drop(waker);
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waker)))
+            {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                } else {
+                    std::mem::forget(payload);
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 
+    /// Drains queued foreign wakers.
+    ///
+    /// Note on Dekker ordering: this fast-path `load(Ordering::Acquire)` is
+    /// Dekker-sound only because [`Self::sleep_unless_woken`] stores
+    /// `should_notify = true` followed by `fence(Ordering::SeqCst)` before
+    /// draining foreign wakes.
+    #[inline]
     pub(crate) fn process_foreign_wakes(&self) -> usize {
+        if !self.has_foreign_wakes.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.process_foreign_wakes_slow()
+    }
+
+    #[inline(never)]
+    fn process_foreign_wakes_slow(&self) -> usize {
+        self.has_foreign_wakes.swap(false, Ordering::SeqCst);
+        let _restore_on_unwind = scopeguard::guard_on_unwind((), |()| {
+            if !self.foreign_wakes.is_empty() {
+                self.has_foreign_wakes.swap(true, Ordering::SeqCst);
+            }
+        });
         let mut processed = 0;
         while let Ok(waker) = self.foreign_wakes.try_recv() {
             processed += 1;
@@ -774,5 +818,154 @@ pub(crate) fn shutdown(raw: RawFd, how: Shutdown) -> io::Result<()> {
     match res {
         Err(err) if err.kind() == io::ErrorKind::NotConnected => Err(err),
         _ => Ok(()),
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use std::{
+        sync::atomic::AtomicUsize,
+        task::{RawWaker, RawWakerVTable, Wake},
+    };
+
+    #[test]
+    fn process_foreign_wakes_slow_restores_flag_on_unwind_with_remaining_wakers() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("unwind past wake! in process_foreign_wakes_slow");
+            }
+        }
+
+        /// Builds a waker whose `wake` panics with `PanicOnDrop`.
+        ///
+        /// Soundness: the `RawWaker` carries a null data pointer that none of
+        /// the vtable callbacks (`clone`, `wake`, `noop`) ever dereference,
+        /// and `VTABLE` has `'static` lifetime.
+        fn unwinding_waker() -> Waker {
+            unsafe fn clone(p: *const ()) -> RawWaker {
+                RawWaker::new(p, &VTABLE)
+            }
+            unsafe fn wake(_: *const ()) {
+                std::panic::panic_any(PanicOnDrop);
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let notifier = new_sleep_notifier().unwrap();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let counter_w = counter.clone();
+        notifier.queue_waker_with(unwinding_waker, false);
+        notifier.queue_waker_with(move || Waker::from(counter_w), false);
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            notifier.process_foreign_wakes()
+        }));
+        assert!(res.is_err(), "expected unwind past wake! from first waker");
+        assert!(
+            notifier.has_foreign_wakes.load(Ordering::Acquire),
+            "unwind guard must restore has_foreign_wakes when foreign_wakes is still non-empty"
+        );
+        assert_eq!(notifier.process_foreign_wakes(), 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn close_foreign_wakes_drains_remaining_wakers_after_drop_panic_and_resumes_first() {
+        struct DropRecorder {
+            drops: Arc<AtomicUsize>,
+            panic_msg: Option<&'static str>,
+        }
+        impl Drop for DropRecorder {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if let Some(msg) = self.panic_msg {
+                    panic!("{msg}");
+                }
+            }
+        }
+
+        /// Builds a waker backed by a uniquely owned `Box<DropRecorder>`.
+        ///
+        /// Soundness: each `RawWaker` owns its own `Box<DropRecorder>` pointer.
+        /// `clone` reads `&DropRecorder` only while the source `RawWaker` is
+        /// alive and allocates a fresh `Box` for the clone; `wake` and
+        /// `drop_raw` each consume the `RawWaker` once and reclaim its `Box`
+        /// via `Box::from_raw`; `wake_by_ref` does not touch the pointer.
+        /// `DropRecorder` is `Send + Sync` (`Arc<AtomicUsize>` + `Option<&'static str>`),
+        /// so cloning or dropping across threads is sound.
+        fn drop_waker(drops: Arc<AtomicUsize>, panic_msg: Option<&'static str>) -> Waker {
+            unsafe fn clone(p: *const ()) -> RawWaker {
+                let rec = unsafe { &*(p as *const DropRecorder) };
+                let boxed = Box::new(DropRecorder {
+                    drops: rec.drops.clone(),
+                    panic_msg: rec.panic_msg,
+                });
+                RawWaker::new(Box::into_raw(boxed) as *const (), &VTABLE)
+            }
+            unsafe fn wake(p: *const ()) {
+                drop_raw(p);
+            }
+            unsafe fn wake_by_ref(_: *const ()) {}
+            unsafe fn drop_raw(p: *const ()) {
+                drop(unsafe { Box::from_raw(p as *mut DropRecorder) });
+            }
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_raw);
+            let boxed = Box::new(DropRecorder { drops, panic_msg });
+            unsafe { Waker::from_raw(RawWaker::new(Box::into_raw(boxed) as *const (), &VTABLE)) }
+        }
+
+        let notifier = new_sleep_notifier().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        notifier.queue_waker_with(
+            {
+                let drops = drops.clone();
+                move || drop_waker(drops, Some("first drop panic"))
+            },
+            false,
+        );
+        notifier.queue_waker_with(
+            {
+                let drops = drops.clone();
+                move || drop_waker(drops, Some("second drop panic"))
+            },
+            false,
+        );
+        notifier.queue_waker_with(
+            {
+                let drops = drops.clone();
+                move || drop_waker(drops, None)
+            },
+            false,
+        );
+
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            notifier.close_foreign_wakes();
+        }))
+        .expect_err("close_foreign_wakes must resume the first waker drop panic");
+
+        let msg = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("");
+        assert_eq!(msg, "first drop panic");
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            3,
+            "all remaining queued wakers must still be dropped on the owner thread"
+        );
+        assert!(notifier.foreign_wakes.is_empty());
+        assert!(!notifier.has_foreign_wakes.load(Ordering::Acquire));
     }
 }
